@@ -179,8 +179,8 @@ importers:
         specifier: workspace:*
         version: link:../llm-core
       openai:
-        specifier: ^7.71.0
-        version: 7.71.0(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7)
+        specifier: ^7.77.0
+        version: 7.77.0(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7)
     devDependencies:
       '@types/node':
         specifier: ^22.20.7
@@ -1031,8 +1031,8 @@ packages:
     resolution: {integrity: sha512-VXJjc87FScF88uafS3JllDgvAm+c/Slfz06lorj2uAY34rlUu0Nt+v8wreiImcrgAjjIHp1rXpTDlLOGw29WwQ==}
     engines: {node: '>=18'}
 
-  openai@7.71.0:
-    resolution: {integrity: sha512-kvKhj1q0VhpW+hL4ABELLvOrneaWuBQ16gtj+BvjMwz7vSWneZIwoR1Dhah/eEM7wtt9UuoiD6+BoV3tJbG8CA==}
+  openai@7.77.0:
+    resolution: {integrity: sha512-+AIX9mYIEaI8aFPf7F9CMKgPUuvMYz1GknTiNb37+gXYrXy7R1eKCCKzGayFoFNnpqYIqhmMW0t2X4qI1+DDTQ==}
     engines: {node: '>=22.0.0'}
     peerDependencies:
       '@aws-sdk/credential-provider-node': '>=3.972.0 <4'
@@ -2094,7 +2094,7 @@ snapshots:
     dependencies:
       mimic-function: 5.0.1
 
-  openai@7.71.0(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7):
+  openai@7.77.0(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7):
     optionalDependencies:
       google-auth-library: 10.9.1
       ws: 8.23.0
