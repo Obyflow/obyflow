@@ -67,6 +67,38 @@ npx obyflow traces
 npx obyflow investigate --since 15m
 ```
 
+## Use with a coding agent (MCP)
+
+Requires Python ≥ 3.10.
+
+```bash
+pip install "obyflow-python[mcp]"
+```
+
+Add the server to your agent's MCP config, using an absolute database path:
+
+```json
+{
+  "mcpServers": {
+    "obyflow": {
+      "command": "obyflow-mcp",
+      "args": ["--db", "/path/to/your-app/obyflow.db"]
+    }
+  }
+}
+```
+
+If `obyflow-mcp` is installed in a virtual environment, use its absolute path as `command`.
+
+| Tool | What it returns | Arguments (all optional) |
+|---|---|---|
+| `list_errors` | Recent error and critical events with their trace ids (50 by default) | `since`, `service`, `limit` (max 200) |
+| `investigate_trace` | The first 200 events of one trace and the total event count | `trace_id`, or `since` and `service` |
+
+`investigate_trace` needs either `trace_id` or `since`. It does not return the evidence or confidence rating that the Node server provides.
+
+The database is opened read-only. Events are redacted using the `obyflow.config.json` next to the database, or the default fields if there is none. Data returned by these tools is sent to your agent's model. See the [security policy](https://github.com/Obyflow/obyflow/blob/main/SECURITY.md).
+
 ## What's included
 
 - **Canonical event model** — `Event`, `EmbeddingAttributes`, `VectorOpAttributes`, `ChainAttributes`, `ToolCallAttributes`, `LlmCallAttributes`, with `validate_event`/`safe_validate_event`

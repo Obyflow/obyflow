@@ -1,0 +1,145 @@
+import argparse
+import json
+import re
+import sqlite3
+from collections import Counter
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Annotated, Any, Dict, List, Optional
+
+from pydantic import Field
+
+try:
+    from mcp.server.mcpserver import MCPServer
+    from mcp.server.mcpserver.exceptions import ToolError
+except ImportError as exc:
+    raise ImportError(
+        'The Obyflow MCP server needs Python 3.10+ and the mcp extra: '
+        'pip install "obyflow-python[mcp]"'
+    ) from exc
+
+from .client import _load_redaction_config, row_to_event
+from .redaction import redact_event
+
+MAX_TRACE_EVENTS = 200
+MAX_SEVERITY_SCAN = 500
+
+_SINCE_PATTERN = r"^\d+(m|h|d)$"
+_UNITS = {"m": "minutes", "h": "hours", "d": "days"}
+
+Since = Annotated[
+    Optional[str], Field(pattern=_SINCE_PATTERN, description="Time window, e.g. 15m, 2h, 1d")
+]
+
+
+def _since_iso(since: Optional[str]) -> Optional[str]:
+    if not since or not re.match(_SINCE_PATTERN, since):
+        return None
+    delta = timedelta(**{_UNITS[since[-1]]: int(since[:-1])})
+    start = datetime.now(timezone.utc) - delta
+    return start.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _error_rows(
+    conn: sqlite3.Connection, service: Optional[str], since_iso: Optional[str], limit: int
+) -> List[sqlite3.Row]:
+    conditions = ["severity IN ('error', 'critical')"]
+    params: List[Any] = []
+    if service:
+        conditions.append("service = ?")
+        params.append(service)
+    if since_iso:
+        conditions.append("timestamp >= ?")
+        params.append(since_iso)
+    where = " AND ".join(conditions)
+    return conn.execute(
+        f"SELECT * FROM events WHERE {where} ORDER BY timestamp DESC LIMIT ?",
+        (*params, limit),
+    ).fetchall()
+
+
+def create_mcp_server(db_path: str = "obyflow.db") -> MCPServer:
+    path = Path(db_path).resolve()
+    redaction = _load_redaction_config(None, path.parent)
+    server = MCPServer("obyflow")
+
+    def connect() -> sqlite3.Connection:
+        if not path.exists():
+            raise ToolError(f"Database not found: {path}")
+        conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def serialize(rows: List[sqlite3.Row]) -> List[Dict[str, Any]]:
+        return [
+            redact_event(row_to_event(row), redaction).model_dump(mode="json") for row in rows
+        ]
+
+    @server.tool(
+        description="List recent error and critical events recorded by Obyflow, "
+        "with their trace ids",
+        structured_output=False,
+    )
+    def list_errors(
+        since: Since = None,
+        service: Optional[str] = None,
+        limit: Annotated[int, Field(ge=1, le=200)] = 50,
+    ) -> str:
+        with closing(connect()) as conn:
+            rows = _error_rows(conn, service, _since_iso(since), limit)
+            return json.dumps(serialize(rows), indent=2)
+
+    @server.tool(
+        description="Get the events of one trace for a root-cause investigation. Pass "
+        "trace_id, or since to pick the trace with the most errors. Base conclusions "
+        "only on this data and cite event ids.",
+        structured_output=False,
+    )
+    def investigate_trace(
+        trace_id: Optional[str] = None,
+        since: Since = None,
+        service: Optional[str] = None,
+    ) -> str:
+        with closing(connect()) as conn:
+            target = trace_id
+            if not target:
+                since_iso = _since_iso(since)
+                if not since_iso:
+                    raise ToolError("Provide trace_id or since.")
+                errors = _error_rows(conn, service, since_iso, MAX_SEVERITY_SCAN)
+                counts = Counter(row["trace_id"] for row in errors if row["trace_id"])
+                if not counts:
+                    raise ToolError(f"No error events found in the last {since}.")
+                target = counts.most_common(1)[0][0]
+
+            rows = conn.execute(
+                "SELECT * FROM events WHERE trace_id = ? ORDER BY timestamp ASC", (target,)
+            ).fetchall()
+            if not rows:
+                raise ToolError(f"Trace not found: {target}")
+
+            return json.dumps(
+                {
+                    "trace_id": target,
+                    "total_events": len(rows),
+                    "events": serialize(rows[:MAX_TRACE_EVENTS]),
+                },
+                indent=2,
+            )
+
+    return server
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        prog="obyflow-mcp",
+        description="Run an Obyflow MCP server over stdio",
+    )
+    parser.add_argument("--db", default="obyflow.db", help="path to the obyflow SQLite database")
+    args = parser.parse_args()
+    create_mcp_server(args.db).run("stdio")
+
+
+if __name__ == "__main__":
+    main()
