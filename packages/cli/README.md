@@ -97,6 +97,7 @@ const obyflow = start({ service: "checkout-api" });
 ## Links
 
 - [Full documentation and repository](https://github.com/Obyflow/obyflow)
+- [Changelog](https://github.com/Obyflow/obyflow/blob/main/packages/cli/CHANGELOG.md)
 - [Report an issue](https://github.com/Obyflow/obyflow/issues)
 - [Contributing guide](https://github.com/Obyflow/obyflow/blob/main/CONTRIBUTING.md)
 

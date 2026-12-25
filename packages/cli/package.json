@@ -1,6 +1,6 @@
 {
   "name": "obyflow",
-  "version": "1.1.2",
+  "version": "1.2.0",
   "type": "module",
   "bin": {
     "obyflow": "dist/index.js"
