@@ -11,6 +11,8 @@ Obyflow is a monorepo:
 
 ## Getting set up
 
+You need Node.js ≥ 22 (CI uses 24), [pnpm](https://pnpm.io) 10.x, and a C/C++ toolchain with Python 3 to compile `better-sqlite3` (on Debian/Ubuntu: `apt install build-essential python3`).
+
 ```bash
 git clone https://github.com/<you>/obyflow.git
 cd obyflow

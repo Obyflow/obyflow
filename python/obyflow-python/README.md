@@ -118,7 +118,7 @@ The database is opened read-only. Events are redacted using the `obyflow.config.
 | Median/MAD ("robust") baselining | Yes | No |
 | Rolling time-windowed buckets | Yes | No |
 | Deployment-aware bucketing | Yes | No |
-| Configurable z-score threshold | Yes | No (fixed thresholds in `classify_severity`) |
+| Configurable z-score threshold | Yes | Yes |
 | ML-based detection (IsolationForest) | No | Yes (`detect_ml_anomalies`, `[analysis]` extra) |
 
 `obyflow.analysis.stats`/`obyflow.analysis.anomaly` are a separate, Python-only convenience toolkit rather than a port of the CLI's `packages/core/src/anomaly/baseline.ts` engine. A Python caller of `compute_baseline_stats` should not expect the same rigor (robust/rolling/deployment-aware baselining) the CLI's `investigate`/`ask`/`incident` commands get from core.
