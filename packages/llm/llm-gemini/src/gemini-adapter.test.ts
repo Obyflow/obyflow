@@ -77,3 +77,34 @@ describe("GeminiLLMAdapter thinkingConfig", () => {
     expect(requestConfig.thinkingConfig).toEqual({ thinkingBudget: 0 });
   });
 });
+
+describe("GeminiLLMAdapter groundedness with trimmed evidence", () => {
+  it("marks a reference to a trimmed evidence item as ungrounded", async () => {
+    generateContent.mockResolvedValue({
+      functionCalls: [
+        {
+          name: "submit_investigation_finding",
+          args: { root_cause: "test", evidence_refs: ["ev-0", "ev-6"], recommendation: "test" },
+        },
+      ],
+    });
+    const evidence = {
+      ...makeEvidence(),
+      evidence: Array.from({ length: 7 }, (_, i) => ({
+        id: `ev-${i}`,
+        relevance_score: 1 - i / 10,
+        attributes: { detail: "x".repeat(700_000) },
+      })),
+    } as unknown as EvidenceObject;
+
+    const adapter = new GeminiLLMAdapter({ apiKey: "key", model: "gemini-2.5-flash" });
+    const result = await adapter.investigate(evidence);
+
+    const prompt = generateContent.mock.calls[0][0].contents;
+    expect(prompt).toContain("ev-0");
+    expect(prompt).not.toContain("ev-6");
+    expect(result.grounded_evidence_refs).toEqual(["ev-0"]);
+    expect(result.ungrounded_evidence_refs).toEqual(["ev-6"]);
+    expect(result.groundedness_warning).toContain("1 of 2 evidence_refs");
+  });
+});

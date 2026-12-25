@@ -107,3 +107,47 @@ describe("OpenAILLMAdapter temperature handling", () => {
     expect(requestBody.temperature).toBe(0);
   });
 });
+
+describe("OpenAILLMAdapter groundedness with trimmed evidence", () => {
+  it("marks a reference to a trimmed evidence item as ungrounded", async () => {
+    create.mockResolvedValue({
+      choices: [
+        {
+          message: {
+            tool_calls: [
+              {
+                type: "function",
+                function: {
+                  name: "submit_investigation_finding",
+                  arguments: JSON.stringify({
+                    root_cause: "test",
+                    evidence_refs: ["ev-0", "ev-6"],
+                    recommendation: "test",
+                  }),
+                },
+              },
+            ],
+          },
+        },
+      ],
+    });
+    const evidence = {
+      ...makeEvidence(),
+      evidence: Array.from({ length: 7 }, (_, i) => ({
+        id: `ev-${i}`,
+        relevance_score: 1 - i / 10,
+        attributes: { detail: "x".repeat(90_000) },
+      })),
+    } as unknown as EvidenceObject;
+
+    const adapter = new OpenAILLMAdapter({ apiKey: "key", model: "gpt-4o" });
+    const result = await adapter.investigate(evidence);
+
+    const prompt = create.mock.calls[0][0].messages[1].content;
+    expect(prompt).toContain("ev-0");
+    expect(prompt).not.toContain("ev-6");
+    expect(result.grounded_evidence_refs).toEqual(["ev-0"]);
+    expect(result.ungrounded_evidence_refs).toEqual(["ev-6"]);
+    expect(result.groundedness_warning).toContain("1 of 2 evidence_refs");
+  });
+});
