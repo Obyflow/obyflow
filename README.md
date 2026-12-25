@@ -8,6 +8,8 @@ Obyflow stores structured events locally in SQLite, connects them into traces, a
 [![PyPI version](https://img.shields.io/pypi/v/obyflow-python.svg)](https://pypi.org/project/obyflow-python/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 
+**Works with your coding agent:** investigate errors over [MCP](#use-with-a-coding-agent-mcp), with no LLM API key in Obyflow.
+
 ![Obyflow interactive terminal](./docs/obyflow-terminal.png)
 
 ## Quick start
