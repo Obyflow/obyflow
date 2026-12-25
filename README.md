@@ -157,6 +157,35 @@ Then ask your agent something like "Use obyflow to investigate the worst error i
 - Obyflow does not check the event ids your agent cites.
 - `ask` and the AI summaries in `investigate` and `incident summarize` still use the LLM provider you configure in Obyflow.
 
+### Python MCP server
+
+The Python package ships its own MCP server, so Python projects don't need Node.js to use it. It requires Python ≥ 3.10.
+
+```bash
+pip install "obyflow-python[mcp]"
+```
+
+```json
+{
+  "mcpServers": {
+    "obyflow": {
+      "command": "obyflow-mcp",
+      "args": ["--db", "/path/to/your-app/obyflow.db"]
+    }
+  }
+}
+```
+
+If `obyflow-mcp` is installed in a virtual environment, use its absolute path as `command`. `python -m obyflow.mcp_server --db <path>` also works.
+
+It provides the same two tools with the same arguments, with these differences:
+
+| | Node (`obyflow mcp`) | Python (`obyflow-mcp`) |
+|---|---|---|
+| Trace events | Yes | Yes |
+| Evidence and confidence rating | Yes | No |
+| Database access | Read and write | Read-only |
+
 ## Anomaly detection: Node vs Python
 
 | Capability | Node/CLI (`packages/core`) | Python (`obyflow.analysis`) |

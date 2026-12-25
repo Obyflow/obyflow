@@ -77,6 +77,17 @@ These mirror what CI checks, so fixing them locally before committing/pushing sa
 - Vector DB adapters live in `packages/adapters/adapter-vectordb/src/`.
 - Wire new LLM providers into `packages/cli/src/llm/create-adapter.ts` and the `LLMProvider` type in `packages/core`.
 
+## Changing the MCP servers
+
+There are two MCP servers: `packages/cli/src/commands/mcp.ts` (Node) and `python/obyflow-python/obyflow/mcp_server.py` (Python).
+
+- Keep tool names, arguments and limits the same in both.
+- Redact every event before returning it.
+- Keep tools from changing recorded data, and never create a missing database.
+- Write nothing but MCP messages to stdout, which the stdio transport uses.
+- Add tests in `mcp.test.ts` or `tests/test_mcp_server.py`. The Python tests need Python ≥ 3.10 and are skipped without the `mcp` package.
+- Report security issues as described in [SECURITY.md](./SECURITY.md), not in a public issue.
+
 ## Changing CI / GitHub Actions workflows
 
 Workflow files under `.github/workflows/` are checked by a dedicated `GitHub Actions Scan` workflow on every PR, using [actionlint](https://github.com/rhysd/actionlint) (via `reviewdog/action-actionlint`) and [zizmor](https://github.com/woodruffw/zizmor) (a GitHub Actions security linter). If you add or edit a workflow, run these locally where possible and keep third-party actions pinned to a full commit SHA (as the existing workflows do) rather than a mutable tag.
@@ -93,6 +104,7 @@ If your change touches any of the following in one SDK:
 - Redaction rules (`packages/core/src/evidence/redact.ts` / `python/obyflow-python/obyflow/redaction.py`)
 - Resource-attribute detection (`resource-attributes.ts` / `resource_attributes.py`)
 - Instrumentation behavior (HTTP, LangChain, vector-DB adapters, trace-context propagation)
+- MCP server tools (`packages/cli/src/commands/mcp.ts` / `python/obyflow-python/obyflow/mcp_server.py`)
 
 then you must do one of the following in the same PR:
 
@@ -103,7 +115,7 @@ A `parity` CI job runs baseline checks against both SDKs on every PR; see `scrip
 
 ## Reporting bugs / requesting features
 
-Please open a GitHub issue with:
+For security vulnerabilities, follow [SECURITY.md](./SECURITY.md) instead. For everything else, please open a GitHub issue with:
 
 - What you expected to happen vs. what actually happened
 - Steps to reproduce (CLI command, SDK snippet, or a minimal repro)

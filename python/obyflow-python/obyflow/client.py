@@ -301,10 +301,12 @@ class ObyflowHandle:
     stop: Callable[[], None]
 
 
-def _load_redaction_config(explicit: Optional[RedactionConfig]) -> RedactionConfig:
+def _load_redaction_config(
+    explicit: Optional[RedactionConfig], directory: Optional[Path] = None
+) -> RedactionConfig:
     if explicit is not None:
         return explicit
-    config_path = Path.cwd() / "obyflow.config.json"
+    config_path = (directory or Path.cwd()) / "obyflow.config.json"
     if config_path.exists():
         try:
             data = json.loads(config_path.read_text())
