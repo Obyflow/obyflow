@@ -29,6 +29,7 @@ pip install obyflow-python      # Python SDK - https://pypi.org/project/obyflow-
 - **Change tracking** — See what changed across deployments, commits, configs, flags, models, and dependencies.
 - **Incident history** — Find similar incidents and recorded resolutions.
 - **AI investigations** — Investigate traces and incidents using your telemetry as evidence.
+- **MCP server** — Let your coding agent investigate, with no LLM API key in Obyflow.
 - **LLM usage** — Track tokens, costs, context usage, and model limits.
 - **Automatic retries** — Handle rate limits, temporary provider errors, and network failures.
 - **Local-first** — Store everything in SQLite with no external backend.
@@ -76,6 +77,7 @@ npx obyflow ask "why did checkout fail today?"
 npx obyflow incident summarize                   # summarize the most severe incidents in a time window
 npx obyflow incident resolve <traceId> --status resolved   # record how an incident was actually resolved
 npx obyflow export --format csv --out events.csv # export events as JSON, CSV, or OTLP
+npx obyflow mcp --db obyflow.db                  # run an MCP server for your coding agent
 npx obyflow prune --older-than 30d --yes          # delete events older than an age threshold
 npx obyflow config list                          # show the current config
 npx obyflow config get llm.provider              # read a single config value
@@ -117,6 +119,43 @@ app.add_middleware(ObyflowASGIMiddleware, service="checkout-api", store=handle.s
 ```
 
 `start()` auto-instruments outbound HTTP; the Python SDK also ships `instrumentation/langchain.py` and `instrumentation/vectordb.py` for LangChain and vector-db instrumentation, a Python-only `analysis/` module (`anomaly.py`, `stats.py`, see "Anomaly detection: Node vs Python" below), and `redaction.py` for scrubbing sensitive fields before they're stored.
+
+## Use with a coding agent (MCP)
+
+`obyflow mcp` runs an [MCP](https://modelcontextprotocol.io) server over stdio, so your coding agent can investigate Obyflow data with its own model. No LLM provider, API key or model needs to be configured in Obyflow.
+
+Add it to your agent's MCP config, using an absolute path to the database your app writes to:
+
+```json
+{
+  "mcpServers": {
+    "obyflow": {
+      "command": "npx",
+      "args": ["obyflow", "mcp", "--db", "/path/to/your-app/obyflow.db"]
+    }
+  }
+}
+```
+
+With Antigravity CLI, you can add it from the terminal:
+
+```bash
+agy mcp add obyflow -- npx obyflow mcp --db /path/to/your-app/obyflow.db
+```
+
+Then ask your agent something like "Use obyflow to investigate the worst error in the last hour."
+
+| Tool | What it returns | Arguments (all optional) |
+|---|---|---|
+| `list_errors` | Recent error and critical events with their trace ids (50 by default) | `since`, `service`, `limit` (max 200) |
+| `investigate_trace` | Up to 200 events from one trace, with evidence and a confidence rating | `trace_id`, or `since` and `service` |
+
+`investigate_trace` needs either `trace_id` or `since`. With `since` (for example `15m`, `2h` or `1d`), it picks the trace with the most error events.
+
+- Data returned by these tools is sent to your agent's model.
+- Events are redacted using the settings in the `obyflow.config.json` next to the database, or the default redaction fields if there is none.
+- Obyflow does not check the event ids your agent cites.
+- `ask` and the AI summaries in `investigate` and `incident summarize` still use the LLM provider you configure in Obyflow.
 
 ## Anomaly detection: Node vs Python
 
