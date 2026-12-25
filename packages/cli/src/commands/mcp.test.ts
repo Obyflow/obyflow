@@ -1,0 +1,78 @@
+import { describe, it, expect, afterEach } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { SqliteStore } from "@obyflow/core";
+import { createMcpServer } from "./mcp.js";
+
+async function connect(dbPath: string): Promise<Client> {
+  const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: "test", version: "1.0.0" });
+  await createMcpServer(dbPath).connect(serverSide);
+  await client.connect(clientSide);
+  return client;
+}
+
+function textOf(result: unknown): string {
+  return (result as { content: { text: string }[] }).content[0]!.text;
+}
+
+describe("obyflow mcp", () => {
+  let dir: string;
+
+  afterEach(() => {
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  });
+
+  function seed(): string {
+    dir = mkdtempSync(join(tmpdir(), "obyflow-cli-mcp-"));
+    const dbPath = join(dir, "obyflow.db");
+    const store = new SqliteStore(dbPath);
+    store.insert({
+      id: "e1",
+      type: "error",
+      trace_id: "t1",
+      request_id: null,
+      service: "checkout-api",
+      host: null,
+      container: null,
+      deployment_id: null,
+      timestamp: new Date().toISOString(),
+      duration_ms: 3000,
+      severity: "error",
+      attributes: { message: "payment gateway timeout", password: "hunter2" },
+    });
+    store.close();
+    return dbPath;
+  }
+
+  it("lists errors with sensitive fields redacted", async () => {
+    const client = await connect(seed());
+    const text = textOf(await client.callTool({ name: "list_errors", arguments: {} }));
+    expect(text).toContain("payment gateway timeout");
+    expect(text).not.toContain("hunter2");
+  });
+
+  it("returns evidence for the worst trace in a window", async () => {
+    const client = await connect(seed());
+    const result = await client.callTool({ name: "investigate_trace", arguments: { since: "1h" } });
+    const body = JSON.parse(textOf(result));
+    expect(body.trace_id).toBe("t1");
+    expect(body.events[0].attributes.message).toBe("payment gateway timeout");
+  });
+
+  it("reports an unknown trace as an error", async () => {
+    const client = await connect(seed());
+    const result = await client.callTool({ name: "investigate_trace", arguments: { trace_id: "nope" } });
+    expect(result.isError).toBe(true);
+  });
+
+  it("does not create a database that is missing", async () => {
+    dir = mkdtempSync(join(tmpdir(), "obyflow-cli-mcp-"));
+    const client = await connect(join(dir, "missing.db"));
+    const result = await client.callTool({ name: "list_errors", arguments: {} });
+    expect(result.isError).toBe(true);
+  });
+});

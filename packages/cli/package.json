@@ -12,6 +12,7 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "@obyflow/core": "workspace:*",
     "@obyflow/llm-anthropic": "workspace:*",
     "@obyflow/llm-core": "workspace:*",
@@ -21,7 +22,8 @@
     "chalk": "^6.0.1",
     "commander": "^14.0.0",
     "ora": "^10.0.0",
-    "figlet": "^1.13.0"
+    "figlet": "^1.13.0",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^22.20.7",
