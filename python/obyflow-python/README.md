@@ -129,6 +129,7 @@ The database is opened read-only. Events are redacted using the `obyflow.config.
 ## Links
 
 - [Full documentation and repository](https://github.com/Obyflow/obyflow)
+- [Changelog](https://github.com/Obyflow/obyflow/blob/main/python/obyflow-python/CHANGELOG.md)
 - [`obyflow` CLI](https://www.npmjs.com/package/obyflow)
 - [Node.js SDK](https://www.npmjs.com/package/@obyflow/node)
 - [Report an issue](https://github.com/Obyflow/obyflow/issues)

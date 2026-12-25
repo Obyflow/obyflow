@@ -1,0 +1,21 @@
+# Changelog
+
+All notable changes to `obyflow-python` are documented in this file. This project follows [Semantic Versioning](https://semver.org/).
+
+## [1.2.0] - 2026-12-25
+
+### Added
+- MCP server (`obyflow-mcp`, via the `[mcp]` extra, requires Python ≥ 3.10) exposing `list_errors` and `investigate_trace` tools for coding agents, opening the database read-only, plus a documented [security policy](https://github.com/Obyflow/obyflow/blob/main/SECURITY.md) for how it handles data. (#172)
+
+### Fixed
+- Event span-relationship validation now catches invalid parent/child span references. (#133)
+- Chroma similarity scores are now derived correctly from distance, instead of using raw distance directly as similarity. (#122)
+- 4xx responses are no longer misclassified as high-severity errors in the ASGI/WSGI inbound instrumentation. (#103)
+
+### Contributors
+
+Thanks to everyone who contributed to this release: [@aishpawar06](https://github.com/aishpawar06), Erol, [@Voyagerroc-Pro](https://github.com/Voyagerroc-Pro), and [@AnupamKumar-1](https://github.com/AnupamKumar-1).
+
+## [1.1.2] and earlier
+
+See [GitHub releases](https://github.com/Obyflow/obyflow/releases) for prior history.
