@@ -60,9 +60,27 @@ npx obyflow incident resolve <traceId> --status resolved   # record how an incid
 npx obyflow export --format csv --out events.csv # export events as JSON, CSV, or OTLP
 npx obyflow prune --older-than 30d --yes          # delete events older than an age threshold
 npx obyflow config list                          # show the current config
+npx obyflow mcp --db obyflow.db                  # run an MCP server for your coding agent
 ```
 
 The read commands (`traces`, `logs`, `metrics`, `errors`, `usage`, `export`) accept `--db <path>`, `--service <name>`, and `--since <window>` (e.g. `15m`, `2h`, `1d`); `traces`/`logs`/`metrics`/`errors` also support `--detail` and `--watch [seconds]`. Run `npx obyflow <command> --help` for the full flag list on any command.
+
+## Use with a coding agent (MCP)
+
+Let your coding agent investigate with its own model. No LLM provider, API key or model needs to be configured in Obyflow. Add this to your agent's MCP config, using an absolute database path:
+
+```json
+{
+  "mcpServers": {
+    "obyflow": {
+      "command": "npx",
+      "args": ["obyflow", "mcp", "--db", "/path/to/your-app/obyflow.db"]
+    }
+  }
+}
+```
+
+It provides `list_errors` and `investigate_trace`. Data returned by these tools is sent to your agent's model. See the [MCP guide](https://github.com/Obyflow/obyflow#use-with-a-coding-agent-mcp) for details.
 
 ## Instrumenting your app
 
