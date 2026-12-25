@@ -112,6 +112,17 @@ Data returned by these tools is sent to your agent's model. See the [security po
 
 The CLI and the Python SDK's `analysis/` module use separate engines. See the [comparison](./python/obyflow-python/README.md#anomaly-detection-node-vs-python).
 
+## Versioning
+
+`@obyflow/node` and `obyflow-python` are versioned independently and are not required to share a version number. Compatibility between them is defined by the event schema and instrumentation contract they implement, not by matching package versions.
+
+| SDK | Package | Current version |
+|---|---|---|
+| Node.js | `@obyflow/node` | see `packages/node-sdk/package.json` |
+| Python | `obyflow-python` | see `python/obyflow-python/pyproject.toml` |
+
+Any change to the shared event schema, redaction rules, or resource-attribute detection must be applied to both SDKs (see "Cross-SDK parity" in [CONTRIBUTING.md](./CONTRIBUTING.md#cross-sdk-parity)) regardless of their individual version numbers.
+
 ## Contributing
 
 See [CONTRIBUTING.md](./CONTRIBUTING.md) to build from source, run tests and open a pull request.
