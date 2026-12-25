@@ -99,6 +99,18 @@ Let your coding agent investigate with its own model. Obyflow needs no LLM provi
 }
 ```
 
+With Antigravity CLI, you can add the server from the terminal instead:
+
+```bash
+# Node.js
+agy mcp add obyflow -- npx obyflow mcp --db /path/to/your-app/obyflow.db
+
+# Python
+agy mcp add obyflow -- /path/to/your-app/.venv/bin/obyflow-mcp --db /path/to/your-app/obyflow.db
+```
+
+Run one of these, then check it with `agy mcp list`, or `/mcp` inside `agy`.
+
 Then ask: "Use obyflow to investigate the worst error in the last hour."
 
 Without Node.js, run `pip install "obyflow-python[mcp]"` (Python ≥ 3.10) and use `obyflow-mcp` as the command, with `["--db", "/path/to/your-app/obyflow.db"]` as the arguments. See the [Python guide](./python/obyflow-python/README.md#use-with-a-coding-agent-mcp).
