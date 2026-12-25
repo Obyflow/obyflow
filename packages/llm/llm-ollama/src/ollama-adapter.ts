@@ -244,7 +244,7 @@ export class OllamaLLMAdapter implements LLMAdapter {
     const usage = normalizeUsage(inputTokens, outputTokens);
     const tokenWarning = buildTokenWarning(usage, contextLimit);
     const estimatedCostUsd = estimateCostUsd(usage, this.model);
-    const grounding = validateEvidenceGrounding(evidence, evidenceRefs);
+    const grounding = validateEvidenceGrounding(trimmedEvidence, evidenceRefs);
     const contextTrim =
       trim.trimmed_evidence_items + trim.trimmed_what_changed + trim.trimmed_similar_incidents > 0
         ? trim
