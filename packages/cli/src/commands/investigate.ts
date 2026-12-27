@@ -2,7 +2,6 @@ import { Command } from "commander";
 import chalk from "chalk";
 import ora from "ora";
 import {
-  SqliteStore,
   investigateTrace,
   findMostSevereTraceInWindow,
   configExists,
@@ -15,6 +14,7 @@ import type { LLMInvestigationResult } from "@obyflow/llm-core";
 import { createLLMAdapter } from "../llm/create-adapter.js";
 import { parseSince } from "../render/time.js";
 import { renderInvestigationReport } from "../render/investigation.js";
+import { openExistingStore } from "../open-store.js";
 
 interface InvestigateCommandOptions {
   db: string;
@@ -46,7 +46,7 @@ export function registerInvestigateCommand(program: Command): void {
       "local git repo path to correlate commit-type changes against",
     )
     .action(async (traceIdArg: string | undefined, options: InvestigateCommandOptions) => {
-      const store = new SqliteStore(options.db);
+      const store = openExistingStore(program, options.db);
       try {
         let traceId = traceIdArg;
 
