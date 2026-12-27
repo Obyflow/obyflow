@@ -2,7 +2,6 @@ import { Command } from "commander";
 import chalk from "chalk";
 import ora from "ora";
 import {
-  SqliteStore,
   summarizeIncident,
   recordIncidentResolution,
   configExists,
@@ -16,6 +15,7 @@ import type { LLMInvestigationResult } from "@obyflow/llm-core";
 import { createLLMAdapter } from "../llm/create-adapter.js";
 import { parseSince } from "../render/time.js";
 import { renderInvestigationReport } from "../render/investigation.js";
+import { openExistingStore } from "../open-store.js";
 
 interface IncidentSummarizeCommandOptions {
   db: string;
@@ -43,7 +43,7 @@ export function registerIncidentCommand(program: Command): void {
     .option("--cwd <path>", "project directory", ".")
     .option("--config <filename>", "config file name to read", DEFAULT_CONFIG_FILENAME)
     .action(async (options: IncidentSummarizeCommandOptions) => {
-      const store = new SqliteStore(options.db);
+      const store = openExistingStore(program, options.db);
       try {
         const sinceIso = parseSince(options.since);
         if (!sinceIso) {
@@ -154,7 +154,7 @@ export function registerIncidentCommand(program: Command): void {
           return;
         }
 
-        const store = new SqliteStore(options.db);
+        const store = openExistingStore(program, options.db);
         try {
           const updated = recordIncidentResolution(store, {
             traceId,

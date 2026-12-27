@@ -2,7 +2,6 @@ import { Command } from "commander";
 import chalk from "chalk";
 import ora from "ora";
 import {
-  SqliteStore,
   investigateTrace,
   findMostSevereTraceInWindow,
   configExists,
@@ -15,6 +14,7 @@ import type { LLMAdapter } from "@obyflow/llm-core";
 import { createLLMAdapter } from "../llm/create-adapter.js";
 import { parseSince } from "../render/time.js";
 import { renderInvestigationReport } from "../render/investigation.js";
+import { openExistingStore } from "../open-store.js";
 
 interface AskCommandOptions {
   db: string;
@@ -40,7 +40,7 @@ export function registerAskCommand(program: Command): void {
     .option("--cwd <path>", "project directory", ".")
     .option("--config <filename>", "config file name to read", DEFAULT_CONFIG_FILENAME)
     .action(async (question: string, options: AskCommandOptions) => {
-      const store = new SqliteStore(options.db);
+      const store = openExistingStore(program, options.db);
       try {
         let traceId = options.trace;
 

@@ -1,9 +1,10 @@
 import { Command } from "commander";
 import chalk from "chalk";
-import { SqliteStore, getLatency, type LatencyGroup } from "@obyflow/core";
+import { getLatency, type LatencyGroup } from "@obyflow/core";
 import { renderTable, type TableColumn } from "../render/table.js";
 import { parseSince, parseTimeWindowOption } from "../render/time.js";
 import { loadRedactionConfig } from "../render/redaction.js";
+import { openExistingStore } from "../open-store.js";
 
 interface LatencyCommandOptions {
   db: string;
@@ -39,7 +40,7 @@ export function registerLatencyCommand(program: Command): void {
     .option("--service <name>", "filter by service name")
     .option("--since <window>", "time window, e.g. 15m, 2h, 1d", parseTimeWindowOption)
     .action((options: LatencyCommandOptions) => {
-      const store = new SqliteStore(options.db);
+      const store = openExistingStore(program, options.db);
       try {
         const groups = getLatency(
           store,

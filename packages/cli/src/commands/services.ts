@@ -1,8 +1,9 @@
 import { Command } from "commander";
 import chalk from "chalk";
-import { SqliteStore, type ServiceSummary } from "@obyflow/core";
+import type { ServiceSummary } from "@obyflow/core";
 import { renderTable, type TableColumn } from "../render/table.js";
 import { renderServiceDetailCards } from "../render/detail.js";
+import { openExistingStore } from "../open-store.js";
 
 interface ServicesCommandOptions {
   db: string;
@@ -28,7 +29,7 @@ export function registerServicesCommand(program: Command): void {
     .option("--db <path>", "path to the obyflow SQLite database", "obyflow.db")
     .option("--detail", "show full detail cards instead of a table")
     .action((options: ServicesCommandOptions) => {
-      const store = new SqliteStore(options.db);
+      const store = openExistingStore(program, options.db);
       try {
         const summaries = store.getServices();
         if (options.detail) {
