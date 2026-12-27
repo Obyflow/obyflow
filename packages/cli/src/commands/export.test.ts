@@ -95,6 +95,20 @@ describe("OTLP export", () => {
     expect(child.endTimeUnixNano).toBe(child.startTimeUnixNano);
   });
 
+  it("keeps logs linked to the active span without reusing its ID", async () => {
+    const spanId = "00f067aa0ba902b7";
+    const [resource] = await exportSpans([
+      { type: "log", span_id: spanId },
+      { type: "trace", span_id: spanId },
+      { type: "log", span_id: spanId },
+    ]);
+    const [first, active, second] = resource.scopeSpans[0].spans;
+    expect(active.spanId).toBe(spanId);
+    expect(first.parentSpanId).toBe(spanId);
+    expect(second.parentSpanId).toBe(spanId);
+    expect(new Set([first.spanId, active.spanId, second.spanId]).size).toBe(3);
+  });
+
   it("maps SDK UUIDs consistently and gives events without span IDs distinct IDs", async () => {
     const uuid = "11111111-1111-4111-8111-111111111111";
     const [resource] = await exportSpans([

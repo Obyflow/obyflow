@@ -85,10 +85,12 @@ function toOtlpSpan(event: Event) {
   const timestamp = Date.parse(event.timestamp);
   const start = Number.isFinite(timestamp) ? BigInt(timestamp) * 1_000_000n : undefined;
   const duration = event.duration_ms;
+  const isLog = event.type === "log";
+  const spanId = otlpId(event.span_id, 16);
   return {
     traceId: otlpId(event.trace_id, 32) ?? otlpId(event.request_id, 32) ?? fallbackId(event.id, 32),
-    spanId: otlpId(event.span_id, 16) ?? fallbackId(event.id, 16),
-    parentSpanId: otlpId(event.parent_span_id, 16),
+    spanId: !isLog && spanId ? spanId : fallbackId(event.id, 16),
+    parentSpanId: isLog && spanId ? spanId : otlpId(event.parent_span_id, 16),
     name: event.type,
     startTimeUnixNano: start?.toString(),
     endTimeUnixNano:
