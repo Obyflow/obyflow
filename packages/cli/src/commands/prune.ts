@@ -1,7 +1,7 @@
 import { Command } from "commander";
 import chalk from "chalk";
-import { SqliteStore } from "@obyflow/core";
 import { parseSince } from "../render/time.js";
+import { openExistingStore } from "../open-store.js";
 
 interface PruneCommandOptions {
   db: string;
@@ -29,7 +29,7 @@ export function registerPruneCommand(program: Command): void {
         return;
       }
 
-      const store = new SqliteStore(options.db);
+      const store = openExistingStore(program, options.db);
       try {
         const totalToDelete = store.countOlderThan(beforeIso);
 
