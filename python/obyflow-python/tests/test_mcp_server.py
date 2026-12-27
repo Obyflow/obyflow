@@ -79,3 +79,65 @@ def test_does_not_create_a_missing_database(tmp_path):
     path = tmp_path / "missing.db"
     assert _call(path, "list_errors").is_error
     assert not path.exists()
+
+
+def _timed(event_id, event_type, attributes, duration_ms):
+    return validate_event(
+        {
+            "id": event_id,
+            "type": event_type,
+            "trace_id": "t1",
+            "service": "checkout-api",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "duration_ms": duration_ms,
+            "attributes": attributes,
+        }
+    )
+
+
+def test_get_latency_groups_routes_and_uses_nearest_rank(tmp_path):
+    path = tmp_path / "obyflow.db"
+    store = SqliteStore(path)
+    inbound = {"method": "get", "url": "/orders/42?x=1"}
+    outbound = {
+        "method": "GET",
+        "url": "http://user:pw@pay:80/orders/7",
+        "direction": "outbound",
+    }
+    store.insert_many(
+        [_timed(f"in{n}", "trace", inbound, n) for n in range(1, 21)]
+        + [
+            _timed("out", "trace", outbound, 5),
+            _timed(
+                "llm",
+                "llm_call",
+                {"provider": "openai", "model": "m", "latency_ms": 9},
+                None,
+            ),
+            _timed("skip", "llm_call", {"provider": "openai", "model": "m"}, None),
+        ]
+    )
+    store.close()
+
+    groups = json.loads(_call(path, "get_latency", {"since": "1h"}).content[0].text)
+    by_kind = {group["kind"]: group for group in groups}
+
+    assert by_kind["http_in"] == {
+        "service": "checkout-api",
+        "kind": "http_in",
+        "operation": "GET /orders/:id",
+        "count": 20,
+        "p50": 10,
+        "p90": 18,
+        "p95": 19,
+        "low_sample": False,
+    }
+    assert by_kind["http_out"]["operation"] == "GET pay:80/orders/:id"
+    assert by_kind["llm"]["count"] == 1
+    assert by_kind["llm"]["p95"] == 9
+    assert by_kind["llm"]["low_sample"]
+
+
+def test_get_latency_filters_by_service(db_path):
+    result = _call(db_path, "get_latency", {"service": "other"})
+    assert json.loads(result.content[0].text) == []

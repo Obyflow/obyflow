@@ -116,4 +116,12 @@ describe("RemoteExporter", () => {
     store.close();
     rmSync(dir, { recursive: true, force: true });
   });
+
+  it("allows plain http only for a loopback collector", async () => {
+    expect(() => create("http://collector.example.com")).toThrow("must use https");
+    expect(() => create("http://10.0.0.5:4318")).toThrow("must use https");
+    for (const endpoint of ["http://localhost:4318", "http://[::1]:4318", "https://example.com"]) {
+      await create(endpoint).exporter.shutdown();
+    }
+  });
 });

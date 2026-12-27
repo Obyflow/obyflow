@@ -30,6 +30,7 @@ Don't include real secrets or personal data in the report.
 - One token is shared by all services.
 - It does not terminate TLS. Put a TLS reverse proxy in front of it for remote traffic.
 - SDKs redact events before sending them, and the collector redacts them again.
+- SDKs refuse a plain `http` endpoint unless it is a loopback address.
 
 ## MCP servers
 

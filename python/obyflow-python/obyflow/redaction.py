@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 
 from .events import Event
 
@@ -13,10 +13,22 @@ _CC_PATTERN = re.compile(r"^(?:\d[ -]?){13,19}$")
 _SSN_PATTERN = re.compile(r"^\d{3}-\d{2}-\d{4}$")
 _BEARER_PATTERN = re.compile(r"^Bearer\s+\S{10,}$", re.IGNORECASE)
 _BEARER_IN_TEXT = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{10,}", re.IGNORECASE | re.ASCII)
-_URL_CREDENTIALS = re.compile(
-    r"(\b[a-z][a-z0-9+.-]*://)[^\s/?#@]+:[^\s/?#@]+@", re.IGNORECASE | re.ASCII
+_HTTP_USERINFO = re.compile(
+    r"((?:https?|wss?)://)[^\s/?#\"]+@", re.IGNORECASE | re.ASCII
 )
-_ASSIGNMENT = re.compile(r"(?<![A-Za-z0-9_-])([A-Za-z][A-Za-z0-9_-]*)=([^\s&#;,\"']+)")
+_URL_CREDENTIALS = re.compile(r"://[^\s/?#@:\"]*:[^\s/?#\"]+@")
+_ASSIGNED_NAME = re.compile(
+    r"(?<![A-Za-z0-9_-])([A-Za-z][A-Za-z0-9_-]*)"
+    r"(?:\\{0,8}[\"'])?[ \t]*(?:=(?![=>])|:(?!:|//))[ \t]*"
+)
+_ESCAPED_QUOTED_VALUE = re.compile(
+    r"(\\{1,8}([\"']))((?:(?!\\{1,8}\2)[^\r\n])*)(\\{1,8}\2)"
+)
+_QUOTED_VALUE = re.compile(r"([\"'])((?:\\.|(?!\1)[^\\\r\n])*)\1")
+_UNCLOSED_VALUE = re.compile(r"([\"'])[^\s\"'][^\r\n]*")
+_BARE_VALUE = re.compile(
+    r"(?:(?:Basic|Bearer|Digest|Token|ApiKey)[ \t]+)?[^\s&#;,\"']+", re.IGNORECASE
+)
 
 
 def _default_fields() -> List[str]:
@@ -118,15 +130,72 @@ def _is_secret_name(name: str, fields: List[str]) -> bool:
     )
 
 
+def _bracketed_end(text: str, start: int) -> int:
+    depth = 0
+    quote = ""
+    index = start
+    while index < len(text):
+        char = text[index]
+        if char == "\\":
+            index += 1
+        elif quote:
+            if char == quote:
+                quote = ""
+        elif char in "\"'":
+            quote = char
+        elif char in "{[":
+            depth += 1
+        elif char in "}]":
+            depth -= 1
+            if depth == 0:
+                return index + 1
+        index += 1
+    return len(text)
+
+
+def _mask_value(text: str, start: int, quoted_name: bool) -> Optional[Tuple[str, int]]:
+    if text.startswith(("{", "["), start):
+        return REDACTED_PLACEHOLDER, _bracketed_end(text, start)
+    escaped = _ESCAPED_QUOTED_VALUE.match(text, start)
+    if escaped:
+        return f"{escaped[1]}{REDACTED_PLACEHOLDER}{escaped[4]}", escaped.end()
+    quoted = _QUOTED_VALUE.match(text, start)
+    if quoted:
+        if not quoted[2]:
+            return None
+        return f"{quoted[1]}{REDACTED_PLACEHOLDER}{quoted[1]}", quoted.end()
+    unclosed = _UNCLOSED_VALUE.match(text, start)
+    if unclosed:
+        return f"{unclosed[1]}{REDACTED_PLACEHOLDER}", unclosed.end()
+    bare = _BARE_VALUE.match(text, start)
+    if not bare:
+        return None
+    length = len(bare[0].rstrip("}]") if quoted_name else bare[0])
+    return (REDACTED_PLACEHOLDER, start + length) if length else None
+
+
+def _redact_assignments(value: str, fields: List[str]) -> str:
+    parts: List[str] = []
+    copied = 0
+    position = 0
+    while match := _ASSIGNED_NAME.search(value, position):
+        position = match.end()
+        if not _is_secret_name(match[1], fields):
+            continue
+        found = _mask_value(value, position, '"' in match[0] or "'" in match[0])
+        if found is None:
+            continue
+        parts.extend((value[copied:position], found[0]))
+        copied = position = found[1]
+    parts.append(value[copied:])
+    return "".join(parts)
+
+
 def _redact_text(value: str, fields: List[str]) -> str:
     value = _BEARER_IN_TEXT.sub(REDACTED_PLACEHOLDER, value)
-    value = _URL_CREDENTIALS.sub(rf"\g<1>{REDACTED_PLACEHOLDER}@", value)
-    return _ASSIGNMENT.sub(
-        lambda m: f"{m[1]}={REDACTED_PLACEHOLDER}"
-        if _is_secret_name(m[1], fields)
-        else m[0],
-        value,
-    )
+    value = _HTTP_USERINFO.sub(rf"\g<1>{REDACTED_PLACEHOLDER}@", value)
+    value = _URL_CREDENTIALS.sub(f"://{REDACTED_PLACEHOLDER}@", value)
+    return _redact_assignments(value, fields)
 
 
 def _redact_value(
@@ -134,6 +203,12 @@ def _redact_value(
 ) -> Any:
     if value is None:
         return value
+    if (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and _is_secret_name(key, fields)
+    ):
+        return REDACTED_PLACEHOLDER
     if isinstance(value, list):
         return [_redact_value(key, item, fields, sensitive_parent) for item in value]
     if isinstance(value, dict):

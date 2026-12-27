@@ -122,7 +122,7 @@ Without Node.js, run `pip install "obyflow-python[mcp]"` (Python ≥ 3.10) and u
 |---|---|---|
 | `list_errors` | Recent errors with trace ids | Recent errors with trace ids |
 | `investigate_trace` | Events, evidence and confidence rating | Events only |
-| `get_latency` | Latency percentiles | Not yet available |
+| `get_latency` | Latency percentiles | Latency percentiles |
 
 Data returned by these tools is sent to your agent's model. See the [security policy](./SECURITY.md).
 
@@ -140,7 +140,7 @@ By default each SDK writes to a local SQLite file. To follow requests across mac
 obyflow receive --db obyflow.db
 ```
 
-It listens on `127.0.0.1:4318`. Any other `--host` requires `--token` or `OBYFLOW_TOKEN`. The collector does not terminate TLS, so put a TLS reverse proxy in front of it for remote traffic. Old events are removed only when you run `obyflow prune`.
+It listens on `127.0.0.1:4318`. Any other `--host` requires `--token` or `OBYFLOW_TOKEN`. The collector does not terminate TLS, so put a TLS reverse proxy in front of it for remote traffic. The SDKs accept a plain `http` endpoint only for a loopback address such as `127.0.0.1` or `localhost`, and require `https` for every other host. Old events are removed only when you run `obyflow prune`.
 
 ```ts
 const obyflow = start({
