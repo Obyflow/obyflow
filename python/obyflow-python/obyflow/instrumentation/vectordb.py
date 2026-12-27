@@ -1,14 +1,23 @@
 from __future__ import annotations
 
+import inspect
 import math
 import re
 import time
 import uuid
+from collections.abc import Iterator, Mapping
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from ..client import SqliteStore
-from ..context import get_active_request_id, get_active_span_id, get_active_trace_id
+from ..context import (
+    get_active_request_id,
+    get_active_span_id,
+    get_active_trace_context,
+    get_active_trace_id,
+    reset_trace_context,
+    set_trace_context,
+)
 from ..events import validate_event
 from ..resource_attributes import ResourceAttributesInput, resolve_resource_attributes
 from ..tracing_headers import new_span_id
@@ -28,7 +37,11 @@ class VectorDbInstrumentationContext:
         self.resource_attributes = resource_attributes
 
     def emit(
-        self, event_type: str, attributes: Dict[str, Any], duration_ms: Optional[float]
+        self,
+        event_type: str,
+        attributes: Dict[str, Any],
+        duration_ms: Optional[float],
+        timestamp: str | None = None,
     ) -> None:
         candidate = {
             "id": str(uuid.uuid4()),
@@ -41,7 +54,7 @@ class VectorDbInstrumentationContext:
             "host": None,
             "container": None,
             "deployment_id": self.deployment_id,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "timestamp": timestamp or datetime.now(timezone.utc).isoformat(),
             "duration_ms": duration_ms,
             "attributes": attributes,
             "resource_attributes": resolve_resource_attributes(self.resource_attributes),
@@ -68,6 +81,7 @@ def _emit_vector_op(
     result_count: Optional[int],
     similarity_scores: Optional[List[float]],
     latency_ms: float,
+    timestamp: str | None = None,
 ) -> None:
     ctx.emit(
         "vector_op",
@@ -82,6 +96,7 @@ def _emit_vector_op(
             "latency_ms": latency_ms,
         },
         latency_ms,
+        timestamp,
     )
 
 
@@ -398,41 +413,193 @@ def _extract_pgvector_scores(sql: str, rows: list[Any]) -> list[float] | None:
     return [1 / (1 + distance) for distance in distances if 1 + distance > 0] or None
 
 
-def instrument_pgvector_cursor(cursor: Any, ctx: VectorDbInstrumentationContext) -> Any:
-    original_execute = cursor.execute
+_PGVECTOR_SCORE_COLUMNS = ("similarity", "score", "distance")
 
-    def wrapped_execute(
-        query: str, params: Optional[Any] = None, *args: Any, **kwargs: Any
-    ) -> Any:
-        started_at = time.monotonic()
-        result = (
-            original_execute(query, params, *args, **kwargs)
-            if params is not None
-            else original_execute(query, *args, **kwargs)
-        )
-        latency_ms = (time.monotonic() - started_at) * 1000
-        if not _PGVECTOR_OPERATOR_PATTERN.search(query):
-            return result
-        rows: List[Any] = []
+
+def _pg_query_text(query: Any, cursor: Any) -> str:
+    """Return the SQL of a str, bytes or psycopg ``sql.Composable`` query."""
+    if isinstance(query, str):
+        return query
+    if isinstance(query, (bytes, bytearray)):
+        return bytes(query).decode("utf-8", "replace")
+    try:
+        return query.as_string(cursor)
+    except Exception:
+        return str(query)
+
+
+class _PgVectorOperation:
+    """One executed vector statement, whose event waits for the application to read the rows."""
+
+    def __init__(self, sql: str, latency_ms: float):
+        self.sql = sql
+        self.latency_ms = latency_ms
+        self.timestamp = datetime.now(timezone.utc).isoformat()
+        self.trace_context = get_active_trace_context()
+        self.row_count = 0
+        self.columns: list[str] | None = None
+        self.score_rows: list[dict[str, Any]] = []
+
+    def add_rows(self, rows: list[Any], cursor: Any) -> None:
+        if rows and self.columns is None:
+            # A psycopg2 named cursor has no description before its first fetch.
+            self.columns = [column[0] for column in cursor.description or ()]
+        self.row_count += len(rows)
+        for row in rows:
+            if isinstance(row, Mapping):
+                values: Any = row.items()
+            elif isinstance(row, (tuple, list)):
+                values = zip(self.columns or (), row)
+            else:
+                values = ()
+            self.score_rows.append(
+                {
+                    name: value
+                    for name, value in values
+                    if isinstance(name, str) and name.lower() in _PGVECTOR_SCORE_COLUMNS
+                }
+            )
+
+    def emit(self, ctx: VectorDbInstrumentationContext) -> None:
+        # The application can read the rows, or close the cursor, in another trace.
+        token = set_trace_context(self.trace_context)
         try:
-            rows = cursor.fetchall()
-        except Exception:
-            rows = []
-        _emit_vector_op(
-            ctx,
-            "pgvector",
-            _classify_pg_operation(query),
-            _extract_table_name(query),
-            None,
-            None,
-            len(rows) if rows else None,
-            _extract_pgvector_scores(query, rows),
-            latency_ms,
-        )
-        return result
+            _emit_vector_op(
+                ctx,
+                "pgvector",
+                _classify_pg_operation(self.sql),
+                _extract_table_name(self.sql),
+                None,
+                None,
+                self.row_count or None,
+                _extract_pgvector_scores(self.sql, self.score_rows),
+                self.latency_ms,
+                timestamp=self.timestamp,
+            )
+        finally:
+            reset_trace_context(token)
 
-    cursor.execute = wrapped_execute
-    return cursor
+
+class _PgVectorCursorProxy:
+    """Forwards everything to a cursor and notes the rows that the application fetches.
+
+    A proxy, because the methods of the psycopg cursors are read-only.
+    """
+
+    __slots__ = ("_obyflow_ctx", "_obyflow_cursor", "_obyflow_pending")
+
+    def __init__(self, cursor: Any, ctx: VectorDbInstrumentationContext):
+        object.__setattr__(self, "_obyflow_cursor", cursor)
+        object.__setattr__(self, "_obyflow_ctx", ctx)
+        object.__setattr__(self, "_obyflow_pending", None)
+
+    @property
+    def raw_cursor(self) -> Any:
+        """The wrapped cursor, for functions that check its type, like ``sql.Identifier(...).as_string()``."""
+        return self._obyflow_cursor
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("_obyflow_"):
+            raise AttributeError(name)
+        return getattr(self._obyflow_cursor, name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        setattr(self._obyflow_cursor, name, value)
+
+    def __delattr__(self, name: str) -> None:
+        delattr(self._obyflow_cursor, name)
+
+    def _obyflow_send(self) -> None:
+        pending = self._obyflow_pending
+        if pending is not None:
+            object.__setattr__(self, "_obyflow_pending", None)
+            pending.emit(self._obyflow_ctx)
+
+    def _obyflow_fetched(self, rows: list[Any], at_end: bool) -> None:
+        pending = self._obyflow_pending
+        if pending is None:
+            return
+        cursor = self._obyflow_cursor
+        pending.add_rows(rows, cursor)
+        if getattr(cursor, "name", None) is None:
+            # Only a client-side cursor knows the size of the whole result.
+            total = getattr(cursor, "rowcount", None)
+            at_end = at_end or (isinstance(total, int) and 0 <= total <= pending.row_count)
+        if at_end:
+            self._obyflow_send()
+
+    def execute(
+        self, query: Any, params: Any | None = None, *args: Any, **kwargs: Any
+    ) -> _PgVectorCursorProxy:
+        self._obyflow_send()
+        cursor = self._obyflow_cursor
+        started_at = time.monotonic()
+        if params is not None:
+            cursor.execute(query, params, *args, **kwargs)
+        else:
+            cursor.execute(query, *args, **kwargs)
+        latency_ms = (time.monotonic() - started_at) * 1000
+        sql = _pg_query_text(query, cursor)
+        if _PGVECTOR_OPERATOR_PATTERN.search(sql):
+            object.__setattr__(self, "_obyflow_pending", _PgVectorOperation(sql, latency_ms))
+            is_named = getattr(cursor, "name", None) is not None
+            if cursor.description is None and not is_named:
+                self._obyflow_send()  # The statement returns no rows, so nothing will be fetched.
+        return self
+
+    def fetchone(self) -> Any:
+        row = self._obyflow_cursor.fetchone()
+        self._obyflow_fetched([] if row is None else [row], at_end=row is None)
+        return row
+
+    def fetchmany(self, *args: Any, **kwargs: Any) -> Any:
+        rows = self._obyflow_cursor.fetchmany(*args, **kwargs)
+        self._obyflow_fetched(rows, at_end=not rows)
+        return rows
+
+    def fetchall(self) -> Any:
+        rows = self._obyflow_cursor.fetchall()
+        self._obyflow_fetched(rows, at_end=True)
+        return rows
+
+    def __iter__(self) -> Iterator[Any]:
+        for row in self._obyflow_cursor:
+            self._obyflow_fetched([row], at_end=False)
+            yield row
+        self._obyflow_fetched([], at_end=True)
+
+    def __next__(self) -> Any:
+        try:
+            row = next(self._obyflow_cursor)
+        except StopIteration:
+            self._obyflow_fetched([], at_end=True)
+            raise
+        self._obyflow_fetched([row], at_end=False)
+        return row
+
+    def close(self) -> None:
+        self._obyflow_send()
+        self._obyflow_cursor.close()
+
+    def __enter__(self) -> Any:
+        self._obyflow_cursor.__enter__()
+        return self
+
+    def __exit__(self, *exc_info: object) -> Any:
+        self._obyflow_send()
+        return self._obyflow_cursor.__exit__(*exc_info)
+
+
+def instrument_pgvector_cursor(cursor: Any, ctx: VectorDbInstrumentationContext) -> Any:
+    """Return a proxy of a psycopg2 or psycopg 3 cursor that reports its vector statements.
+
+    Use the returned cursor, because the given one stays as it is. An event is sent when the application has read the
+    rows, or else with the next ``execute()``, ``close()`` or the end of a ``with`` block. Functions that need a real
+    cursor take ``raw_cursor``. An async cursor is returned unchanged, without events.
+    """
+    if isinstance(cursor, _PgVectorCursorProxy) or inspect.iscoroutinefunction(cursor.execute):
+        return cursor
+    return _PgVectorCursorProxy(cursor, ctx)
 
 
 def instrument_milvus_client(client: Any, ctx: VectorDbInstrumentationContext) -> Any:

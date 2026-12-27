@@ -50,6 +50,16 @@ handle.instrument.pinecone(index)
 handle.instrument.langchain()
 ```
 
+For pgvector, use the cursor that `pgvector()` returns. It is a proxy around the psycopg2 or psycopg 3 cursor, which itself stays unchanged:
+
+```python
+with handle.instrument.pgvector(connection.cursor()) as cursor:
+    cursor.execute("SELECT id, embedding <-> %s::vector AS distance FROM docs ORDER BY distance LIMIT 5", (query,))
+    rows = cursor.fetchall()
+```
+
+The event is sent when your code has read all rows, and otherwise with the next `execute()`, `close()` or the end of the `with` block. Pass `cursor.raw_cursor` to functions that need a real cursor, such as `sql.Identifier("docs").as_string(cursor.raw_cursor)`. Async cursors are returned unchanged and send no events.
+
 For manual trace-context propagation, use `with_trace_context` as a scoped context manager instead of the lower-level `set_trace_context`/`reset_trace_context` pair:
 
 ```python
