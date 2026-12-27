@@ -84,6 +84,7 @@ More on instrumentation: [Python SDK](./python/obyflow-python/README.md) (Flask,
 | `obyflow incident summarize` | Summarize the most severe incidents |
 | `obyflow usage` | Show token usage and estimated cost |
 | `obyflow export --format csv --out events.csv` | Export events |
+| `obyflow prune --older-than 30d --dry-run` | Preview old events and telemetry failure records to delete |
 
 Run `obyflow --help` for every command, or see the [CLI guide](./packages/cli/README.md).
 
@@ -140,7 +141,7 @@ By default each SDK writes to a local SQLite file. To follow requests across mac
 obyflow receive --db obyflow.db
 ```
 
-It listens on `127.0.0.1:4318`. Any other `--host` requires `--token` or `OBYFLOW_TOKEN`. The collector does not terminate TLS, so put a TLS reverse proxy in front of it for remote traffic. The SDKs accept a plain `http` endpoint only for a loopback address such as `127.0.0.1` or `localhost`, and require `https` for every other host. Old events are removed only when you run `obyflow prune`.
+It listens on `127.0.0.1:4318`. Any other `--host` requires `--token` or `OBYFLOW_TOKEN`. The collector does not terminate TLS, so put a TLS reverse proxy in front of it for remote traffic. The SDKs accept a plain `http` endpoint only for a loopback address such as `127.0.0.1` or `localhost`, and require `https` for every other host. Old events and telemetry failure records are removed only when you run `obyflow prune --yes`. Incident history is retained for finding similar past incidents.
 
 ```ts
 const obyflow = start({

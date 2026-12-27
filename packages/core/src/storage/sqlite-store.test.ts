@@ -1,4 +1,8 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import Database from "better-sqlite3";
 import { SqliteStore, rowToEvent } from "./sqlite-store.js";
 import type { Event } from "../event-model/event.schema.js";
 
@@ -62,6 +66,106 @@ describe("SqliteStore", () => {
     );
 
     expect(store.countOlderThan("2026-03-01T00:00:00.000Z")).toBe(2);
+  });
+
+  it("prunes old telemetry failures and events while preserving the cutoff and incidents", () => {
+    const old = "2026-01-01T00:00:00.000Z";
+    const cutoff = "2026-03-01T00:00:00.123Z";
+    const pythonCutoff = "2026-03-01T00:00:00.123000+00:00";
+    const pythonNewer = "2026-03-01T00:00:00.123001+00:00";
+    const recent = "2026-04-01T00:00:00.000Z";
+    const pythonOlder = "2026-03-01T00:00:00.122999+00:00";
+    const timestamps = [old, cutoff, pythonCutoff, pythonNewer, recent, pythonOlder];
+    timestamps.forEach((timestamp, i) => {
+      store.insert(makeEvent({ id: `prune-${i}`, timestamp }));
+      store.recordTelemetryFailure({ operation: "export", reason: `failure-${i}`, timestamp });
+    });
+
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date(old));
+      store.recordIncident({
+        traceId: "past-incident",
+        windowStart: old,
+        windowEnd: old,
+        services: ["checkout-service"],
+        fingerprint: "past-fingerprint",
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+    const incidents = store.getRecentIncidents();
+    expect(incidents).toHaveLength(1);
+    expect(incidents[0].created_at).toBe(old);
+
+    // Keep the public event-count return values even when failure rows are pruned too.
+    expect(store.countOlderThan(cutoff)).toBe(2);
+    expect(store.countPrunableRecords(cutoff)).toEqual({ events: 2, telemetryFailures: 2 });
+    expect(store.countAll()).toBe(6);
+    expect(store.getTelemetryFailureCount()).toBe(6);
+    expect(store.prune(cutoff)).toBe(2);
+    expect(store.countAll()).toBe(4);
+    expect(store.getTelemetryFailures().map((row) => row.reason).sort()).toEqual([
+      "failure-1", "failure-2", "failure-3", "failure-4",
+    ]);
+    expect(store.getRecentIncidents()).toEqual(incidents);
+    expect(store.countPrunableRecords(cutoff)).toEqual({ events: 0, telemetryFailures: 0 });
+    expect(store.pruneWithCounts(cutoff)).toEqual({ events: 0, telemetryFailures: 0 });
+  });
+
+  it("conservatively retains rows in the cutoff millisecond for direct sub-millisecond calls", () => {
+    const timestamps = [
+      "2026-03-01T00:00:00.122999Z",
+      "2026-03-01T00:00:00.123998Z",
+      "2026-03-01T00:00:00.123999Z",
+      "2026-03-01T00:00:00.1239999Z",
+      "2026-03-01T00:00:00.124Z",
+    ];
+    timestamps.forEach((timestamp, i) => {
+      store.insert(makeEvent({ id: `sub-ms-${i}`, timestamp }));
+      store.recordTelemetryFailure({ operation: "export", reason: `failure-${i}`, timestamp });
+    });
+    const cutoff = "2026-03-01T00:00:00.123999Z";
+    expect(store.countOlderThan(cutoff)).toBe(1);
+    expect(store.countPrunableRecords(cutoff)).toEqual({ events: 1, telemetryFailures: 1 });
+    expect(store.prune(cutoff)).toBe(1);
+    expect(store.countAll()).toBe(4);
+    expect(store.getTelemetryFailureCount()).toBe(4);
+  });
+
+  it("removes old telemetry failures even when there are no old events", () => {
+    const old = "2026-01-01T00:00:00.000Z";
+    store.recordTelemetryFailure({ operation: "export", reason: "old", timestamp: old });
+    expect(store.getTelemetryFailureCount()).toBe(1);
+    expect(store.prune("2026-03-01T00:00:00.000Z")).toBe(0);
+    expect(store.getTelemetryFailureCount()).toBe(0);
+  });
+
+  it("rolls back event deletion if telemetry failure deletion fails", () => {
+    const dir = mkdtempSync(join(tmpdir(), "obyflow-prune-"));
+    const path = join(dir, "test.db");
+    const fileStore = new SqliteStore(path);
+    try {
+      const old = "2026-01-01T00:00:00.000Z";
+      fileStore.insert(makeEvent({ timestamp: old }));
+      fileStore.recordTelemetryFailure({ operation: "export", reason: "old", timestamp: old });
+      const db = new Database(path);
+      try {
+        db.exec(`
+          CREATE TRIGGER reject_failure_delete BEFORE DELETE ON telemetry_failures
+          BEGIN SELECT RAISE(ABORT, 'blocked for test'); END;
+        `);
+      } finally {
+        db.close();
+      }
+
+      expect(() => fileStore.pruneWithCounts("2026-03-01T00:00:00.000Z")).toThrow("blocked for test");
+      expect(fileStore.countAll()).toBe(1);
+      expect(fileStore.getTelemetryFailureCount()).toBe(1);
+    } finally {
+      fileStore.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("round-trips attributes as JSON via rowToEvent", () => {

@@ -13,7 +13,7 @@ interface PruneCommandOptions {
 export function registerPruneCommand(program: Command): void {
   program
     .command("prune")
-    .description("Delete stored events older than a given age, freeing up database space")
+    .description("Delete stored events and telemetry failure records older than a given age, freeing up database space")
     .option("--db <path>", "path to the obyflow SQLite database", "obyflow.db")
     .option("--older-than <window>", "age threshold, e.g. 30d, 12h, 45m", parseTimeWindowOption, "30d")
     .option("--yes", "skip the confirmation prompt and delete immediately")
@@ -31,29 +31,36 @@ export function registerPruneCommand(program: Command): void {
 
       const store = openExistingStore(program, options.db);
       try {
-        const totalToDelete = store.countOlderThan(beforeIso);
-
         if (options.dryRun) {
+          const counts = store.countPrunableRecords(beforeIso);
+          console.log(chalk.green(`${counts.events} event(s) would be deleted.`));
           console.log(
-            chalk.green(`${totalToDelete} event(s) would be deleted.`),
+            chalk.green(`${counts.telemetryFailures} telemetry failure record(s) would be deleted.`),
           );
           return;
         }
 
         if (!options.yes) {
+          const counts = store.countPrunableRecords(beforeIso);
           console.log(
             chalk.yellow(
-              `This will permanently delete events older than ${beforeIso} from ${options.db} ` +
-                `(${totalToDelete} event(s) would be deleted).`,
+              `This will permanently delete events and telemetry failure records older than ${beforeIso} from ${options.db} ` +
+                `(${counts.events} event(s) and ${counts.telemetryFailures} telemetry failure record(s) would be deleted).`,
             ),
           );
           console.log(chalk.dim("Re-run with --yes to confirm."));
           return;
         }
 
-        const deleted = store.prune(beforeIso);
-        console.log(chalk.green(`Deleted ${deleted} event(s) older than ${beforeIso}.`));
+        const deleted = store.pruneWithCounts(beforeIso);
+        console.log(chalk.green(`Deleted ${deleted.events} event(s) older than ${beforeIso}.`));
+        console.log(
+          chalk.green(`Deleted ${deleted.telemetryFailures} telemetry failure record(s) older than ${beforeIso}.`),
+        );
         console.log(chalk.dim(`${store.countAll()} event(s) remain in ${options.db}.`));
+        console.log(
+          chalk.dim(`${store.getTelemetryFailureCount()} telemetry failure record(s) remain in ${options.db}.`),
+        );
       } finally {
         store.close();
       }
