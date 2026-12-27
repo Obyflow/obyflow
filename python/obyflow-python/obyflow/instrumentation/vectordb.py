@@ -41,7 +41,7 @@ class VectorDbInstrumentationContext:
         event_type: str,
         attributes: Dict[str, Any],
         duration_ms: Optional[float],
-        timestamp: Optional[str] = None,
+        timestamp: str | None = None,
     ) -> None:
         candidate = {
             "id": str(uuid.uuid4()),
@@ -81,7 +81,7 @@ def _emit_vector_op(
     result_count: Optional[int],
     similarity_scores: Optional[List[float]],
     latency_ms: float,
-    timestamp: Optional[str] = None,
+    timestamp: str | None = None,
 ) -> None:
     ctx.emit(
         "vector_op",
@@ -437,10 +437,10 @@ class _PgVectorOperation:
         self.timestamp = datetime.now(timezone.utc).isoformat()
         self.trace_context = get_active_trace_context()
         self.row_count = 0
-        self.columns: Optional[List[str]] = None
-        self.score_rows: List[Dict[str, Any]] = []
+        self.columns: list[str] | None = None
+        self.score_rows: list[dict[str, Any]] = []
 
-    def add_rows(self, rows: List[Any], cursor: Any) -> None:
+    def add_rows(self, rows: list[Any], cursor: Any) -> None:
         if rows and self.columns is None:
             # A psycopg2 named cursor has no description before its first fetch.
             self.columns = [column[0] for column in cursor.description or ()]
@@ -486,7 +486,7 @@ class _PgVectorCursorProxy:
     A proxy, because the methods of the psycopg cursors are read-only.
     """
 
-    __slots__ = ("_obyflow_cursor", "_obyflow_ctx", "_obyflow_pending")
+    __slots__ = ("_obyflow_ctx", "_obyflow_cursor", "_obyflow_pending")
 
     def __init__(self, cursor: Any, ctx: VectorDbInstrumentationContext):
         object.__setattr__(self, "_obyflow_cursor", cursor)
@@ -515,7 +515,7 @@ class _PgVectorCursorProxy:
             object.__setattr__(self, "_obyflow_pending", None)
             pending.emit(self._obyflow_ctx)
 
-    def _obyflow_fetched(self, rows: List[Any], at_end: bool) -> None:
+    def _obyflow_fetched(self, rows: list[Any], at_end: bool) -> None:
         pending = self._obyflow_pending
         if pending is None:
             return
@@ -529,8 +529,8 @@ class _PgVectorCursorProxy:
             self._obyflow_send()
 
     def execute(
-        self, query: Any, params: Optional[Any] = None, *args: Any, **kwargs: Any
-    ) -> "_PgVectorCursorProxy":
+        self, query: Any, params: Any | None = None, *args: Any, **kwargs: Any
+    ) -> _PgVectorCursorProxy:
         self._obyflow_send()
         cursor = self._obyflow_cursor
         started_at = time.monotonic()
@@ -581,11 +581,11 @@ class _PgVectorCursorProxy:
         self._obyflow_send()
         self._obyflow_cursor.close()
 
-    def __enter__(self) -> "_PgVectorCursorProxy":
+    def __enter__(self) -> Any:
         self._obyflow_cursor.__enter__()
         return self
 
-    def __exit__(self, *exc_info: Any) -> Any:
+    def __exit__(self, *exc_info: object) -> Any:
         self._obyflow_send()
         return self._obyflow_cursor.__exit__(*exc_info)
 
