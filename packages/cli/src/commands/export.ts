@@ -1,4 +1,5 @@
 import { Command, InvalidArgumentError } from "commander";
+import { createHash } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import chalk from "chalk";
 import { SqliteStore, rowToEvent } from "@obyflow/core";
@@ -66,7 +67,28 @@ function toCsv(events: Event[]): string {
   return lines.join("\n");
 }
 
-function toOtlp(events: Event[]): unknown {
+const OTLP_SPAN_ID_RE = /^[0-9a-f]{16}$/i;
+
+function toOtlpSpanId(raw: string): string {
+  if (OTLP_SPAN_ID_RE.test(raw)) {
+    return raw.toLowerCase();
+  }
+  return createHash("sha256").update(raw).digest("hex").slice(0, 16);
+}
+
+function toOtlpAttributes(record: Record<string, unknown>): Array<{
+  key: string;
+  value: { stringValue: string };
+}> {
+  return Object.entries(record).map(([key, value]) => ({
+    key,
+    value: {
+      stringValue: typeof value === "string" ? value : JSON.stringify(value),
+    },
+  }));
+}
+
+export function toOtlp(events: Event[]): unknown {
   const byService = new Map<string, Event[]>();
   for (const event of events) {
     const list = byService.get(event.service) ?? [];
@@ -75,34 +97,60 @@ function toOtlp(events: Event[]): unknown {
   }
 
   return {
-    resourceSpans: Array.from(byService.entries()).map(([service, serviceEvents]) => ({
-      resource: {
-        attributes: [{ key: "service.name", value: { stringValue: service } }],
-      },
-      scopeSpans: [
-        {
-          scope: { name: "obyflow" },
-          spans: serviceEvents.map((event) => ({
-            traceId: event.trace_id ?? undefined,
-            spanId: event.request_id ?? event.id,
-            name: event.type,
-            startTimeUnixNano: event.timestamp
-              ? String(Date.parse(event.timestamp) * 1e6)
-              : undefined,
-            attributes: Object.entries(event.attributes ?? {}).map(([key, value]) => ({
-              key,
-              value: {
-                stringValue: typeof value === "string" ? value : JSON.stringify(value),
-              },
-            })),
-            status:
-              event.severity === "error" || event.severity === "critical"
-                ? { code: 2 }
-                : { code: 1 },
-          })),
+    resourceSpans: Array.from(byService.entries()).map(([service, serviceEvents]) => {
+      const resourceAttrs: Record<string, unknown> = {};
+      for (const event of serviceEvents) {
+        if (event.resource_attributes && typeof event.resource_attributes === "object") {
+          for (const [key, value] of Object.entries(event.resource_attributes)) {
+            if (key !== "service.name" && !(key in resourceAttrs)) {
+              resourceAttrs[key] = value;
+            }
+          }
+        }
+      }
+
+      return {
+        resource: {
+          attributes: [
+            { key: "service.name", value: { stringValue: service } },
+            ...toOtlpAttributes(resourceAttrs),
+          ],
         },
-      ],
-    })),
+        scopeSpans: [
+          {
+            scope: { name: "obyflow" },
+            spans: serviceEvents.map((event) => {
+              const startMs = event.timestamp ? Date.parse(event.timestamp) : Number.NaN;
+              const startNs = Number.isFinite(startMs)
+                ? BigInt(Math.round(startMs)) * 1_000_000n
+                : undefined;
+              const endNs =
+                startNs !== undefined &&
+                typeof event.duration_ms === "number" &&
+                Number.isFinite(event.duration_ms)
+                  ? startNs + BigInt(Math.round(event.duration_ms * 1e6))
+                  : undefined;
+
+              return {
+                traceId: event.trace_id ?? undefined,
+                spanId: toOtlpSpanId(event.span_id ?? event.request_id ?? event.id),
+                parentSpanId: event.parent_span_id
+                  ? toOtlpSpanId(event.parent_span_id)
+                  : undefined,
+                name: event.type,
+                startTimeUnixNano: startNs !== undefined ? String(startNs) : undefined,
+                endTimeUnixNano: endNs !== undefined ? String(endNs) : undefined,
+                attributes: toOtlpAttributes(event.attributes ?? {}),
+                status:
+                  event.severity === "error" || event.severity === "critical"
+                    ? { code: 2 }
+                    : { code: 1 },
+              };
+            }),
+          },
+        ],
+      };
+    }),
   };
 }
 
