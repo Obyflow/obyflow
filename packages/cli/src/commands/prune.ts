@@ -1,6 +1,6 @@
 import { Command } from "commander";
 import chalk from "chalk";
-import { parseSince } from "../render/time.js";
+import { parseSince, parseTimeWindowOption } from "../render/time.js";
 import { openExistingStore } from "../open-store.js";
 
 interface PruneCommandOptions {
@@ -15,7 +15,7 @@ export function registerPruneCommand(program: Command): void {
     .command("prune")
     .description("Delete stored events older than a given age, freeing up database space")
     .option("--db <path>", "path to the obyflow SQLite database", "obyflow.db")
-    .option("--older-than <window>", "age threshold, e.g. 30d, 12h, 45m", "30d")
+    .option("--older-than <window>", "age threshold, e.g. 30d, 12h, 45m", parseTimeWindowOption, "30d")
     .option("--yes", "skip the confirmation prompt and delete immediately")
     .option("--dry-run", "show what would be deleted without deleting")
     .action((options: PruneCommandOptions) => {

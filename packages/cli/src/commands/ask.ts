@@ -12,7 +12,7 @@ import {
 import { LLMConfigError } from "@obyflow/llm-core";
 import type { LLMAdapter } from "@obyflow/llm-core";
 import { createLLMAdapter } from "../llm/create-adapter.js";
-import { parseSince } from "../render/time.js";
+import { parseSince, parseTimeWindowOption } from "../render/time.js";
 import { renderInvestigationReport } from "../render/investigation.js";
 import { openExistingStore } from "../open-store.js";
 
@@ -33,6 +33,7 @@ export function registerAskCommand(program: Command): void {
     .option(
       "--since <window>",
       "time window to search for relevant context, e.g. 15m, 2h, 1d",
+      parseTimeWindowOption,
       "15m",
     )
     .option("--service <n>", "restrict the search to a service")
