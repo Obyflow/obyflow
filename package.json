@@ -7,7 +7,7 @@
   "scripts": {
     "build": "turbo run build",
     "test": "turbo run test",
-    "lint": "turbo run lint",
+    "lint": "pnpm exec eslint .",
     "dev": "turbo run dev",
     "clean": "pnpm -r exec rm -rf dist",
     "version:sync": "node scripts/sync-version.mjs",
