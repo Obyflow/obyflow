@@ -21,6 +21,21 @@ function extractTableName(sql: string): string | null {
   return match ? match[1] : null;
 }
 
+// Map distances to a higher-is-better score for retrieval diagnosis, like the other adapters.
+// <#> returns the negative inner product, so its sign is turned instead.
+function extractScores(sql: string, rows: Array<Record<string, unknown>>): number[] | null {
+  const similarities = extractNumericField(rows, ["similarity", "score"]);
+  if (similarities) return similarities;
+  const distances = extractNumericField(rows, ["distance"]);
+  if (!distances) return null;
+  const scores = sql.includes("<#>")
+    ? distances.filter(Number.isFinite).map((distance) => 0 - distance)
+    : distances
+        .filter((distance) => Number.isFinite(distance) && 1 + distance > 0)
+        .map((distance) => 1 / (1 + distance));
+  return scores.length > 0 ? scores : null;
+}
+
 export function instrumentPgVectorClient<T extends PgVectorClientLike>(
   client: T,
   ctx: InstrumentationContext,
@@ -35,7 +50,7 @@ export function instrumentPgVectorClient<T extends PgVectorClientLike>(
       operation: classifyPgOperation(sql),
       collection: extractTableName(sql),
       result_count: Array.isArray(rows) ? rows.length : null,
-      similarity_scores: extractNumericField(rows, ["distance", "similarity", "score"]),
+      similarity_scores: extractScores(sql, rows),
       latency_ms: latencyMs,
     });
     return result;
