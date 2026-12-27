@@ -1,4 +1,4 @@
-import { Command } from "commander";
+import { Command, InvalidArgumentError } from "commander";
 import { writeFileSync } from "node:fs";
 import chalk from "chalk";
 import { SqliteStore, rowToEvent } from "@obyflow/core";
@@ -11,9 +11,24 @@ interface ExportCommandOptions {
   type?: string;
   since?: string;
   until?: string;
-  limit?: string;
-  format: string;
+  limit?: number;
+  format: "json" | "csv" | "otlp";
   out?: string;
+}
+
+function parseLimit(value: string): number {
+  const limit = Number(value);
+  if (!/^\d+$/.test(value) || !Number.isSafeInteger(limit) || limit <= 0) {
+    throw new InvalidArgumentError("Limit must be a positive integer.");
+  }
+  return limit;
+}
+
+function parseFormat(value: string): ExportCommandOptions["format"] {
+  if (value !== "json" && value !== "csv" && value !== "otlp") {
+    throw new InvalidArgumentError("Format must be json, csv, or otlp.");
+  }
+  return value;
 }
 
 function toCsvValue(value: unknown): string {
@@ -100,8 +115,8 @@ export function registerExportCommand(program: Command): void {
     .option("--type <type>", "filter by event type")
     .option("--since <window>", "time window, e.g. 15m, 2h, 1d", parseTimeWindowOption)
     .option("--until <window>", "upper bound time window, e.g. 1h", parseTimeWindowOption)
-    .option("--limit <n>", "max number of events to export")
-    .option("--format <format>", "json | csv | otlp", "json")
+    .option("--limit <n>", "max number of events to export", parseLimit)
+    .option("--format <format>", "json | csv | otlp", parseFormat, "json")
     .option("--out <file>", "write output to a file instead of stdout")
     .action((options: ExportCommandOptions) => {
       const store = new SqliteStore(options.db);
@@ -111,7 +126,7 @@ export function registerExportCommand(program: Command): void {
           service: options.service,
           sinceIso: parseSince(options.since),
           untilIso: parseSince(options.until),
-          limit: options.limit ? Number(options.limit) : undefined,
+          limit: options.limit,
         });
         const events = rows.map(rowToEvent);
 
