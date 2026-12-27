@@ -4,12 +4,13 @@ import { SqliteStore, rowToEvent } from "@obyflow/core";
 import { estimateCostUsd } from "@obyflow/llm-core";
 import { renderTable, type TableColumn } from "../render/table.js";
 import { parseSince, parseTimeWindowOption } from "../render/time.js";
+import { parseLimit } from "./limit.js";
 
 interface UsageCommandOptions {
   db: string;
   service?: string;
   since?: string;
-  limit: string;
+  limit?: number;
 }
 
 interface UsageRow {
@@ -48,21 +49,26 @@ export function registerUsageCommand(program: Command): void {
     .option("--db <path>", "path to the obyflow SQLite database", "obyflow.db")
     .option("--service <name>", "filter by service name")
     .option("--since <window>", "time window, e.g. 15m, 2h, 1d", parseTimeWindowOption)
-    .option("--limit <n>", "max number of llm_call events to scan", "1000")
+    .option("--limit <n>", "count only the newest n matching calls (default: all)", parseLimit)
     .action((options: UsageCommandOptions) => {
       const store = new SqliteStore(options.db);
       try {
-        const rows = store.getRecent({
+        const filter = {
           type: "llm_call",
           service: options.service,
           sinceIso: parseSince(options.since),
-          limit: Number(options.limit) || 1000,
-        });
-        const events = rows.map(rowToEvent);
+        };
+        // One extra row distinguishes truncation from an exact match without a count query.
+        const rows = options.limit === undefined
+          ? store.exportEvents(filter).reverse()
+          : store.getRecent({ ...filter, limit: options.limit + 1 });
+        const truncated = options.limit !== undefined && rows.length > options.limit;
+        if (truncated) rows.pop();
 
         const byService = new Map<string, UsageRow>();
 
-        for (const event of events) {
+        for (const row of rows) {
+          const event = rowToEvent(row);
           const attrs = event.attributes as Record<string, unknown>;
           const model = typeof attrs["model"] === "string" ? (attrs["model"] as string) : "unknown";
           const inputTokens =
@@ -134,6 +140,9 @@ export function registerUsageCommand(program: Command): void {
               `\n${totals.calls} llm_call event(s) across ${usageRows.length} service(s)  ·  ${formatTokens(totals.totalTokens)} tokens  ·  est. cost ${formatCost(totals)}`,
             ),
           );
+          if (truncated) {
+            console.log(chalk.dim(`Showing the newest ${options.limit} calls; older matching calls were omitted.`));
+          }
           if (totals.hasUnknownCost) {
             console.log(
               chalk.dim(
