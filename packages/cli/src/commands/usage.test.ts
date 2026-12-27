@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach, vi } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Command } from "commander";
@@ -9,6 +9,7 @@ import { registerUsageCommand } from "./usage.js";
 function buildProgram(): Command {
   const program = new Command();
   program.exitOverride();
+  program.configureOutput({ writeErr: () => {} });
   registerUsageCommand(program);
   return program;
 }
@@ -47,8 +48,58 @@ describe("obyflow usage", () => {
   let dir: string;
 
   afterEach(() => {
+    vi.restoreAllMocks();
     if (dir) rmSync(dir, { recursive: true, force: true });
   });
+
+  it("counts all matching calls even when more than 1000 fall within --since", async () => {
+    dir = mkdtempSync(join(tmpdir(), "obyflow-cli-usage-"));
+    const dbPath = join(dir, "test.db");
+    const call = { service: "api", model: "m", promptTokens: 100, completionTokens: 50 };
+    seedLlmCalls(dbPath, Array.from({ length: 1500 }, () => call));
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+
+    await buildProgram().parseAsync(["usage", "--db", dbPath, "--since", "1h"], { from: "user" });
+
+    const output = log.mock.calls.flat().join("\n");
+    expect(output).toContain("1500 llm_call event(s)");
+    expect(output).toContain("225,000 tokens");
+    expect(output).not.toContain("omitted");
+  });
+
+  it.each([["1", "100 tokens", true], ["2", "300 tokens", false]] as const)(
+    "counts the newest %s matching calls and reports only actual truncation",
+    async (limit, tokens, truncated) => {
+      dir = mkdtempSync(join(tmpdir(), "obyflow-cli-usage-"));
+      const dbPath = join(dir, "test.db");
+      seedLlmCalls(dbPath, [
+        { service: "other", model: "m", promptTokens: 500, completionTokens: 0 },
+        { service: "api", model: "m", promptTokens: 100, completionTokens: 0 },
+        { service: "api", model: "m", promptTokens: 200, completionTokens: 0 },
+      ]);
+      const log = vi.spyOn(console, "log").mockImplementation(() => {});
+      await buildProgram().parseAsync(
+        ["usage", "--db", dbPath, "--service", "api", "--limit", limit],
+        { from: "user" },
+      );
+
+      const output = log.mock.calls.flat().join("\n");
+      expect(output).toContain(tokens);
+      expect(output).toContain(`${limit} llm_call event(s)`);
+      expect(output.includes("omitted")).toBe(truncated);
+    },
+  );
+
+  it.each(["abc", "0", "-1", "1.5", "1e3", "9007199254740992"])(
+    "rejects invalid limit %s before opening the database",
+    async (limit) => {
+      dir = mkdtempSync(join(tmpdir(), "obyflow-cli-usage-"));
+      const dbPath = join(dir, "missing.db");
+      await expect(buildProgram().parseAsync(["usage", "--db", dbPath, "--limit", limit], { from: "user" }))
+        .rejects.toMatchObject({ code: "commander.invalidArgument", message: expect.stringContaining("positive integer") });
+      expect(existsSync(dbPath)).toBe(false);
+    },
+  );
 
   it("aggregates token counts per service", async () => {
     dir = mkdtempSync(join(tmpdir(), "obyflow-cli-usage-"));

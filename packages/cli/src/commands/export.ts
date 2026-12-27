@@ -6,6 +6,7 @@ import { rowToEvent } from "@obyflow/core";
 import type { Event, EventRow } from "@obyflow/core";
 import { parseSince, parseTimeWindowOption } from "../render/time.js";
 import { openExistingStore } from "../open-store.js";
+import { parseLimit } from "./limit.js";
 
 interface ExportCommandOptions {
   db: string;
@@ -16,14 +17,6 @@ interface ExportCommandOptions {
   limit?: number;
   format: "json" | "csv" | "otlp";
   out?: string;
-}
-
-function parseLimit(value: string): number {
-  const limit = Number(value);
-  if (!/^\d+$/.test(value) || !Number.isSafeInteger(limit) || limit <= 0) {
-    throw new InvalidArgumentError("Limit must be a positive integer.");
-  }
-  return limit;
 }
 
 function parseFormat(value: string): ExportCommandOptions["format"] {

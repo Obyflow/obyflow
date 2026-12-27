@@ -69,6 +69,19 @@
     {"name": "secrets inside free text are redacted", "attributes": {"message": "login password=hunter2 with Bearer abcdefghij1234"}, "expected": {"message": "login password=[REDACTED] with [REDACTED]"}},
     {"name": "credentials in a url are redacted", "attributes": {"target": "postgres://bob:pw@db/app"}, "expected": {"target": "postgres://[REDACTED]@db/app"}},
     {"name": "strings nested under a sensitive key are redacted", "attributes": {"password": {"value": "x", "length": 1}}, "expected": {"password": {"value": "[REDACTED]", "length": 1}}},
-    {"name": "token counts in free text are kept", "attributes": {"message": "max_tokens=100 done"}, "expected": {"message": "max_tokens=100 done"}}
+    {"name": "token counts in free text are kept", "attributes": {"message": "max_tokens=100 done"}, "expected": {"message": "max_tokens=100 done"}},
+    {"name": "password-only url credentials are redacted", "attributes": {"target": "redis://:pw@host/0"}, "expected": {"target": "redis://[REDACTED]@host/0"}},
+    {"name": "url password containing an at sign is fully redacted", "attributes": {"target": "postgres://bob:p@ss@db/app"}, "expected": {"target": "postgres://[REDACTED]@db/app"}},
+    {"name": "quoted secret assignments are redacted", "attributes": {"message": "password=\"two words\" api_key='abc' user=\"bob\""}, "expected": {"message": "password=\"[REDACTED]\" api_key='[REDACTED]' user=\"bob\""}},
+    {"name": "secrets inside another quoted value are redacted", "attributes": {"message": "href=\"/a?token=abc&page=2\""}, "expected": {"message": "href=\"/a?token=[REDACTED]&page=2\""}},
+    {"name": "colon separated secrets are redacted", "attributes": {"message": "password: hunter2 token:abc user: bob"}, "expected": {"message": "password: [REDACTED] token:[REDACTED] user: bob"}},
+    {"name": "authorization scheme and credential are redacted together", "attributes": {"message": "Authorization: Basic dXNlcjpwdw== sent"}, "expected": {"message": "Authorization: [REDACTED] sent"}},
+    {"name": "secrets in embedded json are redacted", "attributes": {"message": "body {\"password\":\"a \\\"b\\\" c\",\"pin_token\": 1234,\"user\":\"bob\"} end"}, "expected": {"message": "body {\"password\":\"[REDACTED]\",\"pin_token\": [REDACTED],\"user\":\"bob\"} end"}},
+    {"name": "objects under a secret name in embedded json are redacted", "attributes": {"message": "got {\"password\":{\"value\":\"x}\",\"n\":[1]},\"ok\":true}"}, "expected": {"message": "got {\"password\":[REDACTED],\"ok\":true}"}},
+    {"name": "secrets in escaped json are redacted", "attributes": {"message": "{\\\"password\\\":\\\"hunter2\\\",\\\"a\\\":1}"}, "expected": {"message": "{\\\"password\\\":\\\"[REDACTED]\\\",\\\"a\\\":1}"}},
+    {"name": "an unclosed quoted secret is redacted to the end of the line", "attributes": {"message": "password=\"hunter two\nnext"}, "expected": {"message": "password=\"[REDACTED]\nnext"}},
+    {"name": "comparisons, namespaces and token counts are kept", "attributes": {"message": "token == expected, Token::parse, max_tokens: 100, \"prompt_tokens\":5"}, "expected": {"message": "token == expected, Token::parse, max_tokens: 100, \"prompt_tokens\":5"}},
+    {"name": "token used as a url username is redacted", "attributes": {"target": "https://ghp_abc123@github.com/x", "remote": "git+https://abc123@host/r", "ssh": "ssh://git@host/r"}, "expected": {"target": "https://[REDACTED]@github.com/x", "remote": "git+https://[REDACTED]@host/r", "ssh": "ssh://git@host/r"}},
+    {"name": "numbers under secret keys are redacted and token counts are kept", "attributes": {"password": 1234, "api_token": [5, 6], "prompt_tokens": 7, "max_tokens": 8}, "expected": {"password": "[REDACTED]", "api_token": ["[REDACTED]", "[REDACTED]"], "prompt_tokens": 7, "max_tokens": 8}}
   ]
 }

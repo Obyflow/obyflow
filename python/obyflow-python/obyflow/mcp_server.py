@@ -20,6 +20,7 @@ except ImportError as exc:
     ) from exc
 
 from .client import _load_redaction_config, row_to_event
+from .latency import compute_latency
 from .redaction import redact_event
 
 MAX_TRACE_EVENTS = 200
@@ -144,6 +145,27 @@ def create_mcp_server(db_path: str = "obyflow.db") -> MCPServer:
                 },
                 indent=2,
             )
+
+    @server.tool(
+        description="Get p50, p90 and p95 latency in milliseconds for each service "
+        "and operation. Groups marked low_sample have fewer than 20 calls.",
+        structured_output=False,
+    )
+    def get_latency(since: Since = None, service: Optional[str] = None) -> str:
+        conditions = ["type IN ('trace', 'llm_call', 'vector_op')"]
+        params: List[Any] = []
+        if service:
+            conditions.append("service = ?")
+            params.append(service)
+        since_iso = _since_iso(since)
+        if since_iso:
+            conditions.append("timestamp >= ?")
+            params.append(since_iso)
+        where = " AND ".join(conditions)
+        with closing(connect()) as conn:
+            rows = conn.execute(f"SELECT * FROM events WHERE {where}", params)
+            events = (redact_event(row_to_event(row), redaction) for row in rows)
+            return json.dumps(compute_latency(events), indent=2)
 
     return server
 

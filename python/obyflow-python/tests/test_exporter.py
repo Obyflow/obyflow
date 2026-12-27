@@ -3,6 +3,8 @@ import logging
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import pytest
+
 from obyflow.client import SqliteStore
 from obyflow.context import TraceContext, with_trace_context
 from obyflow.events import validate_event
@@ -115,3 +117,75 @@ def test_log_handler_uses_the_active_trace(tmp_path):
     assert events[0].attributes["password"] == "[REDACTED]"
     assert events[0].attributes["user"] == "u1"
     store.close()
+
+
+def test_redirects_are_not_followed(tmp_path):
+    hits = []
+
+    class Redirect(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["content-length"]))
+            hits.append(self.path)
+            self.send_response(302)
+            self.send_header("location", "/elsewhere")
+            self.send_header("content-length", "0")
+            self.end_headers()
+
+        def do_GET(self):
+            hits.append(self.path)
+            self.send_response(200)
+            self.send_header("content-length", "0")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Redirect)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    failures = []
+    exporter = RemoteExporter(
+        f"http://127.0.0.1:{server.server_port}",
+        DEFAULT_REDACTION_CONFIG,
+        failures.append,
+        token="secret",
+    )
+    exporter.enqueue(
+        validate_event(
+            {
+                "id": "e1",
+                "type": "error",
+                "service": "svc",
+                "timestamp": "2026-01-01T00:00:00Z",
+                "attributes": {"message": "x"},
+            }
+        )
+    )
+    exporter.shutdown()
+    server.shutdown()
+
+    assert hits == ["/v1/traces"]
+    assert any("HTTP 302" in reason for reason in failures)
+
+
+def test_non_finite_numbers_are_sent_as_null(tmp_path):
+    store = SqliteStore(tmp_path / "obyflow.db")
+    logger = logging.getLogger("non-finite")
+    handler = ObyflowLogHandler("svc", store)
+    logger.addHandler(handler)
+    logger.warning("x", extra={"ratio": float("nan"), "limit": float("inf")})
+    logger.removeHandler(handler)
+
+    row = store._conn.execute("SELECT attributes FROM events").fetchone()
+    attributes = json.loads(row["attributes"], parse_constant=pytest.fail)
+    store.close()
+
+    assert attributes["ratio"] is None
+    assert attributes["limit"] is None
+
+
+def test_plain_http_is_only_allowed_for_loopback():
+    for endpoint in ("http://collector.example.com", "http://10.0.0.5:4318"):
+        with pytest.raises(ValueError, match="must use https"):
+            RemoteExporter(endpoint, DEFAULT_REDACTION_CONFIG, print)
+    for endpoint in ("http://localhost:4318", "http://[::1]:4318", "https://a.test"):
+        RemoteExporter(endpoint, DEFAULT_REDACTION_CONFIG, print).shutdown()
