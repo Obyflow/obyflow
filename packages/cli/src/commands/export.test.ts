@@ -43,6 +43,51 @@ describe("export options", () => {
   });
 });
 
+describe("CSV export", () => {
+  it("CSV export includes span, parent span and resource attribute columns", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "obyflow-export-csv-"));
+    const db = join(dir, "events.db");
+    const out = join(dir, "events.csv");
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const resourceAttributes = { git_sha: "a1b2c3", note: 'x,"y"' };
+      const store = new SqliteStore(db);
+      try {
+        store.insert({
+          id: "csv-event-0",
+          service: "checkout",
+          type: "trace",
+          trace_id: "0123456789abcdef0123456789abcdef",
+          request_id: "shared-request",
+          timestamp: new Date(1700000000001).toISOString(),
+          duration_ms: null,
+          host: null,
+          container: null,
+          deployment_id: null,
+          attributes: {},
+          severity: null,
+          span_id: "1111111111111111",
+          parent_span_id: null,
+          resource_attributes: resourceAttributes,
+        });
+      } finally {
+        store.close();
+      }
+      await program().parseAsync(["export", "--format", "csv", "--db", db, "--out", out], { from: "user" });
+      const [header, row] = readFileSync(out, "utf8").trimEnd().split("\n");
+      expect(header).toBe([
+        "id", "type", "trace_id", "request_id", "service", "host", "container", "deployment_id",
+        "timestamp", "duration_ms", "severity", "attributes", "span_id", "parent_span_id", "resource_attributes",
+      ].join(","));
+      const escapedResource = `"${JSON.stringify(resourceAttributes).replace(/"/g, '""')}"`;
+      expect(row.endsWith(`,{},1111111111111111,,${escapedResource}`)).toBe(true);
+    } finally {
+      log.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("OTLP export", () => {
   async function exportSpans(events: Partial<Event>[]) {
     const dir = mkdtempSync(join(tmpdir(), "obyflow-export-"));

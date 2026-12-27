@@ -50,6 +50,9 @@ const CSV_HEADERS = [
   "duration_ms",
   "severity",
   "attributes",
+  "span_id",
+  "parent_span_id",
+  "resource_attributes",
 ] as const;
 
 function toCsv(events: Event[]): string {
