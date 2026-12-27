@@ -7,6 +7,7 @@ from obyflow.instrumentation.vectordb import (
     instrument_chroma_collection,
     instrument_openai_embeddings_client,
     instrument_pinecone_index,
+    instrument_weaviate_client,
 )
 
 
@@ -113,3 +114,83 @@ def test_instrument_openai_embeddings_client_emits_embedding(tmp_path):
     assert rows[0].type == "embedding"
     assert rows[0].attributes["provider"] == "openai"
     assert rows[0].attributes["dimensions"] == 3
+
+
+class FakeWeaviateClient:
+    def __init__(self, payload):
+        self._payload = payload
+
+    def query(self, params):
+        return self._payload
+
+
+def test_instrument_weaviate_client_converts_distances_to_similarity_scores(tmp_path):
+    store = SqliteStore(tmp_path / "obyflow.db")
+    ctx = VectorDbInstrumentationContext(service="svc", store=store)
+    client = instrument_weaviate_client(
+        FakeWeaviateClient(
+            {
+                "data": {
+                    "Get": {
+                        "Docs": [
+                            {"id": "a", "_additional": {"distance": 0.05}},
+                            {"id": "b", "_additional": {"distance": 0.1}},
+                            {
+                                "id": "c",
+                                "_additional": {"certainty": None, "distance": 1},
+                            },
+                            {"id": "d", "_additional": {"distance": -1}},
+                            {"id": "e", "_additional": {"distance": float("nan")}},
+                        ]
+                    }
+                }
+            }
+        ),
+        ctx,
+    )
+
+    token = set_trace_context(
+        TraceContext(trace_id="trace-weaviate-dist", request_id="req-wd")
+    )
+    try:
+        client.query({"className": "Docs", "limit": 3})
+    finally:
+        reset_trace_context(token)
+
+    rows = store.get_by_trace_id("trace-weaviate-dist")
+    assert len(rows) == 1
+    scores = rows[0].attributes["similarity_scores"]
+    assert len(scores) == 3
+    assert abs(scores[0] - (1 / 1.05)) < 1e-9
+    assert abs(scores[1] - (1 / 1.1)) < 1e-9
+    assert scores[2] == 0.5
+    assert scores[0] > scores[1]
+
+
+def test_instrument_weaviate_client_preserves_certainty_scores(tmp_path):
+    store = SqliteStore(tmp_path / "obyflow.db")
+    ctx = VectorDbInstrumentationContext(service="svc", store=store)
+    client = instrument_weaviate_client(
+        FakeWeaviateClient(
+            {
+                "objects": [
+                    {"id": "a", "_additional": {"certainty": 0.88, "distance": 0.24}},
+                    {"id": "b", "_additional": {"certainty": 0, "distance": 2}},
+                    {"id": "c", "_additional": {"certainty": 0.35}},
+                ]
+            }
+        ),
+        ctx,
+    )
+
+    token = set_trace_context(
+        TraceContext(trace_id="trace-weaviate-cert", request_id="req-wc")
+    )
+    try:
+        client.query({"className": "Docs", "limit": 3})
+    finally:
+        reset_trace_context(token)
+
+    rows = store.get_by_trace_id("trace-weaviate-cert")
+    assert len(rows) == 1
+    assert rows[0].attributes["similarity_scores"] == [0.88, 0, 0.35]

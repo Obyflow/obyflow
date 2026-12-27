@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
+import { diagnoseRetrievalLayer } from "@obyflow/core";
 import { instrumentWeaviateClient } from "./weaviate.js";
 import type { InstrumentationContext } from "./types.js";
 
@@ -114,5 +115,71 @@ describe("instrumentWeaviateClient", () => {
     await expect(client[method]({ className: "Docs" })).rejects.toBe(error);
     expect(original).toHaveBeenCalledOnce();
     expect(emit).not.toHaveBeenCalled();
+  });
+
+  it("converts distance-only results to higher-is-better similarity scores for retrieval diagnosis", async () => {
+    const events: any[] = [];
+    const client = instrumentWeaviateClient(
+      {
+        query: vi.fn().mockResolvedValue({
+          data: {
+            Get: {
+              Docs: [
+                { id: "a", _additional: { distance: 0.05 } },
+                { id: "b", _additional: { distance: 0.1 } },
+                { id: "c", _additional: { certainty: null, distance: 1 } },
+                { id: "d", _additional: { distance: -1 } },
+                { id: "e", _additional: { distance: Number.NaN } },
+              ],
+            },
+          },
+        }),
+      },
+      {
+        service: "svc",
+        emit: (partial) => {
+          events.push({ id: "evt-1", timestamp: "2026-12-27T00:00:00.000Z", ...partial });
+        },
+      },
+    );
+
+    await client.query({ className: "Docs", limit: 5 });
+
+    expect(events).toHaveLength(1);
+    const scores = events[0].attributes.similarity_scores;
+    expect(scores).toHaveLength(3);
+    expect(scores[0]).toBeCloseTo(1 / 1.05, 10);
+    expect(scores[1]).toBeCloseTo(1 / 1.1, 10);
+    expect(scores[2]).toBeCloseTo(0.5, 10);
+    expect(scores[0]).toBeGreaterThan(scores[1]);
+
+    const diagnosis = diagnoseRetrievalLayer({ vector_ops: events, embeddings: [] });
+    expect(diagnosis.signals.some((s) => s.type === "low_similarity")).toBe(false);
+  });
+
+  it("preserves certainty scores unchanged when certainty is present", async () => {
+    const emit = vi.fn();
+    const client = instrumentWeaviateClient(
+      {
+        query: vi.fn().mockResolvedValue({
+          objects: [
+            { id: "a", _additional: { certainty: 0.88, distance: 0.24 } },
+            { id: "b", _additional: { certainty: 0, distance: 2 } },
+            { id: "c", _additional: { certainty: 0.35 } },
+          ],
+        }),
+      },
+      { service: "svc", emit },
+    );
+
+    await client.query({ className: "Docs", limit: 3 });
+
+    expect(emit).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        attributes: expect.objectContaining({
+          similarity_scores: [0.88, 0, 0.35],
+        }),
+      }),
+    );
   });
 });

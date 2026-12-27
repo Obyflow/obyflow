@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import re
 import time
 import uuid
@@ -499,6 +500,30 @@ def instrument_milvus_client(client: Any, ctx: VectorDbInstrumentationContext) -
     return client
 
 
+def _extract_weaviate_similarity_score(item: Any) -> float | None:
+    if not isinstance(item, dict):
+        return None
+    additional = item.get("_additional")
+    if not isinstance(additional, dict):
+        return None
+    certainty = additional.get("certainty")
+    if (
+        isinstance(certainty, (int, float))
+        and not isinstance(certainty, bool)
+        and math.isfinite(certainty)
+    ):
+        return float(certainty)
+    distance = additional.get("distance")
+    if (
+        isinstance(distance, (int, float))
+        and not isinstance(distance, bool)
+        and math.isfinite(distance)
+        and 1 + distance > 0
+    ):
+        return 1 / (1 + distance)
+    return None
+
+
 def instrument_weaviate_client(client: Any, ctx: VectorDbInstrumentationContext) -> Any:
     if hasattr(client, "query"):
         original_query = client.query
@@ -520,9 +545,8 @@ def instrument_weaviate_client(client: Any, ctx: VectorDbInstrumentationContext)
                 items = result.get("objects", []) or []
             scores: List[float] = []
             for item in items:
-                additional = item.get("_additional", {}) if isinstance(item, dict) else {}
-                score = additional.get("certainty", additional.get("distance"))
-                if isinstance(score, (int, float)):
+                score = _extract_weaviate_similarity_score(item)
+                if score is not None:
                     scores.append(score)
             _emit_vector_op(
                 ctx,

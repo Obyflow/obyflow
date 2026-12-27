@@ -6,6 +6,21 @@ interface WeaviateQueryResult {
   objects?: unknown[];
 }
 
+function extractWeaviateSimilarityScore(item: unknown): number | null {
+  if (!item || typeof item !== "object") return null;
+  const additional = (item as { _additional?: Record<string, unknown> })._additional;
+  if (!additional || typeof additional !== "object") return null;
+  const certainty = additional.certainty;
+  if (typeof certainty === "number" && Number.isFinite(certainty)) {
+    return certainty;
+  }
+  const distance = additional.distance;
+  if (typeof distance === "number" && Number.isFinite(distance) && 1 + distance > 0) {
+    return 1 / (1 + distance);
+  }
+  return null;
+}
+
 export function instrumentWeaviateClient<T extends WeaviateClientLike>(
   client: T,
   ctx: InstrumentationContext,
@@ -25,8 +40,8 @@ export function instrumentWeaviateClient<T extends WeaviateClientLike>(
         result_count: Array.isArray(items) ? items.length : null,
         similarity_scores: Array.isArray(items)
           ? items
-              .map((item: any) => item?._additional?.certainty ?? item?._additional?.distance)
-              .filter((score: any) => typeof score === "number")
+              .map((item: unknown) => extractWeaviateSimilarityScore(item))
+              .filter((score): score is number => score !== null)
           : null,
         latency_ms: latencyMs,
       });
