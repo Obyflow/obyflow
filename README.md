@@ -76,6 +76,9 @@ More on instrumentation: [Python SDK](./python/obyflow-python/README.md) (Flask,
 | Command | What it does |
 |---|---|
 | `obyflow traces` / `logs` / `errors` | Browse recorded events |
+| `obyflow logs --trace <id>` | List the logs of one trace |
+| `obyflow latency --since 1h` | Show p50, p90 and p95 latency per service and operation |
+| `obyflow receive` | Collect traces and logs from other services |
 | `obyflow investigate <traceId>` | Investigate one trace |
 | `obyflow ask "why did checkout fail?"` | Ask a question (needs an LLM provider) |
 | `obyflow incident summarize` | Summarize the most severe incidents |
@@ -119,8 +122,77 @@ Without Node.js, run `pip install "obyflow-python[mcp]"` (Python ≥ 3.10) and u
 |---|---|---|
 | `list_errors` | Recent errors with trace ids | Recent errors with trace ids |
 | `investigate_trace` | Events, evidence and confidence rating | Events only |
+| `get_latency` | Latency percentiles | Not yet available |
 
 Data returned by these tools is sent to your agent's model. See the [security policy](./SECURITY.md).
+
+`investigate_trace` returns up to 200 events, choosing errors and slow spans first, and reports how many were left out. If the database is on another machine, run the server there over SSH with key login:
+
+```json
+{ "command": "ssh", "args": ["user@host", "obyflow", "mcp", "--db", "/path/to/obyflow.db"] }
+```
+
+## Services on several machines
+
+By default each SDK writes to a local SQLite file. To follow requests across machines, run one collector and point the SDKs at it.
+
+```bash
+obyflow receive --db obyflow.db
+```
+
+It listens on `127.0.0.1:4318`. Any other `--host` requires `--token` or `OBYFLOW_TOKEN`. The collector does not terminate TLS, so put a TLS reverse proxy in front of it for remote traffic. Old events are removed only when you run `obyflow prune`.
+
+```ts
+const obyflow = start({
+  service: "checkout-api",
+  endpoint: "https://collector.example.com",
+  token: process.env.OBYFLOW_TOKEN,
+});
+
+process.on("SIGTERM", async () => {
+  await obyflow.stop();
+  process.exit(0);
+});
+```
+
+```python
+handle = start(
+    service="checkout-api",
+    endpoint="https://collector.example.com",
+    token=os.environ["OBYFLOW_TOKEN"],
+)
+```
+
+With an `endpoint`, events are sent in batches and are not stored locally, so `getTrace` returns nothing. The local database records only export failures. Events can be lost if the collector stays unavailable.
+
+Outbound requests carry the W3C `traceparent` header along with the `x-obyflow-*` headers.
+
+### Application logs
+
+```ts
+const pinoLogger = pino({}, obyflow.instrument.pino());
+const winstonLogger = winston.createLogger({ transports: [obyflow.instrument.winston()] });
+```
+
+```python
+logging.getLogger().addHandler(handle.instrument.log_handler())
+```
+
+### Sending OTLP from other apps
+
+`obyflow receive` accepts OTLP/HTTP JSON on `/v1/traces` and `/v1/logs`, with optional gzip, up to 4 MB per request. Protobuf and gRPC are not supported.
+
+| OTLP | Obyflow |
+|---|---|
+| `service.name`, `deployment.id`, `host.name`, `container.id` | `service`, `deployment_id`, `host`, `container` |
+| `gen_ai.system` or `gen_ai.provider.name`, `gen_ai.request.model` or `gen_ai.response.model` | `llm_call` `provider`, `model` |
+| `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens` | `prompt_tokens`, `completion_tokens` |
+| `gen_ai.operation.name` = `embeddings` | `embedding` event |
+| `db.system.name`, `db.operation.name` for a vector database | `vector_op` `db_provider`, `operation` |
+| `http.request.method`, `http.route`, `url.path` or `url.full`, `http.response.status_code` | `method`, `route`, `url`, `status_code` |
+| Span status, HTTP status, log severity number | `severity` |
+
+The SDKs send these attributes too, and carry the full event in `obyflow.*` attributes. A batch sent twice is stored once. Logs from other sources without an `obyflow.event.id` attribute may be duplicated.
 
 ## Anomaly detection: Node vs Python
 

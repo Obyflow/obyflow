@@ -2,7 +2,7 @@ import http from "node:http";
 import { randomUUID } from "node:crypto";
 import type { SqliteStore } from "@obyflow/core";
 import type { Event } from "@obyflow/core";
-import { extractInboundTraceHeaders } from "@obyflow/core";
+import { extractInboundTraceHeaders, newSpanId, newTraceId } from "@obyflow/core";
 import { runWithTraceContext } from "../context.js";
 import { resolveResourceAttributes, ResourceAttributesInput } from "../resource-attributes.js";
 
@@ -35,9 +35,9 @@ export function instrumentHttp(options: HttpInstrumentationOptions): void {
     const req = args[0] as http.IncomingMessage;
     const res = args[1] as http.ServerResponse;
 
-    const { traceId, parentSpanId } = extractInboundTraceHeaders(req.headers, randomUUID);
+    const { traceId, parentSpanId } = extractInboundTraceHeaders(req.headers, newTraceId);
     const requestId = randomUUID();
-    const spanId = randomUUID();
+    const spanId = newSpanId();
     const startedAt = Date.now();
     const timestamp = new Date(startedAt).toISOString();
 

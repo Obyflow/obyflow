@@ -18,6 +18,10 @@ export {
   instrumentCohereEmbeddings,
 } from "./instrumentation/vectordb.js";
 export type { VectorDbInstrumentationOptions } from "./instrumentation/vectordb.js";
+export { createPinoDestination, createWinstonTransport } from "./instrumentation/logs.js";
+export type { LogInstrumentationOptions } from "./instrumentation/logs.js";
+export { RemoteExporter, RemoteStore } from "./exporter.js";
+export type { RemoteExporterOptions, RemoteExporterSettings } from "./exporter.js";
 export { instrumentLangChain } from "./instrumentation/langchain.js";
 export type { LangChainInstrumentationOptions } from "./instrumentation/langchain.js";
 export { runWithTraceContext, getActiveTraceContext, getActiveTraceId, getActiveRequestId } from "./context.js";

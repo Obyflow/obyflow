@@ -10,6 +10,7 @@ from ..client import SqliteStore
 from ..context import get_active_request_id, get_active_span_id, get_active_trace_id
 from ..events import validate_event
 from ..resource_attributes import ResourceAttributesInput, resolve_resource_attributes
+from ..tracing_headers import new_span_id, new_trace_id
 
 _PREVIEW_MAX_CHARS = 500
 
@@ -130,12 +131,12 @@ class FrameworkInstrumentationContext:
         duration_ms: Optional[float],
         severity: Optional[str] = None,
     ) -> None:
-        trace_id = get_active_trace_id() or str(uuid.uuid4())
+        trace_id = get_active_trace_id() or new_trace_id()
         candidate = {
             "id": str(uuid.uuid4()),
             "type": event_type,
             "trace_id": trace_id,
-            "span_id": str(uuid.uuid4()),
+            "span_id": new_span_id(),
             "parent_span_id": get_active_span_id(),
             "request_id": get_active_request_id(),
             "service": self.service,

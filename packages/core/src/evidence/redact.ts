@@ -83,26 +83,52 @@ function valueLooksSensitive(value: string): boolean {
   );
 }
 
-function redactValue(key: string, value: unknown, fields: string[]): unknown {
+function isSecretName(name: string, fields: string[]): boolean {
+  const normalizedName = normalizeKey(name);
+  return fields.some((field) => {
+    const normalizedField = normalizeKey(field);
+    return normalizedField.length > 0 && normalizedName.endsWith(normalizedField);
+  });
+}
+
+function redactText(value: string, fields: string[]): string {
+  return value
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{10,}/gi, REDACTED_PLACEHOLDER)
+    .replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^\s/?#@]+:[^\s/?#@]+@/gi, `$1${REDACTED_PLACEHOLDER}@`)
+    .replace(
+      /(?<![A-Za-z0-9_-])([A-Za-z][A-Za-z0-9_-]*)=([^\s&#;,"']+)/g,
+      (match, name: string) =>
+        isSecretName(name, fields) ? `${name}=${REDACTED_PLACEHOLDER}` : match,
+    );
+}
+
+function redactValue(
+  key: string,
+  value: unknown,
+  fields: string[],
+  sensitiveParent = false,
+): unknown {
   if (value === null || value === undefined) return value;
 
   if (Array.isArray(value)) {
-    return value.map((item) => redactValue(key, item, fields));
+    return value.map((item) => redactValue(key, item, fields, sensitiveParent));
   }
 
   if (typeof value === "object") {
+    const sensitive = sensitiveParent || keyMatchesField(key, fields);
     const result: Record<string, unknown> = {};
     for (const [childKey, childValue] of Object.entries(
       value as Record<string, unknown>,
     )) {
-      result[childKey] = redactValue(childKey, childValue, fields);
+      result[childKey] = redactValue(childKey, childValue, fields, sensitive);
     }
     return result;
   }
 
   if (typeof value === "string") {
-    if (keyMatchesField(key, fields)) return REDACTED_PLACEHOLDER;
+    if (sensitiveParent || keyMatchesField(key, fields)) return REDACTED_PLACEHOLDER;
     if (valueLooksSensitive(value)) return REDACTED_PLACEHOLDER;
+    return redactText(value, fields);
   }
 
   return value;
@@ -127,5 +153,8 @@ export function redactEvent(
   return {
     ...event,
     attributes: redactAttributes(event.attributes, config),
+    ...(event.resource_attributes
+      ? { resource_attributes: redactAttributes(event.resource_attributes, config) }
+      : {}),
   };
 }

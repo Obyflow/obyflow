@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { newTraceId } from "@obyflow/core";
 import { validateEvent } from "@obyflow/core";
 import type { SqliteStore, Event } from "@obyflow/core";
 import type {
@@ -36,7 +37,7 @@ function buildContext(options: LangChainInstrumentationOptions): Instrumentation
         timestamp: partial.timestamp ?? new Date().toISOString(),
         resource_attributes: resolveResourceAttributes(options.resourceAttributes),
         ...partial,
-        trace_id: activeTraceId ?? partial.trace_id ?? randomUUID(),
+        trace_id: activeTraceId ?? partial.trace_id ?? newTraceId(),
       };
       const event: Event = validateEvent(candidate);
       try {

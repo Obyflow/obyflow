@@ -64,6 +64,11 @@
       "name": "harmless metadata key author is kept while authorization is redacted",
       "attributes": { "author": "Jane", "authorization": "opaque-value" },
       "expected": { "author": "Jane", "authorization": "[REDACTED]" }
-    }
+    },
+    {"name": "secret query parameters in a url are redacted", "attributes": {"url": "/a?access_token=abc123&api_key=zz&page=2"}, "expected": {"url": "/a?access_token=[REDACTED]&api_key=[REDACTED]&page=2"}},
+    {"name": "secrets inside free text are redacted", "attributes": {"message": "login password=hunter2 with Bearer abcdefghij1234"}, "expected": {"message": "login password=[REDACTED] with [REDACTED]"}},
+    {"name": "credentials in a url are redacted", "attributes": {"target": "postgres://bob:pw@db/app"}, "expected": {"target": "postgres://[REDACTED]@db/app"}},
+    {"name": "strings nested under a sensitive key are redacted", "attributes": {"password": {"value": "x", "length": 1}}, "expected": {"password": {"value": "[REDACTED]", "length": 1}}},
+    {"name": "token counts in free text are kept", "attributes": {"message": "max_tokens=100 done"}, "expected": {"message": "max_tokens=100 done"}}
   ]
 }

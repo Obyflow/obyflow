@@ -63,6 +63,31 @@ describe("obyflow mcp", () => {
     expect(body.events[0].attributes.message).toBe("payment gateway timeout");
   });
 
+  it("reports latency percentiles", async () => {
+    const dbPath = seed();
+    const store = new SqliteStore(dbPath);
+    store.insert({
+      id: "e2",
+      type: "trace",
+      trace_id: "t2",
+      request_id: null,
+      service: "checkout-api",
+      host: null,
+      container: null,
+      deployment_id: null,
+      timestamp: new Date().toISOString(),
+      duration_ms: 40,
+      severity: "info",
+      attributes: { method: "GET", url: "/orders/42" },
+    });
+    store.close();
+    const client = await connect(dbPath);
+    const result = await client.callTool({ name: "get_latency", arguments: { since: "1h" } });
+    expect(JSON.parse(textOf(result))).toMatchObject([
+      { operation: "GET /orders/:id", count: 1, p95: 40, low_sample: true },
+    ]);
+  });
+
   it("reports an unknown trace as an error", async () => {
     const client = await connect(seed());
     const result = await client.callTool({ name: "investigate_trace", arguments: { trace_id: "nope" } });

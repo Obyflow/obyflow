@@ -3,6 +3,7 @@ import https from "node:https";
 import { randomUUID } from "node:crypto";
 import type { SqliteStore } from "@obyflow/core";
 import type { Event } from "@obyflow/core";
+import { formatTraceparent, newSpanId } from "@obyflow/core";
 import { getActiveTraceContext } from "../context.js";
 import { resolveResourceAttributes, ResourceAttributesInput } from "../resource-attributes.js";
 
@@ -87,13 +88,15 @@ function wrapRequestFn(
       return req;
     }
 
-    const spanId = randomUUID();
+    const spanId = newSpanId();
     const parentSpanId = context.spanId ?? null;
     const traceId = context.traceId;
     const requestId = context.requestId;
 
     req.setHeader("x-obyflow-trace-id", context.traceId);
     req.setHeader("x-obyflow-parent-span-id", spanId);
+    const traceparent = formatTraceparent(context.traceId, spanId);
+    if (traceparent) req.setHeader("traceparent", traceparent);
 
     const startedAt = Date.now();
     let method = "GET";
@@ -151,7 +154,7 @@ function wrapFetch(original: typeof fetch): typeof fetch {
       return original(input, init);
     }
 
-    const spanId = randomUUID();
+    const spanId = newSpanId();
     const parentSpanId = context.spanId ?? null;
     const traceId = context.traceId;
     const requestId = context.requestId;
@@ -163,6 +166,8 @@ function wrapFetch(original: typeof fetch): typeof fetch {
     const headers = new Headers(init?.headers ?? (typeof input === "object" && "headers" in input ? input.headers : undefined));
     headers.set("x-obyflow-trace-id", context.traceId);
     headers.set("x-obyflow-parent-span-id", spanId);
+    const traceparent = formatTraceparent(context.traceId, spanId);
+    if (traceparent) headers.set("traceparent", traceparent);
 
     try {
       const response = await original(input, { ...init, headers });

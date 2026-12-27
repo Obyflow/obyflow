@@ -29,7 +29,17 @@
       "headers": { "X-Obyflow-Trace-Id": "trace-case", "X-Obyflow-Parent-Span-Id": "span-case" },
       "expectedTraceId": "trace-case",
       "expectedParentSpanId": "span-case"
-    }
+    },
+    {"name": "valid traceparent is used", "headers": {"traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"}, "expectedTraceId": "4bf92f3577b34da6a3ce929d0e0e4736", "expectedParentSpanId": "00f067aa0ba902b7"},
+    {"name": "traceparent wins over x-obyflow headers", "headers": {"traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00", "x-obyflow-trace-id": "trace-abc", "x-obyflow-parent-span-id": "span-1"}, "expectedTraceId": "4bf92f3577b34da6a3ce929d0e0e4736", "expectedParentSpanId": "00f067aa0ba902b7"},
+    {"name": "all-zero traceparent trace id falls back to x-obyflow headers", "headers": {"traceparent": "00-00000000000000000000000000000000-00f067aa0ba902b7-01", "x-obyflow-trace-id": "trace-abc", "x-obyflow-parent-span-id": "span-1"}, "expectedTraceId": "trace-abc", "expectedParentSpanId": "span-1"},
+    {"name": "all-zero traceparent span id is ignored", "headers": {"traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01"}, "expectedTraceId": "GENERATED", "expectedParentSpanId": null},
+    {"name": "uppercase traceparent is ignored", "headers": {"traceparent": "00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01"}, "expectedTraceId": "GENERATED", "expectedParentSpanId": null},
+    {"name": "traceparent version ff is ignored", "headers": {"traceparent": "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"}, "expectedTraceId": "GENERATED", "expectedParentSpanId": null},
+    {"name": "version 00 traceparent with extra data is ignored", "headers": {"traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra"}, "expectedTraceId": "GENERATED", "expectedParentSpanId": null},
+    {"name": "later traceparent version with extra data is accepted", "headers": {"traceparent": "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra"}, "expectedTraceId": "4bf92f3577b34da6a3ce929d0e0e4736", "expectedParentSpanId": "00f067aa0ba902b7"},
+    {"name": "all-zero x-obyflow ids are ignored", "headers": {"x-obyflow-trace-id": "00000000000000000000000000000000", "x-obyflow-parent-span-id": "0000000000000000"}, "expectedTraceId": "GENERATED", "expectedParentSpanId": null},
+    {"name": "legacy uuid ids remain accepted", "headers": {"x-obyflow-trace-id": "123e4567-e89b-12d3-a456-426614174000"}, "expectedTraceId": "123e4567-e89b-12d3-a456-426614174000", "expectedParentSpanId": null}
   ],
   "generatedIdSentinel": "GENERATED_TEST_ID"
 }
