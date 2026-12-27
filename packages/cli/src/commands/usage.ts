@@ -1,9 +1,10 @@
 import { Command } from "commander";
 import chalk from "chalk";
-import { SqliteStore, rowToEvent } from "@obyflow/core";
+import { rowToEvent } from "@obyflow/core";
 import { estimateCostUsd } from "@obyflow/llm-core";
 import { renderTable, type TableColumn } from "../render/table.js";
 import { parseSince, parseTimeWindowOption } from "../render/time.js";
+import { openExistingStore } from "../open-store.js";
 
 interface UsageCommandOptions {
   db: string;
@@ -50,7 +51,7 @@ export function registerUsageCommand(program: Command): void {
     .option("--since <window>", "time window, e.g. 15m, 2h, 1d", parseTimeWindowOption)
     .option("--limit <n>", "max number of llm_call events to scan", "1000")
     .action((options: UsageCommandOptions) => {
-      const store = new SqliteStore(options.db);
+      const store = openExistingStore(program, options.db);
       try {
         const rows = store.getRecent({
           type: "llm_call",
