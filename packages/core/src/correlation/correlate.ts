@@ -29,7 +29,7 @@ export interface CorrelatedTrace {
 export function buildSpanTree(events: Event[]): SpanNode[] {
   const bySpanId = new Map<string, SpanNode>();
   for (const event of events) {
-    if (event.span_id) {
+    if (event.span_id && event.type !== "log") {
       bySpanId.set(event.span_id, { span_id: event.span_id, event, children: [] });
     }
   }

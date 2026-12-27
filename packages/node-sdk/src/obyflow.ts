@@ -23,6 +23,8 @@ import {
   instrumentCohereEmbeddings,
 } from "./instrumentation/vectordb.js";
 import { instrumentLangChain } from "./instrumentation/langchain.js";
+import { createPinoDestination, createWinstonTransport } from "./instrumentation/logs.js";
+import { RemoteStore, type RemoteExporterSettings } from "./exporter.js";
 import type {
   CreateLangChainCallbackHandlerOptions,
   LangChainCallbackHandlerMethods,
@@ -35,6 +37,9 @@ export interface ObyflowStartOptions {
   deploymentId?: string | null;
   redaction?: RedactionConfig;
   resourceAttributes?: ResourceAttributesInput;
+  endpoint?: string;
+  token?: string;
+  exporter?: RemoteExporterSettings;
 }
 
 export interface ObyflowVectorInstrumentation {
@@ -48,6 +53,8 @@ export interface ObyflowVectorInstrumentation {
   anthropicEmbeddings: <T extends { embeddings: { create: (...args: any[]) => any } }>(client: T) => T;
   cohereEmbeddings: <T extends { embed: (...args: any[]) => any }>(client: T) => T;
   langchain: (options?: CreateLangChainCallbackHandlerOptions) => LangChainCallbackHandlerMethods;
+  pino: () => ReturnType<typeof createPinoDestination>;
+  winston: () => ReturnType<typeof createWinstonTransport>;
 }
 
 export interface ObyflowHandle {
@@ -55,7 +62,7 @@ export interface ObyflowHandle {
   emit: (partial: Omit<Event, "id" | "timestamp"> & { id?: string; timestamp?: string }) => Event;
   getTrace: (traceId: string) => Event[];
   instrument: ObyflowVectorInstrumentation;
-  stop: () => void;
+  stop: () => void | Promise<void>;
 }
 
 function resolveRedactionConfig(explicit?: RedactionConfig): RedactionConfig {
@@ -74,7 +81,15 @@ function resolveRedactionConfig(explicit?: RedactionConfig): RedactionConfig {
 
 export function start(options: ObyflowStartOptions): ObyflowHandle {
   const redaction = resolveRedactionConfig(options.redaction);
-  const store = new SqliteStore(options.dbPath ?? "obyflow.db", redaction);
+  const dbPath = options.dbPath ?? "obyflow.db";
+  const store = options.endpoint
+    ? new RemoteStore(dbPath, options.service, {
+        ...options.exporter,
+        endpoint: options.endpoint,
+        token: options.token,
+        redaction,
+      })
+    : new SqliteStore(dbPath, redaction);
 
   instrumentHttp({
     service: options.service,
@@ -114,7 +129,8 @@ export function start(options: ObyflowStartOptions): ObyflowHandle {
     return store.getByTraceId(traceId).map(rowToEvent);
   }
 
-  function stop(): void {
+  function stop(): void | Promise<void> {
+    if (store instanceof RemoteStore) return store.shutdown();
     store.close();
   }
 
@@ -129,6 +145,8 @@ export function start(options: ObyflowStartOptions): ObyflowHandle {
     anthropicEmbeddings: (client) => instrumentAnthropicEmbeddings(client, vectorOptions),
     cohereEmbeddings: (client) => instrumentCohereEmbeddings(client, vectorOptions),
     langchain: (handlerOptions) => instrumentLangChain(vectorOptions, handlerOptions),
+    pino: () => createPinoDestination(vectorOptions),
+    winston: () => createWinstonTransport(vectorOptions),
   };
 
   return { store, emit, getTrace, instrument, stop };

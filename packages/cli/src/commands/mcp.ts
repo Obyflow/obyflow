@@ -11,6 +11,8 @@ import {
   redactEvent,
   investigateTrace,
   findMostSevereTraceInWindow,
+  getLatency,
+  selectTraceEvents,
 } from "@obyflow/core";
 import { parseSince } from "../render/time.js";
 import { loadRedactionConfig } from "../render/redaction.js";
@@ -86,22 +88,41 @@ export function createMcpServer(dbPath: string): McpServer {
           traceId = found;
         }
 
-        const { trace, evidence, confidence } = investigateTrace(store, traceId);
+        const { trace, evidence, confidence } = investigateTrace(store, traceId, {
+          evidenceOptions: { redactionConfig: redaction },
+        });
         if (trace.events.length === 0) return errorResult(`Trace not found: ${traceId}`);
 
-        const events = store
-          .getByTraceId(traceId)
-          .slice(0, MAX_TRACE_EVENTS)
-          .map((row) => redactEvent(rowToEvent(row), redaction));
+        const allEvents = store.getByTraceId(traceId).map(rowToEvent);
+        const events = selectTraceEvents(allEvents, MAX_TRACE_EVENTS).map((event) =>
+          redactEvent(event, redaction),
+        );
 
         return textResult({
           trace_id: traceId,
           confidence,
           total_events: trace.events.length,
+          omitted_events: allEvents.length - events.length,
           events,
           evidence,
         });
       }),
+  );
+
+  server.registerTool(
+    "get_latency",
+    {
+      description:
+        "Get p50, p90 and p95 latency in milliseconds for each service and operation. Groups marked low_sample have fewer than 20 calls.",
+      inputSchema: {
+        since: sinceSchema.optional().describe("Time window, e.g. 15m, 2h, 1d"),
+        service: z.string().optional(),
+      },
+    },
+    async ({ since, service }) =>
+      withStore((store) =>
+        textResult(getLatency(store, { service, sinceIso: parseSince(since) }, redaction)),
+      ),
   );
 
   return server;

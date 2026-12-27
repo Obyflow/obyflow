@@ -278,6 +278,22 @@ export class SqliteStore {
     runAll(events);
   }
 
+  insertManyIgnoringDuplicates(events: Event[]): number {
+    const insertOne = this.db.prepare(`
+      INSERT OR IGNORE INTO events (
+        id, type, trace_id, span_id, parent_span_id, request_id, service, host, container,
+        deployment_id, timestamp, duration_ms, attributes, resource_attributes, severity
+      ) VALUES (
+        @id, @type, @trace_id, @span_id, @parent_span_id, @request_id, @service, @host, @container,
+        @deployment_id, @timestamp, @duration_ms, @attributes, @resource_attributes, @severity
+      )
+    `);
+    const runAll = this.db.transaction((rows: Event[]) =>
+      rows.reduce((inserted, e) => inserted + insertOne.run(this.toInsertParams(e)).changes, 0),
+    );
+    return runAll(events);
+  }
+
   recordTelemetryFailure(failure: RecordTelemetryFailureInput): void {
     try {
       const stmt = this.db.prepare(`

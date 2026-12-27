@@ -13,6 +13,7 @@ interface LogsCommandOptions {
   service?: string;
   since?: string;
   limit: string;
+  trace?: string;
   detail?: boolean;
   watch?: string;
 }
@@ -48,20 +49,37 @@ export function registerLogsCommand(program: Command): void {
     .option("--service <name>", "filter by service name")
     .option("--since <window>", "time window, e.g. 15m, 2h, 1d", parseTimeWindowOption)
     .option("--limit <n>", "max number of results", "50")
+    .option("--trace <id>", "list the logs of one trace, oldest first")
     .option("--detail", "show full detail cards instead of a table")
     .option("--watch [seconds]", "poll and re-render every N seconds (default 2)")
-    .action((options: LogsCommandOptions) => {
+    .action((options: LogsCommandOptions, command: Command) => {
       const redaction = loadRedactionConfig();
 
       const runOnce = (): void => {
         const store = new SqliteStore(options.db);
         try {
-          const rows = store.getRecent({
-            type: "log",
-            service: options.service,
-            sinceIso: parseSince(options.since),
-            limit: Number(options.limit) || 50,
-          });
+          const sinceIso = parseSince(options.since);
+          const rows = options.trace
+            ? store
+                .getByTraceId(options.trace)
+                .filter(
+                  (row) =>
+                    row.type === "log" &&
+                    (!options.service || row.service === options.service) &&
+                    (!sinceIso || row.timestamp >= sinceIso),
+                )
+                .slice(
+                  0,
+                  command.getOptionValueSource("limit") === "cli"
+                    ? Number(options.limit) || 50
+                    : undefined,
+                )
+            : store.getRecent({
+                type: "log",
+                service: options.service,
+                sinceIso,
+                limit: Number(options.limit) || 50,
+              });
           const events = rows.map(rowToEvent);
 
           if (options.detail) {

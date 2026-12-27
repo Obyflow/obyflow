@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { newSpanId } from "@obyflow/core";
 import { EmbeddingDetails, EmbeddingProvider, InstrumentationContext, VectorDbProvider, VectorOpDetails } from "./types.js";
 
 export function emitVectorOpEvent(
@@ -9,7 +9,7 @@ export function emitVectorOpEvent(
   ctx.emit({
     type: "vector_op",
     trace_id: ctx.getTraceId ? ctx.getTraceId() : null,
-    span_id: randomUUID(),
+    span_id: newSpanId(),
     parent_span_id: ctx.getSpanId ? ctx.getSpanId() : null,
     request_id: ctx.getRequestId ? ctx.getRequestId() : null,
     service: ctx.service,
@@ -39,7 +39,7 @@ export function emitEmbeddingEvent(
   ctx.emit({
     type: "embedding",
     trace_id: ctx.getTraceId ? ctx.getTraceId() : null,
-    span_id: randomUUID(),
+    span_id: newSpanId(),
     parent_span_id: ctx.getSpanId ? ctx.getSpanId() : null,
     request_id: ctx.getRequestId ? ctx.getRequestId() : null,
     service: ctx.service,

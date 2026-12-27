@@ -12,6 +12,11 @@ _NON_ALNUM = re.compile(r"[^a-z0-9]")
 _CC_PATTERN = re.compile(r"^(?:\d[ -]?){13,19}$")
 _SSN_PATTERN = re.compile(r"^\d{3}-\d{2}-\d{4}$")
 _BEARER_PATTERN = re.compile(r"^Bearer\s+\S{10,}$", re.IGNORECASE)
+_BEARER_IN_TEXT = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{10,}", re.IGNORECASE | re.ASCII)
+_URL_CREDENTIALS = re.compile(
+    r"(\b[a-z][a-z0-9+.-]*://)[^\s/?#@]+:[^\s/?#@]+@", re.IGNORECASE | re.ASCII
+)
+_ASSIGNMENT = re.compile(r"(?<![A-Za-z0-9_-])([A-Za-z][A-Za-z0-9_-]*)=([^\s&#;,\"']+)")
 
 
 def _default_fields() -> List[str]:
@@ -105,18 +110,41 @@ def _value_looks_sensitive(value: str) -> bool:
     )
 
 
-def _redact_value(key: str, value: Any, fields: List[str]) -> Any:
+def _is_secret_name(name: str, fields: List[str]) -> bool:
+    normalized_name = _normalize_key(name)
+    return any(
+        _normalize_key(candidate) and normalized_name.endswith(_normalize_key(candidate))
+        for candidate in fields
+    )
+
+
+def _redact_text(value: str, fields: List[str]) -> str:
+    value = _BEARER_IN_TEXT.sub(REDACTED_PLACEHOLDER, value)
+    value = _URL_CREDENTIALS.sub(rf"\g<1>{REDACTED_PLACEHOLDER}@", value)
+    return _ASSIGNMENT.sub(
+        lambda m: f"{m[1]}={REDACTED_PLACEHOLDER}"
+        if _is_secret_name(m[1], fields)
+        else m[0],
+        value,
+    )
+
+
+def _redact_value(
+    key: str, value: Any, fields: List[str], sensitive_parent: bool = False
+) -> Any:
     if value is None:
         return value
     if isinstance(value, list):
-        return [_redact_value(key, item, fields) for item in value]
+        return [_redact_value(key, item, fields, sensitive_parent) for item in value]
     if isinstance(value, dict):
-        return {k: _redact_value(k, v, fields) for k, v in value.items()}
+        sensitive = sensitive_parent or _key_matches_field(key, fields)
+        return {k: _redact_value(k, v, fields, sensitive) for k, v in value.items()}
     if isinstance(value, str):
-        if _key_matches_field(key, fields):
+        if sensitive_parent or _key_matches_field(key, fields):
             return REDACTED_PLACEHOLDER
         if _value_looks_sensitive(value):
             return REDACTED_PLACEHOLDER
+        return _redact_text(value, fields)
     return value
 
 
@@ -131,4 +159,7 @@ def redact_attributes(
 def redact_event(event: Event, config: RedactionConfig = DEFAULT_REDACTION_CONFIG) -> Event:
     if not config.enabled:
         return event
-    return event.model_copy(update={"attributes": redact_attributes(event.attributes, config)})
+    update = {"attributes": redact_attributes(event.attributes, config)}
+    if event.resource_attributes:
+        update["resource_attributes"] = redact_attributes(event.resource_attributes, config)
+    return event.model_copy(update=update)

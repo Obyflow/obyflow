@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Union
 
 if TYPE_CHECKING:
     from .instrumentation.langchain import ObyflowLangChainCallbackHandler
+    from .instrumentation.log_handler import ObyflowLogHandler
 
 from .events import Event, validate_event
 from .redaction import DEFAULT_REDACTION_CONFIG, RedactionConfig, redact_event
@@ -290,6 +291,7 @@ class ObyflowInstrumentNamespace:
     anthropic_embeddings: Callable[..., Any]
     cohere_embeddings: Callable[..., Any]
     langchain: Callable[..., "ObyflowLangChainCallbackHandler"]
+    log_handler: Callable[..., "ObyflowLogHandler"]
 
 
 @dataclass
@@ -327,8 +329,12 @@ def start(
     deployment_id: Optional[str] = None,
     redaction: Optional[RedactionConfig] = None,
     resource_attributes: Optional[ResourceAttributesInput] = None,
+    endpoint: Optional[str] = None,
+    token: Optional[str] = None,
 ) -> ObyflowHandle:
+    from .exporter import RemoteStore
     from .instrumentation.langchain import create_langchain_callback_handler
+    from .instrumentation.log_handler import ObyflowLogHandler
     from .instrumentation.outbound_http import instrument_outbound_http
     from .instrumentation.vectordb import (
         VectorDbInstrumentationContext,
@@ -344,7 +350,11 @@ def start(
     )
 
     resolved_redaction = _load_redaction_config(redaction)
-    store = SqliteStore(db_path, resolved_redaction)
+    store = (
+        RemoteStore(db_path, resolved_redaction, service, endpoint, token)
+        if endpoint
+        else SqliteStore(db_path, resolved_redaction)
+    )
     instrument_outbound_http(service, store, deployment_id, resource_attributes)
 
     vector_ctx = VectorDbInstrumentationContext(
@@ -382,6 +392,9 @@ def start(
             client, vector_ctx
         ),
         langchain=instrument_langchain,
+        log_handler=lambda level=0: ObyflowLogHandler(
+            service, store, deployment_id, resource_attributes, level
+        ),
     )
 
     def emit(**partial: Any) -> Event:

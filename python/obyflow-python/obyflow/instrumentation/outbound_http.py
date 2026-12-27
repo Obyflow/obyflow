@@ -10,6 +10,7 @@ from urllib.parse import urlparse
 from ..context import get_active_request_id, get_active_span_id, get_active_trace_id
 from ..events import validate_event
 from ..resource_attributes import ResourceAttributesInput, resolve_resource_attributes
+from ..tracing_headers import format_traceparent, new_span_id
 
 _patched_requests = False
 _patched_httpx_sync = False
@@ -99,12 +100,15 @@ def _instrument_requests() -> None:
         trace_id = get_active_trace_id()
         request_id = get_active_request_id()
         parent_span_id = get_active_span_id()
-        span_id = str(uuid.uuid4()) if trace_id else None
+        span_id = new_span_id() if trace_id else None
         if trace_id and span_id:
             existing_headers = kwargs.get("headers") or {}
             merged_headers = dict(existing_headers)
             merged_headers["x-obyflow-trace-id"] = trace_id
             merged_headers["x-obyflow-parent-span-id"] = span_id
+            traceparent = format_traceparent(trace_id, span_id)
+            if traceparent:
+                merged_headers["traceparent"] = traceparent
             kwargs["headers"] = merged_headers
         try:
             response = original_request(self, method, url, *args, **kwargs)
@@ -145,10 +149,13 @@ def _instrument_httpx_sync(httpx) -> None:
         trace_id = get_active_trace_id()
         request_id = get_active_request_id()
         parent_span_id = get_active_span_id()
-        span_id = str(uuid.uuid4()) if trace_id else None
+        span_id = new_span_id() if trace_id else None
         if trace_id and span_id:
             request.headers["x-obyflow-trace-id"] = trace_id
             request.headers["x-obyflow-parent-span-id"] = span_id
+            traceparent = format_traceparent(trace_id, span_id)
+            if traceparent:
+                request.headers["traceparent"] = traceparent
         try:
             response = original_send(self, request, *args, **kwargs)
             status_code = response.status_code
@@ -188,10 +195,13 @@ def _instrument_httpx_async(httpx) -> None:
         trace_id = get_active_trace_id()
         request_id = get_active_request_id()
         parent_span_id = get_active_span_id()
-        span_id = str(uuid.uuid4()) if trace_id else None
+        span_id = new_span_id() if trace_id else None
         if trace_id and span_id:
             request.headers["x-obyflow-trace-id"] = trace_id
             request.headers["x-obyflow-parent-span-id"] = span_id
+            traceparent = format_traceparent(trace_id, span_id)
+            if traceparent:
+                request.headers["traceparent"] = traceparent
         try:
             response = await original_async_send(self, request, *args, **kwargs)
             status_code = response.status_code

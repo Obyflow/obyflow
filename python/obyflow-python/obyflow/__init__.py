@@ -29,6 +29,8 @@ from .events import (
 )
 from .instrumentation.asgi import ObyflowASGIMiddleware
 from .instrumentation.wsgi import ObyflowWSGIMiddleware
+from .instrumentation.log_handler import ObyflowLogHandler
+from .exporter import RemoteExporter, RemoteStore
 from .instrumentation.langchain import (
     FrameworkInstrumentationContext,
     ObyflowLangChainCallbackHandler,
@@ -71,6 +73,9 @@ __all__ = [
     "LlmCallAttributes",
     "ObyflowASGIMiddleware",
     "ObyflowWSGIMiddleware",
+    "ObyflowLogHandler",
+    "RemoteExporter",
+    "RemoteStore",
     "TraceContext",
     "get_active_trace_context",
     "get_active_trace_id",

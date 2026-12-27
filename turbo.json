@@ -8,6 +8,7 @@
     "test": {
       "dependsOn": ["^build"]
     },
+    "obyflow#test": { "dependsOn": ["^build", "@obyflow/node#build"] },
     "lint": {},
     "dev": { "cache": false, "persistent": true }
   }

@@ -187,3 +187,24 @@ export {
 
 export { detectProject } from "./config/detect-project.js";
 export type { DetectedProject } from "./config/detect-project.js";
+
+export {
+  formatTraceparent,
+  isSpanId,
+  isTraceId,
+  newSpanId,
+  newTraceId,
+} from "./http/trace-headers.js";
+
+export { computeLatency, getLatency, normalizeRoute } from "./latency/latency.js";
+export type { LatencyGroup, LatencyFilter } from "./latency/latency.js";
+
+export { selectTraceEvents } from "./investigation/select-events.js";
+
+export {
+  eventsToTracesRequest,
+  eventsToLogsRequest,
+  decodeTracesRequest,
+  decodeLogsRequest,
+} from "./otlp/otlp.js";
+export type { OtlpDecodeResult } from "./otlp/otlp.js";

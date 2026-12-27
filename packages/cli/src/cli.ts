@@ -15,6 +15,8 @@ import { registerIncidentCommand } from "./commands/incident.js";
 import { registerExportCommand } from "./commands/export.js";
 import { registerPruneCommand } from "./commands/prune.js";
 import { registerMcpCommand } from "./commands/mcp.js";
+import { registerLatencyCommand } from "./commands/latency.js";
+import { registerReceiveCommand } from "./commands/receive.js";
 
 export function buildCli(): Command {
   const program = new Command();
@@ -39,6 +41,8 @@ export function buildCli(): Command {
   registerExportCommand(program);
   registerPruneCommand(program);
   registerMcpCommand(program);
+  registerLatencyCommand(program);
+  registerReceiveCommand(program);
 
   return program;
 }

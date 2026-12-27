@@ -41,6 +41,21 @@ def _since_iso(since: Optional[str]) -> Optional[str]:
     return start.isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
+def _select_trace_rows(rows: List[sqlite3.Row]) -> List[sqlite3.Row]:
+    if len(rows) <= MAX_TRACE_EVENTS:
+        return rows
+
+    def rank(index: int):
+        row = rows[index]
+        failed = row["severity"] in ("error", "critical") or (
+            json.loads(row["attributes"]).get("status") == "error"
+        )
+        return (not failed, -(row["duration_ms"] or 0))
+
+    chosen = sorted(sorted(range(len(rows)), key=rank)[:MAX_TRACE_EVENTS])
+    return [rows[index] for index in chosen]
+
+
 def _error_rows(
     conn: sqlite3.Connection, service: Optional[str], since_iso: Optional[str], limit: int
 ) -> List[sqlite3.Row]:
@@ -119,11 +134,13 @@ def create_mcp_server(db_path: str = "obyflow.db") -> MCPServer:
             if not rows:
                 raise ToolError(f"Trace not found: {target}")
 
+            selected = _select_trace_rows(rows)
             return json.dumps(
                 {
                     "trace_id": target,
                     "total_events": len(rows),
-                    "events": serialize(rows[:MAX_TRACE_EVENTS]),
+                    "omitted_events": len(rows) - len(selected),
+                    "events": serialize(selected),
                 },
                 indent=2,
             )

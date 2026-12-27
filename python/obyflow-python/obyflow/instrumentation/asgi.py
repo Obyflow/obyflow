@@ -9,7 +9,11 @@ from ..client import SqliteStore
 from ..context import TraceContext, reset_trace_context, set_trace_context
 from ..events import validate_event
 from ..resource_attributes import ResourceAttributesInput, resolve_resource_attributes
-from ..tracing_headers import extract_inbound_trace_headers
+from ..tracing_headers import (
+    extract_inbound_trace_headers,
+    new_span_id,
+    new_trace_id,
+)
 
 
 class ObyflowASGIMiddleware:
@@ -37,10 +41,10 @@ class ObyflowASGIMiddleware:
             for k, v in scope.get("headers", [])
         }
         trace_id, parent_span_id = extract_inbound_trace_headers(
-            headers, lambda: str(uuid.uuid4())
+            headers, new_trace_id
         )
         request_id = str(uuid.uuid4())
-        span_id = str(uuid.uuid4())
+        span_id = new_span_id()
         started_at = time.monotonic()
         timestamp = datetime.now(timezone.utc).isoformat()
         status_code_holder = {"code": None}
