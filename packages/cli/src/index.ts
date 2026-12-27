@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-import { buildCli } from "./cli.js";
+import { runCli } from "./cli.js";
 
-const program = buildCli();
-program.parse(process.argv);
+await runCli();

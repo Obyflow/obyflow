@@ -37,19 +37,25 @@ export function loadConfig(path: string): ObyflowConfig {
     );
   }
 
-  const result = ObyflowConfigSchema.safeParse(parsed);
+  return validateConfig(path, parsed);
+}
+
+function validateConfig(path: string, config: unknown): ObyflowConfig {
+  const result = ObyflowConfigSchema.safeParse(config);
   if (!result.success) {
+    const details = result.error.issues.map(
+      (issue) => `${issue.path.map(String).join(".") || "config"}: ${issue.message}`,
+    ).join("; ");
     throw new ConfigValidationError(
-      `Config file at ${path} failed validation`,
+      `Config file at ${path} failed validation: ${details}`,
       result.error.issues,
     );
   }
-
   return result.data;
 }
 
 export function saveConfig(path: string, config: ObyflowConfig): void {
-  const validated = ObyflowConfigSchema.parse(config);
+  const validated = validateConfig(path, config);
   writeFileSync(path, `${JSON.stringify(validated, null, 2)}\n`, "utf-8");
 }
 
