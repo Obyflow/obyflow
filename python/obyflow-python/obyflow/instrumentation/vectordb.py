@@ -371,6 +371,33 @@ def _extract_table_name(sql: str) -> Optional[str]:
     return match.group(1) if match else None
 
 
+def _numeric_column(rows: list[Any], names: tuple[str, ...]) -> list[float]:
+    if not rows or not isinstance(rows[0], dict):
+        return []
+    key = next((k for k in rows[0] if k.lower() in names), None)
+    return [
+        row[key]
+        for row in rows
+        if key is not None
+        and isinstance(row.get(key), (int, float))
+        and not isinstance(row[key], bool)
+    ]
+
+
+def _extract_pgvector_scores(sql: str, rows: list[Any]) -> list[float] | None:
+    """Map distances to a higher-is-better score, like the other adapters.
+
+    <#> returns the negative inner product, so its sign is turned instead.
+    """
+    similarities = _numeric_column(rows, ("similarity", "score"))
+    if similarities:
+        return similarities
+    distances = [d for d in _numeric_column(rows, ("distance",)) if math.isfinite(d)]
+    if "<#>" in sql:
+        return [0 - distance for distance in distances] or None
+    return [1 / (1 + distance) for distance in distances if 1 + distance > 0] or None
+
+
 def instrument_pgvector_cursor(cursor: Any, ctx: VectorDbInstrumentationContext) -> Any:
     original_execute = cursor.execute
 
@@ -391,20 +418,6 @@ def instrument_pgvector_cursor(cursor: Any, ctx: VectorDbInstrumentationContext)
             rows = cursor.fetchall()
         except Exception:
             rows = []
-        similarity_scores = None
-        if rows and isinstance(rows[0], dict):
-            key = next(
-                (
-                    k
-                    for k in rows[0].keys()
-                    if k.lower() in ("distance", "similarity", "score")
-                ),
-                None,
-            )
-            if key:
-                similarity_scores = [
-                    r[key] for r in rows if isinstance(r.get(key), (int, float))
-                ] or None
         _emit_vector_op(
             ctx,
             "pgvector",
@@ -413,7 +426,7 @@ def instrument_pgvector_cursor(cursor: Any, ctx: VectorDbInstrumentationContext)
             None,
             None,
             len(rows) if rows else None,
-            similarity_scores,
+            _extract_pgvector_scores(query, rows),
             latency_ms,
         )
         return result

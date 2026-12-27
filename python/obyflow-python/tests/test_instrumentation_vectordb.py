@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import pytest
+
 from obyflow.client import SqliteStore
 from obyflow.context import TraceContext, reset_trace_context, set_trace_context
 from obyflow.instrumentation.vectordb import (
     VectorDbInstrumentationContext,
     instrument_chroma_collection,
     instrument_openai_embeddings_client,
+    instrument_pgvector_cursor,
     instrument_pinecone_index,
     instrument_weaviate_client,
 )
@@ -194,3 +197,53 @@ def test_instrument_weaviate_client_preserves_certainty_scores(tmp_path):
     rows = store.get_by_trace_id("trace-weaviate-cert")
     assert len(rows) == 1
     assert rows[0].attributes["similarity_scores"] == [0.88, 0, 0.35]
+
+
+class FakePgVectorCursor:
+    def __init__(self, rows):
+        self._rows = rows
+
+    def execute(self, query, params=None):
+        return None
+
+    def fetchall(self):
+        return self._rows
+
+
+@pytest.mark.parametrize(
+    ("columns", "result", "expected"),
+    [
+        ("embedding <-> %s AS distance", [{"distance": 0.25}, {"distance": 1}], [0.8, 0.5]),
+        ("embedding <=> %s AS distance", [{"distance": 0}, {"distance": 3}], [1.0, 0.25]),
+        ("embedding <#> %s AS distance", [{"distance": -0.9}, {"distance": 0.2}], [0.9, -0.2]),
+        ("1 - (embedding <=> %s) AS similarity", [{"similarity": 0.9}], [0.9]),
+        (
+            "embedding <=> %s AS distance, 1 - (embedding <=> %s) AS similarity",
+            [{"distance": 0.1, "similarity": 0.9}],
+            [0.9],
+        ),
+        (
+            "embedding <-> %s AS distance",
+            [{"distance": float("nan")}, {"distance": -1}, {"distance": 1}],
+            [0.5],
+        ),
+        ("id, embedding <-> %s", [{"id": 1}], None),
+    ],
+)
+def test_instrument_pgvector_cursor_reports_higher_is_better_scores(
+    tmp_path, columns, result, expected
+):
+    store = SqliteStore(tmp_path / "obyflow.db")
+    ctx = VectorDbInstrumentationContext(service="svc", store=store)
+    cursor = instrument_pgvector_cursor(FakePgVectorCursor(result), ctx)
+
+    token = set_trace_context(TraceContext(trace_id="trace-pg", request_id="req-pg"))
+    try:
+        cursor.execute(f"SELECT {columns} FROM documents", ([1, 2, 3],))
+    finally:
+        reset_trace_context(token)
+
+    rows = store.get_by_trace_id("trace-pg")
+    assert len(rows) == 1
+    assert rows[0].attributes["db_provider"] == "pgvector"
+    assert rows[0].attributes["similarity_scores"] == expected
