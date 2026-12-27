@@ -2,6 +2,28 @@
 
 All notable changes to `obyflow-python` are documented in this file. This project follows [Semantic Versioning](https://semver.org/).
 
+## [1.3.0] - 2026-12-28
+
+### Added
+- Sending events to a collector (`obyflow receive`) with `endpoint` and `token`, and W3C `traceparent` propagation. (#189)
+- Application log capture through `handle.instrument.log_handler()`. (#189)
+- `get_latency` tool in the MCP server. (#194)
+
+### Changed
+- A plain `http` collector endpoint is accepted only for loopback addresses. (#194)
+- `investigate_trace` returns errors and slow spans first. (#189)
+
+### Fixed
+- Redaction no longer hides harmless keys such as `author`, and covers more secrets. (#186, #194)
+- Weaviate and pgvector distances are now reported as higher-is-better similarity scores. (#210, #221)
+
+### Known issues
+- `instrument_pgvector_cursor` fails on default psycopg2 and psycopg 3 cursors, and other cursors return no rows to the application after a vector query. Do not use it until this is fixed. (#220)
+
+### Contributors
+
+Thanks to everyone who contributed to this release: kathking, Kapil, Siddardha_CH and Anupam Kumar.
+
 ## [1.2.0] - 2026-12-25
 
 ### Added
