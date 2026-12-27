@@ -8,12 +8,13 @@ import { loadRedactionConfig } from "../render/redaction.js";
 import { runWatchLoop } from "../render/watch.js";
 import type { Event } from "@obyflow/core";
 import { openExistingStore } from "../open-store.js";
+import { parseLimit } from "./limit.js";
 
 interface MetricsCommandOptions {
   db: string;
   service?: string;
   since?: string;
-  limit: string;
+  limit: number;
   detail?: boolean;
   watch?: string;
 }
@@ -46,7 +47,7 @@ export function registerMetricsCommand(program: Command): void {
     .option("--db <path>", "path to the obyflow SQLite database", "obyflow.db")
     .option("--service <name>", "filter by service name")
     .option("--since <window>", "time window, e.g. 15m, 2h, 1d", parseTimeWindowOption)
-    .option("--limit <n>", "max number of results", "50")
+    .option("--limit <n>", "max number of results", parseLimit, 50)
     .option("--detail", "show full detail cards instead of a table")
     .option("--watch [seconds]", "poll and re-render every N seconds (default 2)")
     .action((options: MetricsCommandOptions) => {
@@ -59,7 +60,7 @@ export function registerMetricsCommand(program: Command): void {
             type: "metric",
             service: options.service,
             sinceIso: parseSince(options.since),
-            limit: Number(options.limit) || 50,
+            limit: options.limit,
           });
           const events = rows.map(rowToEvent);
 
