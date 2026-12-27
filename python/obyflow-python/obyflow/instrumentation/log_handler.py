@@ -58,7 +58,9 @@ class ObyflowLogHandler(logging.Handler):
             fields["logger"] = record.name
             if record.exc_info:
                 fields["exception"] = logging.Formatter().formatException(record.exc_info)
-            attributes = json.loads(json.dumps(fields, default=str))
+            attributes = json.loads(
+                json.dumps(fields, default=str), parse_constant=lambda _: None
+            )
             attributes["message"] = record.getMessage()
             context = get_active_trace_context()
             self.store.insert(

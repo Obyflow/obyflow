@@ -42,6 +42,12 @@ export type RemoteExporterSettings = Partial<
   >
 >;
 
+function isLoopback(hostname: string): boolean {
+  return (
+    hostname === "localhost" || hostname === "[::1]" || /^127(\.\d{1,3}){3}$/.test(hostname)
+  );
+}
+
 export class RemoteExporter {
   private readonly endpoint: URL;
   private readonly settings: Required<Omit<RemoteExporterOptions, "token" | "endpoint">>;
@@ -64,6 +70,9 @@ export class RemoteExporter {
     this.endpoint = new URL(endpoint.endsWith("/") ? endpoint : `${endpoint}/`);
     if (this.endpoint.protocol !== "http:" && this.endpoint.protocol !== "https:") {
       throw new TypeError("endpoint must be an http or https URL");
+    }
+    if (this.endpoint.protocol === "http:" && !isLoopback(this.endpoint.hostname)) {
+      throw new TypeError("endpoint must use https unless it is a loopback address");
     }
     this.token = token;
     this.settings = {

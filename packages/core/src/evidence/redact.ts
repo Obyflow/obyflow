@@ -91,15 +91,93 @@ function isSecretName(name: string, fields: string[]): boolean {
   });
 }
 
+const ASSIGNED_NAME =
+  /(?<![A-Za-z0-9_-])([A-Za-z][A-Za-z0-9_-]*)(?:\\{0,8}["'])?[ \t]*(?:=(?![=>])|:(?!:|\/\/))[ \t]*/g;
+const ESCAPED_QUOTED_VALUE = /(\\{1,8}(["']))((?:(?!\\{1,8}\2)[^\r\n])*)(\\{1,8}\2)/y;
+const QUOTED_VALUE = /(["'])((?:\\.|(?!\1)[^\\\r\n])*)\1/y;
+const UNCLOSED_VALUE = /(["'])[^\s"'][^\r\n]*/y;
+const BARE_VALUE = /(?:(?:Basic|Bearer|Digest|Token|ApiKey)[ \t]+)?[^\s&#;,"']+/iy;
+
+function matchAt(pattern: RegExp, text: string, index: number): RegExpExecArray | null {
+  pattern.lastIndex = index;
+  return pattern.exec(text);
+}
+
+function bracketedLength(text: string, start: number): number {
+  let depth = 0;
+  let quote = "";
+  for (let i = start; i < text.length; i += 1) {
+    const char = text[i]!;
+    if (char === "\\") i += 1;
+    else if (quote) {
+      if (char === quote) quote = "";
+    } else if (char === '"' || char === "'") quote = char;
+    else if (char === "{" || char === "[") depth += 1;
+    else if ((char === "}" || char === "]") && --depth === 0) return i + 1 - start;
+  }
+  return text.length - start;
+}
+
+function maskValue(
+  text: string,
+  start: number,
+  quotedName: boolean,
+): { masked: string; length: number } | null {
+  if (text[start] === "{" || text[start] === "[") {
+    return { masked: REDACTED_PLACEHOLDER, length: bracketedLength(text, start) };
+  }
+  const escaped = matchAt(ESCAPED_QUOTED_VALUE, text, start);
+  if (escaped) {
+    return {
+      masked: `${escaped[1]}${REDACTED_PLACEHOLDER}${escaped[4]}`,
+      length: escaped[0].length,
+    };
+  }
+  const quoted = matchAt(QUOTED_VALUE, text, start);
+  if (quoted) {
+    return quoted[2]
+      ? { masked: `${quoted[1]}${REDACTED_PLACEHOLDER}${quoted[1]}`, length: quoted[0].length }
+      : null;
+  }
+  const unclosed = matchAt(UNCLOSED_VALUE, text, start);
+  if (unclosed) {
+    return { masked: `${unclosed[1]}${REDACTED_PLACEHOLDER}`, length: unclosed[0].length };
+  }
+  const bare = matchAt(BARE_VALUE, text, start)?.[0];
+  if (!bare) return null;
+  const length = quotedName ? bare.replace(/[}\]]+$/, "").length : bare.length;
+  return length > 0 ? { masked: REDACTED_PLACEHOLDER, length } : null;
+}
+
+function redactAssignments(value: string, fields: string[]): string {
+  const names = new RegExp(ASSIGNED_NAME);
+  let result = "";
+  let copied = 0;
+  let match: RegExpExecArray | null;
+  while ((match = names.exec(value))) {
+    if (!isSecretName(match[1]!, fields)) continue;
+    const start = names.lastIndex;
+    const found = maskValue(value, start, /["']/.test(match[0]));
+    if (!found) continue;
+    result += value.slice(copied, start) + found.masked;
+    copied = start + found.length;
+    names.lastIndex = copied;
+  }
+  return result + value.slice(copied);
+}
+
 function redactText(value: string, fields: string[]): string {
-  return value
+  const masked = value
     .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{10,}/gi, REDACTED_PLACEHOLDER)
-    .replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^\s/?#@]+:[^\s/?#@]+@/gi, `$1${REDACTED_PLACEHOLDER}@`)
     .replace(
-      /(?<![A-Za-z0-9_-])([A-Za-z][A-Za-z0-9_-]*)=([^\s&#;,"']+)/g,
-      (match, name: string) =>
-        isSecretName(name, fields) ? `${name}=${REDACTED_PLACEHOLDER}` : match,
+      /((?:https?|wss?):\/\/)[^\s/?#"]+@/gi,
+      `$1${REDACTED_PLACEHOLDER}@`,
+    )
+    .replace(
+      /:\/\/[^\s/?#@:"]*:[^\s/?#"]+@/g,
+      `://${REDACTED_PLACEHOLDER}@`,
     );
+  return redactAssignments(masked, fields);
 }
 
 function redactValue(
@@ -109,6 +187,8 @@ function redactValue(
   sensitiveParent = false,
 ): unknown {
   if (value === null || value === undefined) return value;
+
+  if (typeof value === "number" && isSecretName(key, fields)) return REDACTED_PLACEHOLDER;
 
   if (Array.isArray(value)) {
     return value.map((item) => redactValue(key, item, fields, sensitiveParent));

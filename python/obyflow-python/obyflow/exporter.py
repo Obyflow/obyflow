@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import atexit
+import ipaddress
 import json
 import os
 import random
@@ -21,6 +22,20 @@ from .tracing_headers import is_span_id, is_trace_id
 _MAX_BODY_BYTES = 4 * 1024 * 1024
 _RETRYABLE_STATUS = {429, 502, 503, 504}
 _SEVERITY_NUMBERS = {"debug": 5, "info": 9, "warn": 13, "error": 17, "critical": 21}
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def _to_any_value(value: Any) -> Dict[str, Any]:
@@ -182,8 +197,17 @@ class RemoteExporter:
         request_timeout: float = 10.0,
         shutdown_timeout: float = 5.0,
     ):
-        if urlparse(endpoint).scheme not in ("http", "https"):
+        url = urlparse(endpoint)
+        if url.scheme not in ("http", "https"):
             raise ValueError("endpoint must be an http or https URL")
+        handlers: List[Any] = [_NoRedirect]
+        if url.scheme == "http":
+            if not _is_loopback(url.hostname or ""):
+                raise ValueError(
+                    "endpoint must use https unless it is a loopback address"
+                )
+            handlers.append(urllib.request.ProxyHandler({}))
+        self._opener = urllib.request.build_opener(*handlers)
         self._endpoint = endpoint.rstrip("/")
         self._redaction = redaction
         self._on_failure = on_failure
@@ -227,7 +251,8 @@ class RemoteExporter:
                         "resource_attributes": event.resource_attributes,
                     },
                     default=str,
-                )
+                ),
+                parse_constant=lambda _: None,
             )
         )
         redacted = redact_event(snapshot, self._redaction)
@@ -325,7 +350,7 @@ class RemoteExporter:
         request = urllib.request.Request(
             self._endpoint + path, data=body, headers=headers, method="POST"
         )
-        with urllib.request.urlopen(request, timeout=self._request_timeout) as response:
+        with self._opener.open(request, timeout=self._request_timeout) as response:
             return response.read(1024).decode("utf-8", "replace")
 
     def shutdown(self) -> None:

@@ -93,7 +93,8 @@ If `obyflow-mcp` is installed in a virtual environment, use its absolute path as
 | Tool | What it returns | Arguments (all optional) |
 |---|---|---|
 | `list_errors` | Recent error and critical events with their trace ids (50 by default) | `since`, `service`, `limit` (max 200) |
-| `investigate_trace` | The first 200 events of one trace and the total event count | `trace_id`, or `since` and `service` |
+| `investigate_trace` | Up to 200 events of one trace, errors and slow spans first, and the number left out | `trace_id`, or `since` and `service` |
+| `get_latency` | p50, p90 and p95 latency for each service and operation | `since`, `service` |
 
 `investigate_trace` needs either `trace_id` or `since`. It does not return the evidence or confidence rating that the Node server provides.
 
