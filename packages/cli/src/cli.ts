@@ -1,4 +1,5 @@
 import { Command } from "commander";
+import { ConfigValidationError } from "@obyflow/core";
 import { createRequire } from "node:module";
 import { registerInitCommand } from "./commands/init.js";
 import { registerStartCommand } from "./commands/start.js";
@@ -45,4 +46,14 @@ export function buildCli(): Command {
   registerReceiveCommand(program);
 
   return program;
+}
+
+export async function runCli(argv: string[] = process.argv): Promise<void> {
+  try {
+    await buildCli().parseAsync(argv);
+  } catch (err) {
+    if (!(err instanceof ConfigValidationError)) throw err;
+    console.error(err.message);
+    process.exitCode = 1;
+  }
 }

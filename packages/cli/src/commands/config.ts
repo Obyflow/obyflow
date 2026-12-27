@@ -1,6 +1,7 @@
 import { Command } from "commander";
 import chalk from "chalk";
 import {
+  ConfigValidationError,
   configExists,
   loadConfig,
   saveConfig,
@@ -103,6 +104,15 @@ export function registerConfigCommand(program: Command): void {
     .option("--config <filename>", "config file name", DEFAULT_CONFIG_FILENAME)
     .action((key: string, value: string, options: BaseConfigOptions) => {
       const { path, config } = readOrDefaultConfig(options);
+      if (key === "llm.provider") {
+        const parsed = LLMProvider.safeParse(value);
+        if (!parsed.success) {
+          throw new ConfigValidationError(
+            `Invalid provider ${JSON.stringify(value)}. Expected one of: ${LLMProvider.options.join(", ")}`,
+            parsed.error.issues,
+          );
+        }
+      }
       try {
         setByPath(config, key, value);
       } catch (err) {

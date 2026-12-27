@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -65,6 +65,19 @@ describe("config-store", () => {
     writeFileSync(path, JSON.stringify({ version: 1 }), "utf-8");
 
     expect(() => loadConfig(path)).toThrow(ConfigValidationError);
+  });
+
+  it("reports invalid saves without changing the existing file", () => {
+    dir = mkdtempSync(join(tmpdir(), "obyflow-"));
+    const path = resolveConfigPath(dir);
+    const config = createDefaultConfig("demo");
+    saveConfig(path, config);
+    const before = readFileSync(path, "utf-8");
+    config.storage.dbPath = "";
+
+    expect(() => saveConfig(path, config)).toThrow(ConfigValidationError);
+    expect(() => saveConfig(path, config)).toThrow("storage.dbPath");
+    expect(readFileSync(path, "utf-8")).toBe(before);
   });
 
   it("resolveDbPath leaves absolute paths untouched and resolves relative ones against cwd", () => {
