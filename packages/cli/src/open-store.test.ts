@@ -68,4 +68,19 @@ describe("commands that read an existing database", () => {
 
     expect(existsSync(dbPath)).toBe(true);
   });
+
+  it("still creates the database for receive", async () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const once = vi.spyOn(process, "once").mockReturnValue(process);
+
+    await buildCli()
+      .exitOverride()
+      .parseAsync(["receive", "--db", dbPath, "--port", "0"], { from: "user" });
+    await vi.waitFor(() => expect(log).toHaveBeenCalled());
+
+    expect(existsSync(dbPath)).toBe(true);
+
+    const shutdown = once.mock.calls.find(([event]) => event === "SIGTERM")?.[1];
+    shutdown?.();
+  });
 });
