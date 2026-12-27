@@ -72,6 +72,8 @@ jobs:
 
       - run: pnpm build
 
+      - run: pnpm lint
+
       - run: free -h
 
       - run: |
