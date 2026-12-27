@@ -16,9 +16,7 @@ All notable changes to `obyflow-python` are documented in this file. This projec
 ### Fixed
 - Redaction no longer hides harmless keys such as `author`, and covers more secrets. (#186, #194)
 - Weaviate and pgvector distances are now reported as higher-is-better similarity scores. (#210, #221)
-
-### Known issues
-- `instrument_pgvector_cursor` fails on default psycopg2 and psycopg 3 cursors, and other cursors return no rows to the application after a vector query. Do not use it until this is fixed. (#220)
+- `instrument_pgvector_cursor` works with default psycopg2 and psycopg 3 cursors, and no longer takes the rows away from the application. It now returns a proxy, so use the returned cursor. (#220, #222)
 
 ### Contributors
 
