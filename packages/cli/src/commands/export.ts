@@ -2,9 +2,10 @@ import { Command, InvalidArgumentError } from "commander";
 import { createHash } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import chalk from "chalk";
-import { SqliteStore, rowToEvent } from "@obyflow/core";
+import { rowToEvent } from "@obyflow/core";
 import type { Event, EventRow } from "@obyflow/core";
 import { parseSince, parseTimeWindowOption } from "../render/time.js";
+import { openExistingStore } from "../open-store.js";
 
 interface ExportCommandOptions {
   db: string;
@@ -151,7 +152,7 @@ export function registerExportCommand(program: Command): void {
     .option("--format <format>", "json | csv | otlp", parseFormat, "json")
     .option("--out <file>", "write output to a file instead of stdout")
     .action((options: ExportCommandOptions) => {
-      const store = new SqliteStore(options.db);
+      const store = openExistingStore(program, options.db);
       try {
         const rows: EventRow[] = store.exportEvents({
           type: options.type,
