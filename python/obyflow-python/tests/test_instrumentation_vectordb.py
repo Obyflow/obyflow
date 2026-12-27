@@ -204,7 +204,7 @@ def test_instrument_weaviate_client_preserves_certainty_scores(tmp_path):
 class FakePgVectorCursor:
     """Like the psycopg cursors: rows are read once, and the methods cannot be replaced."""
 
-    __slots__ = ("arraysize", "closed", "description", "name", "queries", "rowcount", "_result", "_rows")
+    __slots__ = ("_result", "_rows", "arraysize", "closed", "description", "name", "queries", "rowcount")
 
     def __init__(self, result, columns=(), name=None):
         self._result = result
