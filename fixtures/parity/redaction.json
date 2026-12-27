@@ -59,6 +59,11 @@
       "name": "four-character sensitive substring is still redacted",
       "attributes": { "auth": "secret" },
       "expected": { "auth": "[REDACTED]" }
+    },
+    {
+      "name": "harmless metadata key author is kept while authorization is redacted",
+      "attributes": { "author": "Jane", "authorization": "opaque-value" },
+      "expected": { "author": "Jane", "authorization": "[REDACTED]" }
     }
   ]
 }

@@ -38,6 +38,13 @@ def _normalize_key(key: str) -> str:
 # "ssn" purely because they're single-character substrings.
 _MIN_REVERSE_MATCH_LENGTH = 4
 
+# Keys that are substrings of a sensitive field name but are harmless
+# metadata in their own right. "author" is contained in "authorization",
+# so the reverse (field-contains-key) direction would otherwise redact it.
+# Exact and forward matches are unaffected: a custom config that lists
+# "author" or "authorization" still redacts those keys.
+_NON_SENSITIVE_KEYS = frozenset({"author"})
+
 
 def _key_matches_field(key: str, fields: List[str]) -> bool:
     normalized_key = _normalize_key(key)
@@ -50,6 +57,8 @@ def _key_matches_field(key: str, fields: List[str]) -> bool:
         if normalized_field in normalized_key:
             return True
         if len(normalized_key) < _MIN_REVERSE_MATCH_LENGTH:
+            continue
+        if normalized_key in _NON_SENSITIVE_KEYS:
             continue
         if normalized_key in normalized_field:
             return True

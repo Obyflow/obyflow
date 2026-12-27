@@ -24,6 +24,13 @@ function normalizeKey(key: string): string {
 // "ssn" purely because they're single-character substrings.
 const MIN_REVERSE_MATCH_LENGTH = 4;
 
+// Keys that are substrings of a sensitive field name but are harmless
+// metadata in their own right. `author` is contained in `authorization`,
+// so the reverse (field-contains-key) direction would otherwise redact it.
+// Exact and forward matches are unaffected: a custom config that lists
+// `author` or `authorization` still redacts those keys.
+const NON_SENSITIVE_KEYS = new Set(["author"]);
+
 function keyMatchesField(key: string, fields: string[]): boolean {
   const normalizedKey = normalizeKey(key);
   if (normalizedKey.length === 0) return false;
@@ -32,6 +39,7 @@ function keyMatchesField(key: string, fields: string[]): boolean {
     if (normalizedField.length === 0) return false;
     if (normalizedKey.includes(normalizedField)) return true;
     if (normalizedKey.length < MIN_REVERSE_MATCH_LENGTH) return false;
+    if (NON_SENSITIVE_KEYS.has(normalizedKey)) return false;
     return normalizedField.includes(normalizedKey);
   });
 }
