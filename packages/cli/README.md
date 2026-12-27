@@ -59,12 +59,15 @@ npx obyflow ask "why did checkout fail today?"
 npx obyflow incident summarize                   # summarize the most severe incidents in a time window
 npx obyflow incident resolve <traceId> --status resolved   # record how an incident was actually resolved
 npx obyflow export --format csv --out events.csv # export events as JSON, CSV, or OTLP
-npx obyflow prune --older-than 30d --yes          # delete events older than an age threshold
+npx obyflow prune --older-than 30d --dry-run      # preview deletion counts
+npx obyflow prune --older-than 30d --yes          # delete old events and telemetry failure records
 npx obyflow config list                          # show the current config
 npx obyflow mcp --db obyflow.db                  # run an MCP server for your coding agent
 ```
 
 The read commands (`traces`, `logs`, `metrics`, `errors`, `usage`, `export`) accept `--db <path>`, `--service <name>`, and `--since <window>` (e.g. `15m`, `2h`, `1d`); `traces`/`logs`/`metrics`/`errors` also support `--detail` and `--watch [seconds]`. Run `npx obyflow <command> --help` for the full flag list on any command.
+
+The prune command removes events and telemetry failure records strictly older than the specified cutoff. Use `--dry-run` to show the counts without deleting anything; `--yes` confirms deletion. Incident history is retained so Obyflow can find similar past incidents.
 
 ## Use with a coding agent (MCP)
 

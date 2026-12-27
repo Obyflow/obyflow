@@ -18,6 +18,20 @@ CREATE INDEX IF NOT EXISTS idx_telemetry_failures_timestamp ON telemetry_failure
 CREATE INDEX IF NOT EXISTS idx_telemetry_failures_service   ON telemetry_failures(service);
 `;
 
+// The CLI cutoff has millisecond precision. Truncate extra fractional digits on both
+// sides (rather than letting SQLite round them), and compare absolute times so UTC Z
+// and +00:00 agree. A finer-grained caller cutoff retains rows within its millisecond.
+function pruneTimestampSql(value: "timestamp" | "@cutoff"): string {
+  return `julianday(
+    CASE WHEN substr(${value}, 20, 1) = '.' AND substr(${value}, 24, 1) GLOB '[0-9]'
+      THEN substr(${value}, 1, 23) || ltrim(substr(${value}, 24), '0123456789')
+      ELSE ${value}
+    END
+  )`;
+}
+
+const BEFORE_PRUNE_CUTOFF_SQL = `${pruneTimestampSql("timestamp")} < ${pruneTimestampSql("@cutoff")}`;
+
 const INCIDENTS_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS incidents (
   id           TEXT PRIMARY KEY,
@@ -125,6 +139,11 @@ export interface RecordTelemetryFailureInput {
   reason: string;
   service?: string | null;
   timestamp?: string;
+}
+
+export interface PruneCounts {
+  events: number;
+  telemetryFailures: number;
 }
 
 export interface TelemetryFailureFilter {
@@ -492,10 +511,24 @@ export class SqliteStore {
     return (filter.limit ? stmt.all(...params, filter.limit) : stmt.all(...params)) as EventRow[];
   }
 
+  /** Prunes old events and telemetry failures, returning the event count for compatibility. */
   prune(beforeIso: string): number {
-    const result = this.db.prepare(`DELETE FROM events WHERE timestamp < ?`).run(beforeIso);
+    return this.pruneWithCounts(beforeIso).events;
+  }
+
+  /** Deletes both kinds of records atomically. Incident history is retained. */
+  pruneWithCounts(beforeIso: string): PruneCounts {
+    const deleteOldRecords = this.db.transaction(() => ({
+      events: this.db
+        .prepare(`DELETE FROM events WHERE ${BEFORE_PRUNE_CUTOFF_SQL}`)
+        .run({ cutoff: beforeIso }).changes,
+      telemetryFailures: this.db
+        .prepare(`DELETE FROM telemetry_failures WHERE ${BEFORE_PRUNE_CUTOFF_SQL}`)
+        .run({ cutoff: beforeIso }).changes,
+    }));
+    const deleted = deleteOldRecords();
     this.db.exec("VACUUM");
-    return result.changes;
+    return deleted;
   }
 
   countAll(): number {
@@ -505,9 +538,20 @@ export class SqliteStore {
 
   countOlderThan(beforeIso: string): number {
     const row = this.db
-      .prepare(`SELECT COUNT(*) as c FROM events WHERE timestamp < ?`)
-      .get(beforeIso) as { c: number };
+      .prepare(`SELECT COUNT(*) as c FROM events WHERE ${BEFORE_PRUNE_CUTOFF_SQL}`)
+      .get({ cutoff: beforeIso }) as { c: number };
     return row.c;
+  }
+
+  /** Counts records using the same cutoff as pruneWithCounts, without deleting them. */
+  countPrunableRecords(beforeIso: string): PruneCounts {
+    return this.db
+      .prepare(`
+        SELECT
+          (SELECT COUNT(*) FROM events WHERE ${BEFORE_PRUNE_CUTOFF_SQL}) AS events,
+          (SELECT COUNT(*) FROM telemetry_failures WHERE ${BEFORE_PRUNE_CUTOFF_SQL}) AS telemetryFailures
+      `)
+      .get({ cutoff: beforeIso }) as PruneCounts;
   }
 
   oldestTimestamp(): string | null {

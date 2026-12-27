@@ -33,6 +33,7 @@ export type {
   TelemetryFailureRow,
   RecordTelemetryFailureInput,
   TelemetryFailureFilter,
+  PruneCounts,
 } from "./storage/sqlite-store.js";
 
 export { extractInboundTraceHeaders } from "./http/trace-headers.js";
