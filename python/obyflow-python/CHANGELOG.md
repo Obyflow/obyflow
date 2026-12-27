@@ -20,7 +20,7 @@ All notable changes to `obyflow-python` are documented in this file. This projec
 
 ### Contributors
 
-Thanks to everyone who contributed to this release: kathking, Kapil, Siddardha_CH and Anupam Kumar.
+Thanks to everyone who contributed to this release: [@kathking](https://github.com/kathking), [@kapilrc](https://github.com/kapilrc), [@Siddardha-CH](https://github.com/Siddardha-CH), and [@AnupamKumar-1](https://github.com/AnupamKumar-1).
 
 ## [1.2.0] - 2026-12-25
 

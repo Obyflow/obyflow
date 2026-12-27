@@ -27,7 +27,7 @@ This release also covers the `@obyflow/*` packages.
 
 ### Contributors
 
-Thanks to everyone who contributed to this release: Quiet Circuit, kathking, cliff, zakehowell, Hasini, Ansh Chauhan, RITVIK, Pyara-Singh, Kapil, Siddardha_CH, Celil Qafarzade, Akinwumi Michael and Anupam Kumar.
+Thanks to everyone who contributed to this release: [@quietcircuit-labs](https://github.com/quietcircuit-labs), [@kathking](https://github.com/kathking), [@yuanyuanyuan430](https://github.com/yuanyuanyuan430), [@zakehowell](https://github.com/zakehowell), [@Hasini885](https://github.com/Hasini885), [@Anshieee](https://github.com/Anshieee), [@lowlevelbtw](https://github.com/lowlevelbtw), [@Pyara-Singh](https://github.com/Pyara-Singh), [@kapilrc](https://github.com/kapilrc), [@Siddardha-CH](https://github.com/Siddardha-CH), [@Djekia](https://github.com/Djekia), [@9jaDevo](https://github.com/9jaDevo), and [@AnupamKumar-1](https://github.com/AnupamKumar-1).
 
 ## [1.2.0] - 2026-12-25
 
