@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from itertools import islice
+
 import pytest
 
 from obyflow.client import SqliteStore
@@ -200,14 +202,49 @@ def test_instrument_weaviate_client_preserves_certainty_scores(tmp_path):
 
 
 class FakePgVectorCursor:
-    def __init__(self, rows):
-        self._rows = rows
+    """Like the psycopg cursors: rows are read once, and the methods cannot be replaced."""
+
+    __slots__ = ("arraysize", "closed", "description", "name", "queries", "rowcount", "_result", "_rows")
+
+    def __init__(self, result, columns=(), name=None):
+        self._result = result
+        self._rows = iter(())
+        self.description = [(column,) for column in columns] or None
+        self.name = name
+        self.rowcount = -1
+        self.arraysize = 1
+        self.closed = False
+        self.queries = []
 
     def execute(self, query, params=None):
-        return None
+        self.queries.append((query, params))
+        self._rows = iter(self._result)
+        if self.name is None:
+            self.rowcount = len(self._result)
+
+    def fetchone(self):
+        return next(self._rows, None)
+
+    def fetchmany(self, size=None):
+        return list(islice(self._rows, size or self.arraysize))
 
     def fetchall(self):
-        return self._rows
+        return list(self._rows)
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        return next(self._rows)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        self.close()
+
+    def close(self):
+        self.closed = True
 
 
 @pytest.mark.parametrize(
@@ -235,11 +272,11 @@ def test_instrument_pgvector_cursor_reports_higher_is_better_scores(
 ):
     store = SqliteStore(tmp_path / "obyflow.db")
     ctx = VectorDbInstrumentationContext(service="svc", store=store)
-    cursor = instrument_pgvector_cursor(FakePgVectorCursor(result), ctx)
+    cursor = instrument_pgvector_cursor(FakePgVectorCursor(result, result[0]), ctx)
 
     token = set_trace_context(TraceContext(trace_id="trace-pg", request_id="req-pg"))
     try:
-        cursor.execute(f"SELECT {columns} FROM documents", ([1, 2, 3],))
+        cursor.execute(f"SELECT {columns} FROM documents", ([1, 2, 3],)).fetchall()
     finally:
         reset_trace_context(token)
 
@@ -247,3 +284,156 @@ def test_instrument_pgvector_cursor_reports_higher_is_better_scores(
     assert len(rows) == 1
     assert rows[0].attributes["db_provider"] == "pgvector"
     assert rows[0].attributes["similarity_scores"] == expected
+
+
+PG_SEARCH = "SELECT id, embedding <-> %s AS distance FROM documents"
+PG_ROWS = [(1, 0.25), (2, 1), (3, 3)]
+
+
+@pytest.fixture(name="pg")
+def fixture_pg(tmp_path):
+    """Return a function that instruments a cursor, and one that lists the events in the trace of the query."""
+    store = SqliteStore(tmp_path / "obyflow.db")
+    ctx = VectorDbInstrumentationContext(service="svc", store=store)
+    token = set_trace_context(TraceContext(trace_id="trace-pg", request_id="req-pg"))
+    yield (
+        lambda raw: instrument_pgvector_cursor(raw, ctx),
+        lambda: [event.attributes for event in store.get_by_trace_id("trace-pg")],
+    )
+    reset_trace_context(token)
+    store.close()
+
+
+def fetch_one_by_one(cursor):
+    return list(iter(cursor.fetchone, None))
+
+
+def fetch_in_parts(cursor):
+    cursor.arraysize = 2
+    return [*cursor.fetchmany(), *cursor.fetchmany(5), *cursor.fetchmany()]
+
+
+def fetch_with_next(cursor):
+    return [next(cursor), *cursor]
+
+
+@pytest.mark.parametrize("name", [None, "server_side"])
+@pytest.mark.parametrize(
+    "read",
+    [lambda cursor: cursor.fetchall(), fetch_one_by_one, fetch_in_parts, list, fetch_with_next],
+    ids=["fetchall", "fetchone", "fetchmany", "iteration", "next"],
+)
+def test_pgvector_rows_reach_the_application_and_the_event(pg, read, name):
+    instrument, events = pg
+    cursor = instrument(FakePgVectorCursor(PG_ROWS, ("id", "distance"), name))
+
+    assert cursor.execute(PG_SEARCH, ([1, 2],)) is cursor
+    assert events() == []
+    assert read(cursor) == PG_ROWS
+
+    [event] = events()
+    assert event["result_count"] == 3
+    assert event["similarity_scores"] == [0.8, 0.5, 0.25]
+    assert event["collection"] == "documents"
+
+
+def test_pgvector_named_cursor_gets_its_description_with_the_first_fetch(pg):
+    class NamedCursor(FakePgVectorCursor):
+        def fetchmany(self, size=None):
+            self.description = [("id",), ("distance",)]
+            return super().fetchmany(size)
+
+    instrument, events = pg
+    cursor = instrument(NamedCursor(PG_ROWS, name="server_side"))
+    cursor.execute(PG_SEARCH, ([1, 2],))
+    assert events() == []
+    assert cursor.fetchmany(2) == PG_ROWS[:2]
+    cursor.close()
+    assert events()[0]["similarity_scores"] == [0.8, 0.5]
+
+
+@pytest.mark.parametrize("leave", ["execute", "close", "with"])
+def test_pgvector_event_without_all_rows_is_sent_when_the_application_moves_on(pg, leave):
+    instrument, events = pg
+    raw = FakePgVectorCursor(PG_ROWS, ("id", "distance"))
+    cursor = instrument(raw)
+    with cursor as entered:
+        assert entered is cursor
+        cursor.execute(PG_SEARCH, ([1, 2],))
+        cursor.fetchone()
+        assert events() == []
+        if leave == "execute":
+            cursor.execute("SELECT 1")
+        elif leave == "close":
+            cursor.close()
+    assert raw.closed
+    [event] = events()
+    assert event["result_count"] == 1
+    assert event["similarity_scores"] == [0.8]
+
+
+def test_pgvector_event_belongs_to_the_trace_of_the_query(pg):
+    instrument, events = pg
+    cursor = instrument(FakePgVectorCursor(PG_ROWS, ("id", "distance")))
+    cursor.execute(PG_SEARCH, ([1, 2],))
+    token = set_trace_context(TraceContext(trace_id="trace-later", request_id="req-later"))
+    try:
+        cursor.close()
+    finally:
+        reset_trace_context(token)
+    assert len(events()) == 1
+
+
+def test_pgvector_statement_without_rows_is_sent_at_once(pg):
+    instrument, events = pg
+    cursor = instrument(FakePgVectorCursor([]))
+    cursor.execute("INSERT INTO documents (embedding) VALUES (%s::vector)", ([1, 2],))
+    [event] = events()
+    assert event["operation"] == "upsert"
+    assert event["result_count"] is None
+
+
+def test_pgvector_ignores_other_statements(pg):
+    instrument, events = pg
+    cursor = instrument(FakePgVectorCursor([(1,)], ("id",)))
+    assert cursor.execute("SELECT id FROM users").fetchall() == [(1,)]
+    assert events() == []
+
+
+class ComposedQuery:
+    def as_string(self, context):
+        if not isinstance(context, FakePgVectorCursor):
+            raise TypeError("argument 2 must be a connection or a cursor")
+        return PG_SEARCH
+
+
+@pytest.mark.parametrize("query", [PG_SEARCH.encode(), ComposedQuery()], ids=["bytes", "composed"])
+def test_pgvector_accepts_queries_that_are_not_text(pg, query):
+    instrument, events = pg
+    raw = FakePgVectorCursor(PG_ROWS, ("id", "distance"))
+    cursor = instrument(raw)
+    assert cursor.execute(query, ([1, 2],)).fetchall() == PG_ROWS
+    assert raw.queries == [(query, ([1, 2],))]
+    assert events()[0]["collection"] == "documents"
+    assert ComposedQuery().as_string(cursor.raw_cursor) == PG_SEARCH
+
+
+def test_pgvector_proxy_forwards_attributes_to_the_cursor(pg):
+    instrument, _ = pg
+    raw = FakePgVectorCursor(PG_ROWS, ("id", "distance"))
+    cursor = instrument(raw)
+    cursor.arraysize = 2
+    assert raw.arraysize == 2
+    assert cursor.raw_cursor is raw
+    assert instrument(cursor) is cursor
+    assert not hasattr(cursor, "missing")
+
+
+def test_pgvector_leaves_an_async_cursor_alone(pg):
+    class AsyncCursor:
+        async def execute(self, query, params=None):
+            return self
+
+    instrument, _ = pg
+    raw = AsyncCursor()
+    assert instrument(raw) is raw
