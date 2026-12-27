@@ -43,6 +43,66 @@ describe("export options", () => {
   });
 });
 
+describe("CSV export", () => {
+  it("includes span IDs and resource attributes after the existing columns", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "obyflow-export-"));
+    const db = join(dir, "events.db");
+    const out = join(dir, "events.csv");
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const event: Event = {
+      id: "event-1",
+      type: "trace",
+      trace_id: "trace-1",
+      request_id: null,
+      service: "checkout",
+      host: null,
+      container: null,
+      deployment_id: null,
+      timestamp: "2026-01-01T00:00:00.000Z",
+      duration_ms: 12,
+      severity: null,
+      attributes: { route: "/pay" },
+    };
+    try {
+      const store = new SqliteStore(db);
+      try {
+        store.insert({
+          ...event,
+          span_id: "1111111111111111",
+          parent_span_id: "2222222222222222",
+          resource_attributes: { git_sha: "abc123", region: "eu,west" },
+        });
+        store.insert({
+          ...event,
+          id: "event-2",
+          timestamp: "2026-01-01T00:00:01.000Z",
+          span_id: null,
+          parent_span_id: null,
+          resource_attributes: null,
+        });
+      } finally {
+        store.close();
+      }
+      await program().parseAsync(["export", "--format", "csv", "--db", db, "--out", out], { from: "user" });
+      const [header, ...rows] = readFileSync(out, "utf8").split("\n");
+      expect(header).toBe(
+        "id,type,trace_id,request_id,service,host,container,deployment_id,timestamp,duration_ms,severity,attributes," +
+          "span_id,parent_span_id,resource_attributes",
+      );
+      const common = (id: string, second: string) =>
+        `${id},trace,trace-1,,checkout,,,,2026-01-01T00:00:0${second}.000Z,12,,"{""route"":""/pay""}",`;
+      expect(rows).toHaveLength(2);
+      expect(rows).toContain(
+        `${common("event-1", "0")}1111111111111111,2222222222222222,"{""git_sha"":""abc123"",""region"":""eu,west""}"`,
+      );
+      expect(rows).toContain(`${common("event-2", "1")},,`);
+    } finally {
+      log.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("OTLP export", () => {
   async function exportSpans(events: Partial<Event>[]) {
     const dir = mkdtempSync(join(tmpdir(), "obyflow-export-"));
