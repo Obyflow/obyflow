@@ -91,6 +91,7 @@ export function registerConfigCommand(program: Command): void {
       const value = getByPath(config, key);
       if (value === undefined) {
         console.log(chalk.red(`Unknown config key: ${key}`));
+        process.exitCode = 1;
         return;
       }
       console.log(typeof value === "string" ? value : JSON.stringify(value));
@@ -102,11 +103,19 @@ export function registerConfigCommand(program: Command): void {
     .option("--cwd <path>", "project directory", ".")
     .option("--config <filename>", "config file name", DEFAULT_CONFIG_FILENAME)
     .action((key: string, value: string, options: BaseConfigOptions) => {
+      if (!(SETTABLE_KEYS as readonly string[]).includes(key)) {
+        console.log(
+          chalk.red(`Unknown config key: ${key}. Valid keys: ${SETTABLE_KEYS.join(", ")}`),
+        );
+        process.exitCode = 1;
+        return;
+      }
       const { path, config } = readOrDefaultConfig(options);
       try {
         setByPath(config, key, value);
       } catch (err) {
         console.log(chalk.red(err instanceof Error ? err.message : String(err)));
+        process.exitCode = 1;
         return;
       }
       saveConfig(path, config);
