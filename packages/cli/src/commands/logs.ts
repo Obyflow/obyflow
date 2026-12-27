@@ -1,12 +1,13 @@
 import { Command } from "commander";
 import chalk from "chalk";
-import { SqliteStore, rowToEvent } from "@obyflow/core";
+import { rowToEvent } from "@obyflow/core";
 import { renderTable, type TableColumn } from "../render/table.js";
 import { renderDetailCards } from "../render/detail.js";
 import { parseSince, parseTimeWindowOption } from "../render/time.js";
 import { loadRedactionConfig } from "../render/redaction.js";
 import { runWatchLoop } from "../render/watch.js";
 import type { Event } from "@obyflow/core";
+import { openExistingStore } from "../open-store.js";
 
 interface LogsCommandOptions {
   db: string;
@@ -56,7 +57,7 @@ export function registerLogsCommand(program: Command): void {
       const redaction = loadRedactionConfig();
 
       const runOnce = (): void => {
-        const store = new SqliteStore(options.db);
+        const store = openExistingStore(program, options.db);
         try {
           const sinceIso = parseSince(options.since);
           const rows = options.trace
