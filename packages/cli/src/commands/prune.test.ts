@@ -46,16 +46,13 @@ describe("obyflow prune", () => {
     const dbPath = join(dir, "test.db");
     seedEvents(dbPath, [new Date().toISOString()]);
 
-    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
     const program = buildProgram();
 
-    await program.parseAsync(["prune", "--db", dbPath, "--older-than", "nonsense"], {
-      from: "user",
-    });
-
-    const output = logSpy.mock.calls.map((call) => call.join(" ")).join("\n");
-    expect(output).toContain('Invalid --older-than value "nonsense"');
-    logSpy.mockRestore();
+    await expect(
+      program.parseAsync(["prune", "--db", dbPath, "--older-than", "nonsense"], {
+        from: "user",
+      }),
+    ).rejects.toMatchObject({ code: "commander.invalidArgument", exitCode: 1 });
 
     const store = new SqliteStore(dbPath);
     expect(store.countAll()).toBe(1);

@@ -13,7 +13,7 @@ import type { IncidentResolutionStatus } from "@obyflow/core";
 import { LLMConfigError } from "@obyflow/llm-core";
 import type { LLMInvestigationResult } from "@obyflow/llm-core";
 import { createLLMAdapter } from "../llm/create-adapter.js";
-import { parseSince } from "../render/time.js";
+import { parseSince, parseTimeWindowOption } from "../render/time.js";
 import { renderInvestigationReport } from "../render/investigation.js";
 import { openExistingStore } from "../open-store.js";
 
@@ -36,7 +36,7 @@ export function registerIncidentCommand(program: Command): void {
     .command("summarize")
     .description("Summarize the most severe incidents in a recent time window")
     .option("--db <path>", "path to the obyflow SQLite database", "obyflow.db")
-    .option("--since <window>", "time window to summarize, e.g. 15m, 2h, 1d", "1h")
+    .option("--since <window>", "time window to summarize, e.g. 15m, 2h, 1d", parseTimeWindowOption, "1h")
     .option("--service <n>", "restrict the incident search to a service")
     .option("--max-traces <n>", "maximum number of traces to aggregate", "5")
     .option("--no-llm", "skip LLM synthesis and show evidence and anomalies only")
