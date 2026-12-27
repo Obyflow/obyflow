@@ -9,6 +9,7 @@ import { runWatchLoop } from "../render/watch.js";
 import type { Event } from "@obyflow/core";
 import { openExistingStore } from "../open-store.js";
 import { parseLimit } from "./limit.js";
+import { parseWatch, resolveWatchInterval } from "./watch.js";
 
 interface TracesCommandOptions {
   db: string;
@@ -16,7 +17,7 @@ interface TracesCommandOptions {
   since?: string;
   limit: number;
   detail?: boolean;
-  watch?: string;
+  watch?: number | true;
 }
 
 const columns: TableColumn<Event>[] = [
@@ -50,7 +51,7 @@ export function registerTracesCommand(program: Command): void {
     .option("--since <window>", "time window, e.g. 15m, 2h, 1d", parseTimeWindowOption)
     .option("--limit <n>", "max number of results", parseLimit, 50)
     .option("--detail", "show full detail cards instead of a table")
-    .option("--watch [seconds]", "poll and re-render every N seconds (default 2)")
+    .option("--watch [seconds]", "poll and re-render every N seconds (default 2)", parseWatch)
     .action((options: TracesCommandOptions) => {
       const redaction = loadRedactionConfig();
 
@@ -80,7 +81,7 @@ export function registerTracesCommand(program: Command): void {
       };
 
       if (options.watch !== undefined) {
-        const intervalSeconds = Number(options.watch) || 2;
+        const intervalSeconds = resolveWatchInterval(options.watch);
         runWatchLoop({ intervalSeconds, onTick: runOnce });
       } else {
         runOnce();
