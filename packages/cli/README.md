@@ -51,7 +51,8 @@ npx obyflow logs                                 # list log events
 npx obyflow metrics                              # list metric events
 npx obyflow errors                               # list error/critical severity events
 npx obyflow services                             # list observed services with event/error counts
-npx obyflow usage                                # summarize LLM token consumption and estimated cost by service
+npx obyflow usage                                # summarize tokens and estimated cost for all matching calls by service
+npx obyflow usage --since 1h --limit 500         # newest 500 calls in the last hour; reports if older calls were omitted
 npx obyflow investigate <traceId>                # AI-assisted root-cause investigation
 npx obyflow investigate --since 1h               # investigate the worst incident in a time window
 npx obyflow ask "why did checkout fail today?"
