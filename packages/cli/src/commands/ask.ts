@@ -76,6 +76,7 @@ export function registerAskCommand(program: Command): void {
               'No LLM provider configured. obyflow ask requires one — run `obyflow config llm --provider <provider>`.',
             ),
           );
+          process.exitCode = 1;
           return;
         }
 
@@ -85,6 +86,7 @@ export function registerAskCommand(program: Command): void {
         } catch (err) {
           if (err instanceof LLMConfigError) {
             console.log(chalk.red(`${err.message} obyflow ask requires an LLM adapter.`));
+            process.exitCode = 1;
             return;
           }
           throw err;
@@ -107,6 +109,7 @@ export function registerAskCommand(program: Command): void {
         } catch (err) {
           spinner.fail("Failed to get an answer.");
           console.log(chalk.red(err instanceof Error ? err.message : String(err)));
+          process.exitCode = 1;
         }
       } finally {
         store.close();

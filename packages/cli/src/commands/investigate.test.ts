@@ -81,3 +81,30 @@ describe("obyflow investigate", () => {
     process.exitCode = originalExitCode;
   });
 });
+
+describe("obyflow investigate exit status", () => {
+  it.each([
+    { args: [], message: "Provide a trace id or --since", exitCode: 1 },
+    { args: ["--since", "1h"], message: "No error events found", exitCode: undefined },
+  ])("reports $message with exit status $exitCode", async ({ args, message, exitCode }) => {
+    const dir = mkdtempSync(join(tmpdir(), "obyflow-cli-investigate-"));
+    const dbPath = join(dir, "empty.db");
+    const store = new SqliteStore(dbPath);
+    store.close();
+    const originalExitCode = process.exitCode;
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    process.exitCode = undefined;
+    try {
+      await buildProgram().parseAsync(
+        ["investigate", "--db", dbPath, "--no-llm", ...args],
+        { from: "user" },
+      );
+      expect(logSpy.mock.calls.map((call) => call.join(" ")).join("\n")).toContain(message);
+      expect(process.exitCode).toBe(exitCode);
+    } finally {
+      process.exitCode = originalExitCode;
+      logSpy.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

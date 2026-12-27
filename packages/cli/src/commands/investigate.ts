@@ -59,6 +59,7 @@ export function registerInvestigateCommand(program: Command): void {
                 "Provide a trace id or --since <window>, e.g. obyflow investigate --since 30m",
               ),
             );
+            process.exitCode = 1;
             return;
           }
           const found = findMostSevereTraceInWindow(store, sinceIso, options.service);
