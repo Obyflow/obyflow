@@ -1,4 +1,5 @@
 import { Command, InvalidArgumentError } from "commander";
+import { createHash } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import chalk from "chalk";
 import { SqliteStore, rowToEvent } from "@obyflow/core";
@@ -66,42 +67,71 @@ function toCsv(events: Event[]): string {
   return lines.join("\n");
 }
 
+function fallbackId(id: string, length: 16 | 32): string {
+  return createHash("sha256").update(id).digest("hex").slice(0, length);
+}
+
+function otlpId(id: string | null | undefined, length: 16 | 32): string | undefined {
+  if (!id) return undefined;
+  const hex = id.replaceAll("-", "").toLowerCase();
+  if (hex.length === length && /^0+$/.test(hex)) return undefined;
+  if (hex.length === length && /^[0-9a-f]+$/.test(hex)) {
+    return hex;
+  }
+  return fallbackId(id, length);
+}
+
+function toOtlpSpan(event: Event) {
+  const timestamp = Date.parse(event.timestamp);
+  const start = Number.isFinite(timestamp) ? BigInt(timestamp) * 1_000_000n : undefined;
+  const duration = event.duration_ms;
+  return {
+    traceId: otlpId(event.trace_id, 32) ?? otlpId(event.request_id, 32) ?? fallbackId(event.id, 32),
+    spanId: otlpId(event.span_id, 16) ?? fallbackId(event.id, 16),
+    parentSpanId: otlpId(event.parent_span_id, 16),
+    name: event.type,
+    startTimeUnixNano: start?.toString(),
+    endTimeUnixNano:
+      start === undefined || duration == null
+        ? undefined
+        : String(start + BigInt(Math.round(duration * 1e6))),
+    attributes: Object.entries(event.attributes ?? {}).map(([key, value]) => ({
+      key,
+      value: {
+        stringValue: typeof value === "string" ? value : JSON.stringify(value),
+      },
+    })),
+    status:
+      event.severity === "error" || event.severity === "critical"
+        ? { code: 2 }
+        : { code: 1 },
+  };
+}
+
+function resourceValue(value: unknown) {
+  if (typeof value === "boolean") return { boolValue: value };
+  if (typeof value === "number") {
+    return Number.isSafeInteger(value) ? { intValue: String(value) } : { doubleValue: value };
+  }
+  return { stringValue: typeof value === "string" ? value : JSON.stringify(value) };
+}
+
 function toOtlp(events: Event[]): unknown {
-  const byService = new Map<string, Event[]>();
+  const groups = new Map<string, { resource: Record<string, unknown>; events: Event[] }>();
   for (const event of events) {
-    const list = byService.get(event.service) ?? [];
-    list.push(event);
-    byService.set(event.service, list);
+    const resource = { ...event.resource_attributes, "service.name": event.service };
+    const key = JSON.stringify(Object.entries(resource).sort(([a], [b]) => a.localeCompare(b)));
+    const group = groups.get(key);
+    if (group) group.events.push(event);
+    else groups.set(key, { resource, events: [event] });
   }
 
   return {
-    resourceSpans: Array.from(byService.entries()).map(([service, serviceEvents]) => ({
+    resourceSpans: Array.from(groups.values(), ({ resource, events }) => ({
       resource: {
-        attributes: [{ key: "service.name", value: { stringValue: service } }],
+        attributes: Object.entries(resource).map(([key, value]) => ({ key, value: resourceValue(value) })),
       },
-      scopeSpans: [
-        {
-          scope: { name: "obyflow" },
-          spans: serviceEvents.map((event) => ({
-            traceId: event.trace_id ?? undefined,
-            spanId: event.request_id ?? event.id,
-            name: event.type,
-            startTimeUnixNano: event.timestamp
-              ? String(Date.parse(event.timestamp) * 1e6)
-              : undefined,
-            attributes: Object.entries(event.attributes ?? {}).map(([key, value]) => ({
-              key,
-              value: {
-                stringValue: typeof value === "string" ? value : JSON.stringify(value),
-              },
-            })),
-            status:
-              event.severity === "error" || event.severity === "critical"
-                ? { code: 2 }
-                : { code: 1 },
-          })),
-        },
-      ],
+      scopeSpans: [{ scope: { name: "obyflow" }, spans: events.map(toOtlpSpan) }],
     })),
   };
 }
