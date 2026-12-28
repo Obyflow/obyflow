@@ -90,6 +90,10 @@
     {"name": "token counts and flags in embedded json are kept", "attributes": {"input_preview": "{\"prompt_tokens\": 12, \"password_set\": true, \"author\": \"Jane\"}"}, "expected": {"input_preview": "{\"prompt_tokens\": 12, \"password_set\": true, \"author\": \"Jane\"}"}},
     {"name": "objects under a sensitive key in embedded json keep their numbers", "attributes": {"input_preview": "{\"token_usage\":{\"prompt_tokens\":12,\"note\":\"x\"},\"passwords\":[\"a\",\"b\"]}"}, "expected": {"input_preview": "{\"token_usage\":{\"prompt_tokens\":12,\"note\":\"[REDACTED]\"},\"passwords\":[\"[REDACTED]\",\"[REDACTED]\"]}"}},
     {"name": "cut-off objects under a sensitive key are redacted whole", "attributes": {"input_preview": "{\"token_usage\":{\"note\":\"abc…"}, "expected": {"input_preview": "{\"token_usage\":[REDACTED]"}},
-    {"name": "names in plain text that only contain a sensitive field are kept", "attributes": {"input_preview": "password_policy=strict tokenizer: \"cl100k\""}, "expected": {"input_preview": "password_policy=strict tokenizer: \"cl100k\""}}
+    {"name": "names in plain text that only contain a sensitive field are kept", "attributes": {"input_preview": "password_policy=strict tokenizer: \"cl100k\""}, "expected": {"input_preview": "password_policy=strict tokenizer: \"cl100k\""}},
+    {"name": "a cut-off value in escaped embedded json is redacted", "attributes": {"input_preview": "{\"body\":\"{\\\"password_confirmation\\\":\\\"hunter2…"}, "expected": {"input_preview": "{\"body\":\"{\\\"password_confirmation\\\":\\\"[REDACTED]"}},
+    {"name": "a cut-off value that starts with a backslash is redacted", "attributes": {"input_preview": "{\"password_hint\":\"\\u00e9t…"}, "expected": {"input_preview": "{\"password_hint\":\"[REDACTED]"}},
+    {"name": "a cut-off value that starts with an escaped quote is redacted", "attributes": {"input_preview": "{\"body\":\"{\\\"password_hint\\\":\\\"\\\\\\\"cat…"}, "expected": {"input_preview": "{\"body\":\"{\\\"password_hint\\\":\\\"[REDACTED]"}},
+    {"name": "escaped quotes inside an escaped value belong to the value", "attributes": {"input_preview": "{\"body\":\"{\\\"password_hint\\\":\\\"say \\\\\\\"hi\\\\\\\" now\\\",\\\"user\\\":\\\"bob\\\"}\"}"}, "expected": {"input_preview": "{\"body\":\"{\\\"password_hint\\\":\\\"[REDACTED]\\\",\\\"user\\\":\\\"bob\\\"}\"}"}}
   ]
 }
