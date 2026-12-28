@@ -456,6 +456,46 @@ def test_create_langchain_callback_handler_returns_a_real_base_callback_handler(
     assert rows[0].type == "chain"
 
 
+@pytest.mark.parametrize(
+    "framework_kwargs,metadata,expected_framework,expected_node",
+    [
+        ({}, {"langgraph_node": "search"}, "langgraph", "search"),
+        ({}, {}, "langchain", None),
+        ({"framework": "langchain"}, {"langgraph_node": "search"}, "langchain", "search"),
+        ({"framework": "langgraph"}, {}, "langgraph", None),
+    ],
+)
+def test_handle_langchain_framework_uses_run_metadata_unless_overridden(
+    tmp_path, framework_kwargs, metadata, expected_framework, expected_node
+):
+    pytest.importorskip("langchain_core.callbacks.base")
+    from langchain_core.runnables import RunnableLambda
+
+    from obyflow import start
+    from obyflow.instrumentation.outbound_http import (
+        _reset_outbound_http_instrumentation_for_tests,
+    )
+
+    handle = start(service="rag-svc", db_path=tmp_path / "obyflow.db")
+    try:
+        callback = handle.instrument.langchain(**framework_kwargs)
+        chain = RunnableLambda(lambda value: value.upper())
+        token = _traced(handle.store, "framework-trace", "framework-request")
+        try:
+            chain.invoke("chain", config={"callbacks": [callback], "metadata": metadata})
+        finally:
+            reset_trace_context(token)
+
+        rows = handle.get_trace("framework-trace")
+        assert len(rows) == 1
+        assert rows[0].type == "chain"
+        assert rows[0].attributes["framework"] == expected_framework
+        assert rows[0].attributes["graph_node"] == expected_node
+    finally:
+        handle.stop()
+        _reset_outbound_http_instrumentation_for_tests()
+
+
 @pytest.mark.parametrize("use_callable", [False, True])
 def test_handle_langchain_records_custom_resource_attributes(tmp_path, use_callable):
     pytest.importorskip("langchain_core.callbacks.base")

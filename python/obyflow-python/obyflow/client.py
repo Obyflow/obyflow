@@ -365,7 +365,7 @@ def start(
     )
 
     def instrument_langchain(
-        framework: str = "langchain",
+        framework: Optional[str] = None,
     ) -> "ObyflowLangChainCallbackHandler":
         return create_langchain_callback_handler(
             service,
