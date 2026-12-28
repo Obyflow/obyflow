@@ -275,6 +275,45 @@ describe("findMostSevereTraceInWindow", () => {
     expect(result).toBe("t1");
   });
 
+  it("counts errors across the entire window, not just the newest 500", () => {
+    store = new SqliteStore(":memory:");
+    const base = Date.now();
+    store.insertMany([
+      ...Array.from({ length: 100 }, (_, i) => makeEvent({
+        id: `old-${i}`,
+        type: "error",
+        trace_id: "worst",
+        severity: i % 2 === 0 ? "error" : "critical",
+        timestamp: new Date(base - 1000).toISOString(),
+      })),
+      ...Array.from({ length: 500 }, (_, i) => makeEvent({
+        id: `new-${i}`,
+        type: "error",
+        trace_id: `new-trace-${i}`,
+        severity: "error",
+        timestamp: new Date(base).toISOString(),
+      })),
+    ]);
+    expect(findMostSevereTraceInWindow(store, new Date(base - 2000).toISOString()))
+      .toBe("worst");
+  });
+
+  it("breaks ties by newest matching error, then by trace id", () => {
+    store = new SqliteStore(":memory:");
+    const base = Date.now();
+    const event = (id: string, traceId: string, offset: number) => makeEvent({
+      id, type: "error", trace_id: traceId, severity: "error",
+      timestamp: new Date(base + offset).toISOString(),
+    });
+    store.insertMany([
+      event("z", "z-trace", 0),
+      event("a", "a-trace", 0),
+      event("older", "0-older", -1000),
+    ]);
+    expect(findMostSevereTraceInWindow(store, new Date(base - 2000).toISOString()))
+      .toBe("a-trace");
+  });
+
   it("filters by service when provided", () => {
     store = new SqliteStore(":memory:");
     const base = Date.now();
@@ -316,6 +355,22 @@ describe("findMostSevereTraceInWindow", () => {
       "checkout-service",
     );
     expect(result).toBe("t1");
+  });
+
+  it("matches numeric-looking service names as exact text", () => {
+    store = new SqliteStore(":memory:");
+    const timestamp = new Date().toISOString();
+    const event = (id: string, service: string, traceId: string) => makeEvent({
+      id, type: "error", trace_id: traceId, service, severity: "error", timestamp,
+    });
+    store.insertMany([
+      event("e1", "001", "zero-padded"),
+      event("e2", "1", "plain"),
+      event("e3", "1", "plain"),
+    ]);
+    expect(findMostSevereTraceInWindow(store, timestamp, "001")).toBe("zero-padded");
+    expect(findMostSevereTraceInWindow(store, timestamp, "1")).toBe("plain");
+    expect(findMostSevereTraceInWindow(store, timestamp)).toBe("plain");
   });
 
   it("ignores errors before the since timestamp", () => {

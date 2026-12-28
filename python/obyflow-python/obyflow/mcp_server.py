@@ -2,7 +2,6 @@ import argparse
 import json
 import re
 import sqlite3
-from collections import Counter
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -24,7 +23,6 @@ from .latency import compute_latency
 from .redaction import redact_event
 
 MAX_TRACE_EVENTS = 200
-MAX_SEVERITY_SCAN = 500
 
 _SINCE_PATTERN = r"^\d+(m|h|d)$"
 _UNITS = {"m": "minutes", "h": "hours", "d": "days"}
@@ -75,6 +73,31 @@ def _error_rows(
     ).fetchall()
 
 
+def _most_severe_trace(
+    conn: sqlite3.Connection, service: Optional[str], since_iso: str  # noqa: FA100
+) -> Optional[str]:  # noqa: FA100
+    # Count all errors; match Node's tie-break by newest matching error, then trace ID.
+    conditions = [
+        "severity IN ('error', 'critical')",
+        "trace_id IS NOT NULL",
+        "trace_id <> ''",
+        "timestamp >= ?",
+    ]
+    params = [since_iso]
+    # Unary + disables the service/trace indexes for these expressions, so SQLite
+    # can use the timestamp range index rather than scan historical traces.
+    if service:
+        conditions.append("+service = ?")
+        params.append(service)
+    where = " AND ".join(conditions)
+    row = conn.execute(
+        f"SELECT trace_id FROM events WHERE {where} GROUP BY +trace_id "
+        "ORDER BY COUNT(*) DESC, MAX(timestamp) DESC, trace_id ASC LIMIT 1",
+        params,
+    ).fetchone()
+    return row["trace_id"] if row else None
+
+
 def create_mcp_server(db_path: str = "obyflow.db") -> MCPServer:
     path = Path(db_path).resolve()
     redaction = _load_redaction_config(None, path.parent)
@@ -123,11 +146,9 @@ def create_mcp_server(db_path: str = "obyflow.db") -> MCPServer:
                 since_iso = _since_iso(since)
                 if not since_iso:
                     raise ToolError("Provide trace_id or since.")
-                errors = _error_rows(conn, service, since_iso, MAX_SEVERITY_SCAN)
-                counts = Counter(row["trace_id"] for row in errors if row["trace_id"])
-                if not counts:
+                target = _most_severe_trace(conn, service, since_iso)
+                if target is None:
                     raise ToolError(f"No error events found in the last {since}.")
-                target = counts.most_common(1)[0][0]
 
             rows = conn.execute(
                 "SELECT * FROM events WHERE trace_id = ? ORDER BY timestamp ASC", (target,)
