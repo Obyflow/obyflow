@@ -103,13 +103,27 @@ function extractLlmResult(output: unknown): {
       tokenUsage?: { promptTokens?: number; completionTokens?: number };
       usage?: { input_tokens?: number; output_tokens?: number };
     };
-    generations?: Array<Array<{ generationInfo?: { finish_reason?: string; finishReason?: string } }>>;
+    generations?: Array<
+      Array<{
+        generationInfo?: { finish_reason?: string; finishReason?: string };
+        message?: {
+          usage_metadata?: { input_tokens?: number; output_tokens?: number };
+          usageMetadata?: { input_tokens?: number; output_tokens?: number };
+        };
+      }>
+    >;
   } | null | undefined;
 
   const tokenUsage = result?.llmOutput?.tokenUsage;
   const usage = result?.llmOutput?.usage;
-  const promptTokens = tokenUsage?.promptTokens ?? usage?.input_tokens ?? null;
-  const completionTokens = tokenUsage?.completionTokens ?? usage?.output_tokens ?? null;
+  // Streaming / chat-model integrations may report usage only on the
+  // generated message instead of in llmOutput.
+  const message = result?.generations?.[0]?.[0]?.message;
+  const messageUsage = message?.usage_metadata ?? message?.usageMetadata;
+  const promptTokens =
+    tokenUsage?.promptTokens ?? usage?.input_tokens ?? messageUsage?.input_tokens ?? null;
+  const completionTokens =
+    tokenUsage?.completionTokens ?? usage?.output_tokens ?? messageUsage?.output_tokens ?? null;
 
   const generationInfo = result?.generations?.[0]?.[0]?.generationInfo;
   const stopReason = generationInfo?.finish_reason ?? generationInfo?.finishReason ?? null;
