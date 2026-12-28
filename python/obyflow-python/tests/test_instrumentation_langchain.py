@@ -541,3 +541,58 @@ def test_handle_langchain_records_custom_resource_attributes(tmp_path, use_calla
     finally:
         handle.stop()
         _reset_outbound_http_instrumentation_for_tests()
+
+
+def _model_and_provider(tmp_path, ids, metadata=None, **kwargs):
+    store = SqliteStore(tmp_path / "obyflow.db")
+    ctx = FrameworkInstrumentationContext(service="rag-svc", store=store)
+    handler = ObyflowLangChainCallbackHandler(ctx)
+
+    token = _traced(store, "trace-names", "req-names")
+    try:
+        handler.on_llm_start({"id": ids}, ["hi"], run_id="llm", metadata=metadata, **kwargs)
+        handler.on_llm_end({}, run_id="llm")
+        handler.on_chat_model_start({"id": ids}, [[]], run_id="chat", metadata=metadata, **kwargs)
+        handler.on_llm_end({}, run_id="chat")
+    finally:
+        reset_trace_context(token)
+
+    llm, chat = [
+        (row.attributes["model"], row.attributes["provider"])
+        for row in store.get_by_trace_id("trace-names")
+    ]
+    assert llm == chat
+    return llm
+
+
+@pytest.mark.parametrize(
+    ("ids", "provider"),
+    [
+        (["langchain_ollama", "chat_models", "ChatOllama"], "ollama"),
+        (["langchain_openai", "chat_models", "base", "ChatOpenAI"], "openai"),
+        (["langchain_community", "chat_models", "ollama", "ChatOllama"], "ollama"),
+        (["langchain", "chat_models", "openai", "ChatOpenAI"], "openai"),
+        (["openai", "OpenAI"], "openai"),
+        (["langchain", "chat_models", "ChatCustom"], "ChatCustom"),
+    ],
+)
+def test_provider_is_read_from_the_class_id(tmp_path, ids, provider):
+    assert _model_and_provider(tmp_path, ids) == (ids[-1], provider)
+
+
+def test_langsmith_metadata_is_preferred_for_model_and_provider(tmp_path):
+    assert _model_and_provider(
+        tmp_path,
+        ["langchain", "chat_models", "openai", "ChatOpenAI"],
+        {"ls_provider": "azure", "ls_model_name": "gpt-4o"},
+        invocation_params={"model": "my-deployment"},
+    ) == ("gpt-4o", "azure")
+
+
+def test_empty_metadata_values_are_ignored(tmp_path):
+    assert _model_and_provider(
+        tmp_path,
+        ["openai", "OpenAI"],
+        {"ls_provider": "", "ls_model_name": None},
+        invocation_params={"model": "gpt-4o"},
+    ) == ("gpt-4o", "openai")

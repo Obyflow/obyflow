@@ -57,20 +57,53 @@ def _graph_node(metadata: dict[str, Any] | None) -> str | None:
     return node if isinstance(node, str) and node else None
 
 
+# Parts of a class id that say what kind of module it is, not whose model it is.
+_MODULE_NAMES = frozenset(
+    {
+        "langchain",
+        "community",
+        "core",
+        "chat_models",
+        "language_models",
+        "llms",
+        "models",
+        "base",
+    }
+)
+
+
+def _provider_from_id(ids: Any) -> str | None:
+    """Read the provider from a class id.
+
+    For example ``["langchain", "chat_models", "openai", "ChatOpenAI"]`` or
+    ``["langchain_ollama", "chat_models", "ChatOllama"]``.
+    """
+    if not isinstance(ids, list):
+        return None
+    for part in reversed(ids[:-1]):
+        name = str(part).removeprefix("langchain_")
+        if name not in _MODULE_NAMES:
+            return name
+    return None
+
+
 def _extract_model_and_provider(
-    serialized: Optional[Dict[str, Any]], kwargs: Dict[str, Any]
+    serialized: Optional[Dict[str, Any]],
+    kwargs: Dict[str, Any],
+    metadata: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, str]:
+    metadata = metadata or {}
     invocation_params = kwargs.get("invocation_params") or {}
     model = (
-        invocation_params.get("model")
+        metadata.get("ls_model_name")
+        or invocation_params.get("model")
         or invocation_params.get("model_name")
         or _name_of(serialized, "unknown")
     )
-    ids = (serialized or {}).get("id")
     provider = (
-        ids[-2]
-        if isinstance(ids, list) and len(ids) > 1
-        else _name_of(serialized, "unknown")
+        metadata.get("ls_provider")
+        or _provider_from_id((serialized or {}).get("id"))
+        or _name_of(serialized, "unknown")
     )
     return {"model": model, "provider": provider}
 
@@ -414,7 +447,7 @@ class ObyflowLangChainCallbackHandler:
         metadata: Optional[Dict[str, Any]] = None,
         **kwargs: Any,
     ) -> None:
-        model_provider = _extract_model_and_provider(serialized, kwargs)
+        model_provider = _extract_model_and_provider(serialized, kwargs, metadata)
         self._start_run(
             run_id,
             "llm_call",
@@ -435,7 +468,7 @@ class ObyflowLangChainCallbackHandler:
         metadata: Optional[Dict[str, Any]] = None,
         **kwargs: Any,
     ) -> None:
-        model_provider = _extract_model_and_provider(serialized, kwargs)
+        model_provider = _extract_model_and_provider(serialized, kwargs, metadata)
         self._start_run(
             run_id,
             "llm_call",
