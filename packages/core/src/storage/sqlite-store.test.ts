@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
@@ -449,5 +449,61 @@ describe("SqliteStore incident dedup by trace_id", () => {
     expect(rows[0].resolution_status).toBe("resolved");
     expect(rows[0].applied_recommendation).toBe("added retry");
     store.close();
+  });
+});
+
+describe("SqliteStore read-only mode", () => {
+  let dir: string;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "obyflow-core-readonly-"));
+  });
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("reads events and refuses writes", () => {
+    const dbPath = join(dir, "obyflow.db");
+    const writer = new SqliteStore(dbPath);
+    writer.insert(makeEvent());
+    writer.close();
+
+    const store = new SqliteStore(dbPath, undefined, { readonly: true });
+    expect(store.getByTraceId("trace_1")).toHaveLength(1);
+    expect(() => store.insert(makeEvent({ id: "evt_2" }))).toThrow(/readonly/);
+    store.close();
+  });
+
+  it("sees events from a writer that is still open", () => {
+    const dbPath = join(dir, "obyflow.db");
+    const writer = new SqliteStore(dbPath);
+    const store = new SqliteStore(dbPath, undefined, { readonly: true });
+    writer.insert(makeEvent());
+    expect(store.getByTraceId("trace_1")).toHaveLength(1);
+    store.close();
+    writer.close();
+  });
+
+  it("reads a database from an older version without migrating it", () => {
+    const dbPath = join(dir, "legacy.db");
+    const legacy = new Database(dbPath);
+    legacy.exec(`CREATE TABLE events (
+      id TEXT PRIMARY KEY, type TEXT NOT NULL, trace_id TEXT, request_id TEXT,
+      service TEXT NOT NULL, host TEXT, container TEXT, deployment_id TEXT,
+      timestamp TEXT NOT NULL, duration_ms REAL, attributes TEXT NOT NULL, severity TEXT
+    );
+    INSERT INTO events (id, type, trace_id, service, timestamp, attributes, severity)
+    VALUES ('evt_1', 'error', 'trace_1', 'checkout-service', '2026-01-01T00:00:00.000Z', '{}', 'error');`);
+    legacy.close();
+    const before = readFileSync(dbPath);
+
+    const store = new SqliteStore(dbPath, undefined, { readonly: true });
+    expect(rowToEvent(store.getByTraceId("trace_1")[0]).span_id).toBeNull();
+    expect(store.getTelemetryFailures()).toEqual([]);
+    expect(store.getRecentIncidents()).toEqual([]);
+    store.close();
+
+    expect(readFileSync(dbPath).equals(before)).toBe(true);
   });
 });

@@ -41,7 +41,7 @@ export function createMcpServer(dbPath: string): McpServer {
     if (!existsSync(absoluteDbPath)) {
       return errorResult(`Database not found: ${absoluteDbPath}`);
     }
-    const store = new SqliteStore(absoluteDbPath);
+    const store = new SqliteStore(absoluteDbPath, redaction, { readonly: true });
     try {
       return run(store);
     } finally {
@@ -90,6 +90,7 @@ export function createMcpServer(dbPath: string): McpServer {
 
         const { trace, evidence, confidence } = investigateTrace(store, traceId, {
           evidenceOptions: { redactionConfig: redaction },
+          recordIncident: false,
         });
         if (trace.events.length === 0) return errorResult(`Trace not found: ${traceId}`);
 

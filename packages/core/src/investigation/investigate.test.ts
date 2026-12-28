@@ -148,6 +148,17 @@ describe("investigateTrace", () => {
     expect(latencyAnomaly?.baseline.count).toBe(0);
   });
 
+  it("records an incident unless recordIncident is false", () => {
+    store = new SqliteStore(":memory:");
+    store.insert(makeEvent({ id: "e1", type: "error", trace_id: "t1", severity: "error" }));
+
+    investigateTrace(store, "t1", { recordIncident: false });
+    expect(store.getRecentIncidents()).toHaveLength(0);
+
+    investigateTrace(store, "t1");
+    expect(store.getRecentIncidents()).toHaveLength(1);
+  });
+
   it("passes evidenceOptions through to the evidence builder", () => {
     store = new SqliteStore(":memory:");
     const base = Date.now();
