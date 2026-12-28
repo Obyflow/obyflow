@@ -87,6 +87,16 @@ function nameOf(descriptor: { id?: string[]; name?: string } | undefined, fallba
   return fallback;
 }
 
+function graphNodeOf(metadata: Record<string, unknown> | undefined): string | null {
+  const node = metadata?.langgraph_node;
+  return typeof node === "string" && node.length > 0 ? node : null;
+}
+
+interface ChainRunMeta {
+  inputPreview?: string | null;
+  graphNode?: string | null;
+}
+
 function errorMessage(err: unknown): string {
   if (err instanceof Error) return err.message;
   return toPreview(err) ?? "unknown error";
@@ -151,7 +161,7 @@ function extractModelAndProvider(
 }
 
 export interface CreateLangChainCallbackHandlerOptions {
-  /** Overrides the auto-detected LangGraph/LlamaIndex framework tag; defaults to "langchain". */
+  /** Overrides the framework inferred from LangGraph node metadata; otherwise defaults to "langchain". */
   framework?: "langchain" | "langgraph";
 }
 
@@ -174,26 +184,27 @@ export function createLangChainCallbackHandler(
   ctx: InstrumentationContext,
   options: CreateLangChainCallbackHandlerOptions = {},
 ): LangChainCallbackHandlerMethods {
-  const framework = options.framework ?? "langchain";
+  const frameworkFor = (node?: string | null) => options.framework ?? (node ? "langgraph" : "langchain");
   const tracker = new RunTracker();
 
   return {
     name: "ObyflowCallbackHandler",
 
-    handleChainStart(chain, inputs, runId, parentRunId, _tags, _metadata, _runType, name) {
+    handleChainStart(chain, inputs, runId, parentRunId, _tags, metadata, _runType, name) {
       tracker.start(runId, {
         kind: "chain",
         startedAtMs: Date.now(),
         parentRunId: parentRunId ?? null,
         name: nameOf(chain, "chain", name),
-        meta: { inputPreview: toPreview(inputs) },
+        meta: { inputPreview: toPreview(inputs), graphNode: graphNodeOf(metadata) },
       });
     },
     handleChainEnd(outputs, runId, parentRunId) {
       const ended = tracker.end(runId);
-      const meta = ended?.run.meta as { inputPreview?: string | null } | undefined;
+      const meta = ended?.run.meta as ChainRunMeta | undefined;
       emitChainEvent(ctx, {
-        framework,
+        framework: frameworkFor(meta?.graphNode),
+        graphNode: meta?.graphNode,
         runId,
         parentRunId: parentRunId ?? ended?.run.parentRunId ?? null,
         chainName: ended?.run.name ?? null,
@@ -205,9 +216,10 @@ export function createLangChainCallbackHandler(
     },
     handleChainError(err, runId, parentRunId) {
       const ended = tracker.end(runId);
-      const meta = ended?.run.meta as { inputPreview?: string | null } | undefined;
+      const meta = ended?.run.meta as ChainRunMeta | undefined;
       emitChainEvent(ctx, {
-        framework,
+        framework: frameworkFor(meta?.graphNode),
+        graphNode: meta?.graphNode,
         runId,
         parentRunId: parentRunId ?? ended?.run.parentRunId ?? null,
         chainName: ended?.run.name ?? null,
@@ -254,20 +266,23 @@ export function createLangChainCallbackHandler(
       });
     },
 
-    handleRetrieverStart(retriever, query, runId, parentRunId, _tags, _metadata, name) {
+    handleRetrieverStart(retriever, query, runId, parentRunId, _tags, metadata, name) {
       tracker.start(runId, {
         kind: "chain",
         startedAtMs: Date.now(),
         parentRunId: parentRunId ?? null,
         name: `retriever:${nameOf(retriever, "retriever", name)}`,
+        meta: { graphNode: graphNodeOf(metadata) },
       });
       void query;
     },
     handleRetrieverEnd(documents, runId, parentRunId) {
       const ended = tracker.end(runId);
       const count = Array.isArray(documents) ? documents.length : null;
+      const meta = ended?.run.meta as ChainRunMeta | undefined;
       emitChainEvent(ctx, {
-        framework,
+        framework: frameworkFor(meta?.graphNode),
+        graphNode: meta?.graphNode,
         runId,
         parentRunId: parentRunId ?? ended?.run.parentRunId ?? null,
         chainName: ended?.run.name ?? "retriever",
@@ -278,8 +293,10 @@ export function createLangChainCallbackHandler(
     },
     handleRetrieverError(err, runId, parentRunId) {
       const ended = tracker.end(runId);
+      const meta = ended?.run.meta as ChainRunMeta | undefined;
       emitChainEvent(ctx, {
-        framework,
+        framework: frameworkFor(meta?.graphNode),
+        graphNode: meta?.graphNode,
         runId,
         parentRunId: parentRunId ?? ended?.run.parentRunId ?? null,
         chainName: ended?.run.name ?? "retriever",
