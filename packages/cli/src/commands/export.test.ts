@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, linkSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SqliteStore, type Event } from "@obyflow/core";
@@ -39,6 +39,86 @@ describe("export options", () => {
       expect(log).toHaveBeenCalledOnce();
     } finally {
       log.mockRestore();
+    }
+  });
+});
+
+describe("export output path", () => {
+  const event: Event = {
+    id: "event-1",
+    type: "trace",
+    trace_id: "trace-1",
+    request_id: null,
+    service: "checkout",
+    host: null,
+    container: null,
+    deployment_id: null,
+    timestamp: "2026-01-01T00:00:00.000Z",
+    duration_ms: 12,
+    severity: null,
+    attributes: {},
+  };
+
+  function createStore(db: string) {
+    const store = new SqliteStore(db);
+    try {
+      store.insert(event);
+    } finally {
+      store.close();
+    }
+  }
+
+  async function expectDatabaseProtected(alias: "same path" | "hard link" | "symbolic link") {
+    const dir = mkdtempSync(join(tmpdir(), "obyflow-export-"));
+    const db = join(dir, "events.db");
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      createStore(db);
+      const out = alias === "same path" ? db : join(dir, "export.json");
+      if (alias === "hard link") linkSync(db, out);
+      if (alias === "symbolic link") symlinkSync(db, out, "file");
+      await expect(program().parseAsync(["export", "--db", db, "--out", out], { from: "user" }))
+        .rejects.toMatchObject({ exitCode: 1, message: expect.stringContaining("output file is the source database") });
+      expect(log).not.toHaveBeenCalled();
+      const store = new SqliteStore(db);
+      try {
+        expect(store.countAll()).toBe(1);
+        expect(store.exportEvents()[0]?.id).toBe(event.id);
+      } finally {
+        store.close();
+      }
+    } finally {
+      log.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  it.each(["same path", "hard link"] as const)("refuses to overwrite the database via %s", expectDatabaseProtected);
+
+  // Windows symlink creation can require elevated privileges or Developer Mode.
+  it.skipIf(process.platform === "win32")("refuses to overwrite the database via a symbolic link", async () => {
+    await expectDatabaseProtected("symbolic link");
+  });
+
+  it("still overwrites an ordinary export file", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "obyflow-export-"));
+    const db = join(dir, "events.db");
+    const out = join(dir, "events.json");
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      createStore(db);
+      writeFileSync(out, "old export");
+      await program().parseAsync(["export", "--db", db, "--out", out], { from: "user" });
+      expect(JSON.parse(readFileSync(out, "utf8"))).toEqual([expect.objectContaining({ id: event.id })]);
+      const store = new SqliteStore(db);
+      try {
+        expect(store.countAll()).toBe(1);
+      } finally {
+        store.close();
+      }
+    } finally {
+      log.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });
