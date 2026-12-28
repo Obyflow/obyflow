@@ -1,6 +1,6 @@
 import asyncio
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -20,14 +20,14 @@ def _call(db_path, name, arguments=None):
     return asyncio.run(run())
 
 
-def _event(event_id, trace_id, severity="error"):
+def _event(event_id, trace_id, severity="error", timestamp=None, service="checkout-api"):
     return validate_event(
         {
             "id": event_id,
             "type": "error",
             "trace_id": trace_id,
-            "service": "checkout-api",
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "service": service,
+            "timestamp": (timestamp or datetime.now(timezone.utc)).isoformat(),
             "attributes": {"message": "payment gateway timeout", "password": "hunter2"},
             "severity": severity,
         }
@@ -54,6 +54,52 @@ def test_picks_the_trace_with_the_most_errors(db_path):
     body = json.loads(result.content[0].text)
     assert body["trace_id"] == "t2"
     assert body["total_events"] == 2
+
+
+def test_counts_the_entire_window(tmp_path):
+    path = tmp_path / "obyflow.db"
+    store = SqliteStore(path)
+    now = datetime.now(timezone.utc)
+    store.insert_many(
+        [
+            _event(f"old-{i}", "worst", "critical" if i % 2 else "error",
+                   now - timedelta(minutes=5))
+            for i in range(100)
+        ]
+        + [_event(f"new-{i}", f"trace-{i}", timestamp=now) for i in range(500)]
+    )
+    store.close()
+
+    before = path.read_bytes()
+    body = json.loads(_call(path, "investigate_trace", {"since": "1h"}).content[0].text)
+    assert body["trace_id"] == "worst"
+    assert body["total_events"] == 100
+    assert path.read_bytes() == before
+
+
+def test_severity_selection_ties_and_filters(tmp_path):
+    path = tmp_path / "obyflow.db"
+    store = SqliteStore(path)
+    now = datetime.now(timezone.utc)
+    store.insert_many([
+        _event("z", "z-trace", timestamp=now),
+        _event("a", "a-trace", timestamp=now),
+        _event("older", "0-older", timestamp=now - timedelta(minutes=1)),
+        _event("outside-1", "outside", timestamp=now - timedelta(hours=2)),
+        _event("outside-2", "outside", timestamp=now - timedelta(hours=2)),
+        _event("other-1", "other", timestamp=now, service="other"),
+        _event("other-2", "other", timestamp=now, service="other"),
+        _event("untraced-1", None, timestamp=now),
+        _event("untraced-2", None, timestamp=now),
+        _event("info", "z-trace", severity="info", timestamp=now),
+    ])
+    store.close()
+
+    result = _call(path, "investigate_trace", {"since": "1h", "service": "checkout-api"})
+    assert json.loads(result.content[0].text)["trace_id"] == "a-trace"
+    result = _call(path, "investigate_trace", {"since": "1h", "service": "other"})
+    assert json.loads(result.content[0].text)["trace_id"] == "other"
+    assert _call(path, "investigate_trace", {"since": "1h", "service": "missing"}).is_error
 
 
 def test_uses_redaction_config_next_to_the_database(db_path):

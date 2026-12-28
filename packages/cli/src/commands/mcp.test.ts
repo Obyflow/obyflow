@@ -63,6 +63,30 @@ describe("obyflow mcp", () => {
     expect(body.events[0].attributes.message).toBe("payment gateway timeout");
   });
 
+  it("investigates the worst trace even when its errors are older than 500 newer errors", async () => {
+    const dbPath = seed();
+    const store = new SqliteStore(dbPath);
+    const base = Date.now();
+    const event = (id: string, traceId: string, offset: number) => ({
+      id, type: "error" as const, trace_id: traceId, request_id: null,
+      service: "checkout-api", host: null, container: null, deployment_id: null,
+      timestamp: new Date(base + offset).toISOString(), duration_ms: null,
+      severity: "error" as const, attributes: { message: "test error" },
+    });
+    store.insertMany([
+      event("worst-1", "worst", -1000),
+      event("worst-2", "worst", -1000),
+      ...Array.from({ length: 500 }, (_, i) => event(`new-${i}`, `trace-${i}`, 0)),
+    ]);
+    store.close();
+
+    const before = readFileSync(dbPath);
+    const client = await connect(dbPath);
+    const result = await client.callTool({ name: "investigate_trace", arguments: { since: "1h" } });
+    expect(JSON.parse(textOf(result)).trace_id).toBe("worst");
+    expect(readFileSync(dbPath).equals(before)).toBe(true);
+  });
+
   it("reports latency percentiles", async () => {
     const dbPath = seed();
     const store = new SqliteStore(dbPath);

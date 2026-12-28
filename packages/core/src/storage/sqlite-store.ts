@@ -502,6 +502,29 @@ export class SqliteStore {
       .all(...params, limit) as EventRow[];
   }
 
+  /** Count all errors in the window; prefer the newest error, then trace ID, on ties. */
+  getMostSevereTraceInWindow(sinceIso: string, service?: string): string | null {
+    const conditions = [
+      "severity IN ('error', 'critical')",
+      "trace_id IS NOT NULL",
+      "trace_id <> ''",
+      "timestamp >= ?",
+    ];
+    const params: string[] = [sinceIso];
+    if (service) {
+      conditions.push("service = ?");
+      params.push(service);
+    }
+
+    const row = this.db.prepare(
+      `SELECT trace_id FROM events WHERE ${conditions.join(" AND ")}
+       GROUP BY trace_id
+       ORDER BY COUNT(*) DESC, MAX(timestamp) DESC, trace_id ASC
+       LIMIT 1`,
+    ).get(...params) as { trace_id: string } | undefined;
+    return row?.trace_id ?? null;
+  }
+
   getServices(): ServiceSummary[] {
     return this.db
       .prepare(
