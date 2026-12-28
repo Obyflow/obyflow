@@ -248,6 +248,8 @@ export interface ServiceSummary {
 
 export interface ExportFilter {
   type?: string;
+  /** If specified, include only these event types. An empty list matches no events. */
+  types?: readonly string[];
   service?: string;
   sinceIso?: string;
   untilIso?: string;
@@ -515,13 +517,21 @@ export class SqliteStore {
       .all() as ServiceSummary[];
   }
 
-  exportEvents(filter: ExportFilter = {}): EventRow[] {
+  private prepareEventExport(filter: ExportFilter) {
     const conditions: string[] = [];
     const params: unknown[] = [];
 
     if (filter.type) {
       conditions.push("type = ?");
       params.push(filter.type);
+    }
+    if (filter.types !== undefined) {
+      if (filter.types.length === 0) {
+        conditions.push("1 = 0");
+      } else {
+        conditions.push(`type IN (${filter.types.map(() => "?").join(", ")})`);
+        params.push(...filter.types);
+      }
     }
     if (filter.service) {
       conditions.push("service = ?");
@@ -541,7 +551,19 @@ export class SqliteStore {
     const stmt = this.db.prepare(
       `SELECT * FROM events ${where} ORDER BY timestamp ASC${limitSql}`,
     );
-    return (filter.limit ? stmt.all(...params, filter.limit) : stmt.all(...params)) as EventRow[];
+    if (filter.limit) params.push(filter.limit);
+    return { stmt, params };
+  }
+
+  exportEvents(filter: ExportFilter = {}): EventRow[] {
+    const { stmt, params } = this.prepareEventExport(filter);
+    return stmt.all(...params) as EventRow[];
+  }
+
+  /** Iterate over matching rows without materializing the entire result set in JavaScript. */
+  iterateEvents(filter: ExportFilter = {}): IterableIterator<EventRow> {
+    const { stmt, params } = this.prepareEventExport(filter);
+    return stmt.iterate(...params) as IterableIterator<EventRow>;
   }
 
   /** Prunes old events and telemetry failures, returning the event count for compatibility. */

@@ -1,7 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { Event } from "../event-model/event.schema.js";
 import { selectTraceEvents } from "../investigation/select-events.js";
-import { computeLatency, normalizeRoute } from "./latency.js";
+import { SqliteStore } from "../storage/sqlite-store.js";
+import { computeLatency, getLatency, normalizeRoute } from "./latency.js";
 
 function event(overrides: Partial<Event> = {}): Event {
   return {
@@ -61,6 +62,38 @@ describe("computeLatency", () => {
     expect(normalizeRoute("/v1/orders/ord_8f3k2m9q1x/123e4567-e89b-12d3-a456-426614174000")).toBe(
       "/v1/orders/:id/:id",
     );
+  });
+});
+
+describe("getLatency", () => {
+  it("preserves the results without exporting all events", () => {
+    const store = new SqliteStore(":memory:");
+    try {
+      const sinceIso = "2026-01-02T00:00:00.000Z";
+      const timestamp = "2026-01-03T00:00:00.000Z";
+      const relevant = [
+        event({ id: "trace", timestamp, duration_ms: 12 }),
+        event({ id: "llm", timestamp, type: "llm_call", duration_ms: null,
+          attributes: { provider: "p", model: "m", latency_ms: 7 } }),
+        event({ id: "vector", timestamp, type: "vector_op", duration_ms: 8,
+          attributes: { db_provider: "pinecone", operation: "query" } }),
+      ];
+      store.insertMany([
+        ...relevant,
+        event({ id: "log", timestamp, type: "log", duration_ms: 999 }),
+        event({ id: "old", timestamp: "2026-01-01T00:00:00.000Z" }),
+        event({ id: "other", timestamp, service: "other" }),
+      ]);
+      const exportSpy = vi.spyOn(store, "exportEvents");
+      const iterateSpy = vi.spyOn(store, "iterateEvents");
+      expect(getLatency(store, { service: "api", sinceIso })).toEqual(computeLatency(relevant));
+      expect(exportSpy).not.toHaveBeenCalled();
+      expect(iterateSpy).toHaveBeenCalledWith({
+        service: "api", sinceIso, types: ["trace", "llm_call", "vector_op"],
+      });
+    } finally {
+      store.close();
+    }
   });
 });
 
