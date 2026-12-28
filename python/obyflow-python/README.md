@@ -108,7 +108,7 @@ If `obyflow-mcp` is installed in a virtual environment, use its absolute path as
 
 `investigate_trace` needs either `trace_id` or `since`. It does not return the evidence or confidence rating that the Node server provides.
 
-The database is opened read-only. Events are redacted using the `obyflow.config.json` next to the database, or the default fields if there is none. Data returned by these tools is sent to your agent's model. See the [security policy](https://github.com/Obyflow/obyflow/blob/main/SECURITY.md).
+The database is opened read-only. Events are redacted using the `obyflow.config.json` next to the database, or the default fields if there is none. The config is read once at startup, so restart the server after editing it; an existing but invalid config is a clear startup error, not a silent fallback to the defaults. Data returned by these tools is sent to your agent's model. See the [security policy](https://github.com/Obyflow/obyflow/blob/main/SECURITY.md).
 
 ## What's included
 
