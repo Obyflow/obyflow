@@ -466,6 +466,7 @@ def create_langchain_callback_handler(
     store: SqliteStore,
     deployment_id: Optional[str] = None,
     framework: str = "langchain",
+    resource_attributes: ResourceAttributesInput | None = None,
 ) -> ObyflowLangChainCallbackHandler:
 
     try:
@@ -483,6 +484,9 @@ def create_langchain_callback_handler(
         pass
 
     ctx = FrameworkInstrumentationContext(
-        service=service, store=store, deployment_id=deployment_id
+        service=service,
+        store=store,
+        deployment_id=deployment_id,
+        resource_attributes=resource_attributes,
     )
     return _ObyflowLangChainCallbackHandler(ctx, framework)
