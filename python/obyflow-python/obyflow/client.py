@@ -394,7 +394,6 @@ def _load_redaction_config(
     )
 
 
-
 def start(
     service: str,
     db_path: Union[str, Path] = "obyflow.db",
