@@ -93,9 +93,11 @@ function isSecretName(name: string, fields: string[]): boolean {
 
 const ASSIGNED_NAME =
   /(?<![A-Za-z0-9_-])([A-Za-z][A-Za-z0-9_-]*)(?:\\{0,8}["'])?[ \t]*(?:=(?![=>])|:(?!:|\/\/))[ \t]*/g;
-const ESCAPED_QUOTED_VALUE = /(\\{1,8}(["']))((?:(?!\\{1,8}\2)[^\r\n])*)(\\{1,8}\2)/y;
+// The closing quote has as many backslashes as the opening one. Quotes with more belong to the value.
+const ESCAPED_QUOTED_VALUE =
+  /(\\{1,8}["'])((?:(?!\1)\\+(?:["']|(?![\\"']))|[^\\\r\n])*)\1/y;
 const QUOTED_VALUE = /(["'])((?:\\.|(?!\1)[^\\\r\n])*)\1/y;
-const UNCLOSED_VALUE = /(["'])[^\s"'][^\r\n]*/y;
+const UNCLOSED_VALUE = /(\\{0,8}["'])(?!["'\s])[^\r\n]+/y;
 const BARE_VALUE = /(?:(?:Basic|Bearer|Digest|Token|ApiKey)[ \t]+)?[^\s&#;,"']+/iy;
 
 function matchAt(pattern: RegExp, text: string, index: number): RegExpExecArray | null {
@@ -129,7 +131,7 @@ function maskValue(
   const escaped = matchAt(ESCAPED_QUOTED_VALUE, text, start);
   if (escaped) {
     return {
-      masked: `${escaped[1]}${REDACTED_PLACEHOLDER}${escaped[4]}`,
+      masked: `${escaped[1]}${REDACTED_PLACEHOLDER}${escaped[1]}`,
       length: escaped[0].length,
     };
   }
