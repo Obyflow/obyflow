@@ -368,7 +368,11 @@ def start(
         framework: str = "langchain",
     ) -> "ObyflowLangChainCallbackHandler":
         return create_langchain_callback_handler(
-            service, store, deployment_id, framework
+            service,
+            store,
+            deployment_id,
+            framework,
+            resource_attributes=resource_attributes,
         )
 
     instrument = ObyflowInstrumentNamespace(
