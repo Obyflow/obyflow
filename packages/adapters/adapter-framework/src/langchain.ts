@@ -185,7 +185,7 @@ export function createLangChainCallbackHandler(
   options: CreateLangChainCallbackHandlerOptions = {},
 ): LangChainCallbackHandlerMethods {
   const frameworkFor = (node?: string | null) => options.framework ?? (node ? "langgraph" : "langchain");
-  const tracker = new RunTracker();
+  const tracker = new RunTracker(ctx.getTraceId);
 
   return {
     name: "ObyflowCallbackHandler",
@@ -206,6 +206,7 @@ export function createLangChainCallbackHandler(
         framework: frameworkFor(meta?.graphNode),
         graphNode: meta?.graphNode,
         runId,
+        traceId: ended?.run.traceId,
         parentRunId: parentRunId ?? ended?.run.parentRunId ?? null,
         chainName: ended?.run.name ?? null,
         inputPreview: meta?.inputPreview ?? null,
@@ -221,6 +222,7 @@ export function createLangChainCallbackHandler(
         framework: frameworkFor(meta?.graphNode),
         graphNode: meta?.graphNode,
         runId,
+        traceId: ended?.run.traceId,
         parentRunId: parentRunId ?? ended?.run.parentRunId ?? null,
         chainName: ended?.run.name ?? null,
         inputPreview: meta?.inputPreview ?? null,
@@ -244,6 +246,7 @@ export function createLangChainCallbackHandler(
       const meta = ended?.run.meta as { argsPreview?: string | null } | undefined;
       emitToolCallEvent(ctx, {
         runId,
+        traceId: ended?.run.traceId,
         parentRunId: parentRunId ?? ended?.run.parentRunId ?? null,
         toolName: ended?.run.name ?? "unknown",
         argsPreview: meta?.argsPreview ?? null,
@@ -257,6 +260,7 @@ export function createLangChainCallbackHandler(
       const meta = ended?.run.meta as { argsPreview?: string | null } | undefined;
       emitToolCallEvent(ctx, {
         runId,
+        traceId: ended?.run.traceId,
         parentRunId: parentRunId ?? ended?.run.parentRunId ?? null,
         toolName: ended?.run.name ?? "unknown",
         argsPreview: meta?.argsPreview ?? null,
@@ -284,6 +288,7 @@ export function createLangChainCallbackHandler(
         framework: frameworkFor(meta?.graphNode),
         graphNode: meta?.graphNode,
         runId,
+        traceId: ended?.run.traceId,
         parentRunId: parentRunId ?? ended?.run.parentRunId ?? null,
         chainName: ended?.run.name ?? "retriever",
         outputPreview: toPreview({ result_count: count }),
@@ -298,6 +303,7 @@ export function createLangChainCallbackHandler(
         framework: frameworkFor(meta?.graphNode),
         graphNode: meta?.graphNode,
         runId,
+        traceId: ended?.run.traceId,
         parentRunId: parentRunId ?? ended?.run.parentRunId ?? null,
         chainName: ended?.run.name ?? "retriever",
         outputPreview: toPreview(errorMessage(err)),
@@ -334,6 +340,7 @@ export function createLangChainCallbackHandler(
       const meta = ended?.run.meta as { model?: string; provider?: string } | undefined;
       emitLlmCallEvent(ctx, {
         runId,
+        traceId: ended?.run.traceId,
         parentRunId: parentRunId ?? ended?.run.parentRunId ?? null,
         model: meta?.model ?? ended?.run.name ?? "unknown",
         provider: meta?.provider ?? "unknown",
@@ -349,6 +356,7 @@ export function createLangChainCallbackHandler(
       const meta = ended?.run.meta as { model?: string; provider?: string } | undefined;
       emitLlmCallEvent(ctx, {
         runId,
+        traceId: ended?.run.traceId,
         parentRunId: parentRunId ?? ended?.run.parentRunId ?? null,
         model: meta?.model ?? ended?.run.name ?? "unknown",
         provider: meta?.provider ?? "unknown",

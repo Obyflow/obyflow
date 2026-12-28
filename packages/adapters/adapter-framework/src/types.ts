@@ -21,6 +21,8 @@ export interface InstrumentationContext {
 export interface ChainRunDetails {
   framework: FrameworkName;
   runId: string;
+  /** Used when no trace is active. */
+  traceId?: string | null;
   parentRunId?: string | null;
   chainName?: string | null;
   graphNode?: string | null;
@@ -32,6 +34,8 @@ export interface ChainRunDetails {
 
 export interface ToolCallDetails {
   runId: string;
+  /** Used when no trace is active. */
+  traceId?: string | null;
   parentRunId?: string | null;
   toolName: string;
   argsPreview?: string | null;
@@ -42,6 +46,8 @@ export interface ToolCallDetails {
 
 export interface LlmCallDetails {
   runId: string;
+  /** Used when no trace is active. */
+  traceId?: string | null;
   parentRunId?: string | null;
   model: string;
   provider: string;
@@ -63,6 +69,8 @@ export interface TrackedRun {
   kind: "chain" | "tool_call" | "llm_call";
   startedAtMs: number;
   parentRunId: string | null;
+  /** Set by RunTracker.start(). */
+  traceId?: string;
   name: string | null;
   /** Extra run-kind-specific metadata captured at *Start (e.g. LLM model/provider). */
   meta?: Record<string, unknown>;
