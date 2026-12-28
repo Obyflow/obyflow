@@ -134,6 +134,39 @@ describe("diagnoseChainSteps", () => {
     expect(result.signals[0].reason).toBe('Chain step "order-lookup-chain" failed');
   });
 
+  it("includes stop_reason in step_failed detail.message for failed LLM calls", () => {
+    const event = makeEvent({
+      type: "llm_call",
+      attributes: {
+        model: "claude-sonnet-5",
+        provider: "anthropic",
+        run_id: "run-llm-1",
+        parent_run_id: "run-1",
+        status: "error",
+        stop_reason: "RateLimitError: 429 Too Many Requests",
+      },
+    });
+    const result = diagnoseChainSteps({ chains: [], tool_calls: [], llm_calls: [event] });
+    expect(result.detected).toBe(true);
+    expect(result.signals[0].type).toBe("step_failed");
+    expect(result.signals[0].reason).toBe("LLM call step (claude-sonnet-5) failed");
+    expect(result.signals[0].detail.message).toBe("RateLimitError: 429 Too Many Requests");
+  });
+
+  it("prefers result_preview and output_preview over stop_reason when present", () => {
+    const event = makeEvent({
+      type: "llm_call",
+      attributes: {
+        model: "claude-sonnet-5",
+        status: "error",
+        output_preview: "explicit output error",
+        stop_reason: "fallback stop reason",
+      },
+    });
+    const result = diagnoseChainSteps({ chains: [], tool_calls: [], llm_calls: [event] });
+    expect(result.signals[0].detail.message).toBe("explicit output error");
+  });
+
   it("detects an LLM call step duration regression against a historical baseline", () => {
     const historicalEvents: Event[] = Array.from({ length: 5 }, (_, i) =>
       makeEvent({

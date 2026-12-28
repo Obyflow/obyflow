@@ -128,7 +128,8 @@ function detectFailureSignal(
 
   const resultPreview = attributeString(event, "result_preview");
   const outputPreview = attributeString(event, "output_preview");
-  const message = resultPreview ?? outputPreview ?? "";
+  const stopReason = attributeString(event, "stop_reason");
+  const message = resultPreview || outputPreview || stopReason || "";
   const looksLikeTimeout =
     TIMEOUT_PATTERN.test(message) ||
     (event.duration_ms !== null && event.duration_ms >= options.toolCallTimeoutMs);
