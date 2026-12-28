@@ -290,3 +290,45 @@ describe("createLangChainCallbackHandler — nested step tree", () => {
     expect(chainEvent.attributes.parent_run_id).toBeNull();
   });
 });
+
+describe("createLangChainCallbackHandler — model and provider names", () => {
+  async function record(id: string[], metadata?: Record<string, unknown>, extraParams?: Record<string, unknown>) {
+    const { ctx, emit } = makeCtx();
+    const handler = createLangChainCallbackHandler(ctx);
+    await handler.handleLLMStart({ id }, ["hi"], "llm", undefined, extraParams, [], metadata);
+    await handler.handleLLMEnd({}, "llm");
+    await handler.handleChatModelStart({ id }, [[]], "chat", undefined, extraParams, [], metadata);
+    await handler.handleLLMEnd({}, "chat");
+    const [llm, chat] = emit.mock.calls.map(([event]) => event.attributes);
+    expect(chat.provider).toBe(llm.provider);
+    expect(chat.model).toBe(llm.model);
+    return { model: llm.model, provider: llm.provider };
+  }
+
+  it.each([
+    [["langchain_ollama", "chat_models", "ChatOllama"], "ollama"],
+    [["langchain_openai", "chat_models", "base", "ChatOpenAI"], "openai"],
+    [["langchain_community", "chat_models", "ollama", "ChatOllama"], "ollama"],
+    [["langchain", "chat_models", "openai", "ChatOpenAI"], "openai"],
+    [["openai", "OpenAI"], "openai"],
+    [["langchain", "chat_models", "ChatCustom"], "ChatCustom"],
+  ])("reads the provider of %j as %s", async (id, provider) => {
+    expect(await record(id)).toEqual({ model: id[id.length - 1], provider });
+  });
+
+  it("prefers the LangSmith metadata over the class id and the invocation parameters", async () => {
+    expect(
+      await record(
+        ["langchain", "chat_models", "openai", "ChatOpenAI"],
+        { ls_provider: "azure", ls_model_name: "gpt-4o" },
+        { invocation_params: { model: "my-deployment" } },
+      ),
+    ).toEqual({ model: "gpt-4o", provider: "azure" });
+  });
+
+  it("ignores empty metadata values", async () => {
+    expect(
+      await record(["openai", "OpenAI"], { ls_provider: "", ls_model_name: null }, { invocation_params: { model: "gpt-4o" } }),
+    ).toEqual({ model: "gpt-4o", provider: "openai" });
+  });
+});

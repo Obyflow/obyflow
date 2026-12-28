@@ -145,18 +145,48 @@ function extractLlmResult(output: unknown): {
   };
 }
 
+/** Parts of a class id that say what kind of module it is, not whose model it is. */
+const MODULE_NAMES = new Set([
+  "langchain",
+  "community",
+  "core",
+  "chat_models",
+  "language_models",
+  "llms",
+  "models",
+  "base",
+]);
+
+/**
+ * Reads the provider from a class id, such as `["langchain", "chat_models", "openai", "ChatOpenAI"]`
+ * or `["langchain_ollama", "chat_models", "ChatOllama"]`.
+ */
+function providerFromId(id: string[] | undefined): string | undefined {
+  return (id ?? [])
+    .slice(0, -1)
+    .map((part) => part.replace(/^langchain_/, ""))
+    .filter((part) => !MODULE_NAMES.has(part))
+    .pop();
+}
+
+function textOf(value: unknown): string | undefined {
+  return typeof value === "string" && value !== "" ? value : undefined;
+}
+
 function extractModelAndProvider(
   llm: { id?: string[]; name?: string } | undefined,
   extraParams: Record<string, unknown> | undefined,
+  metadata?: Record<string, unknown>,
 ): { model: string; provider: string } {
   const invocationParams = (extraParams?.invocation_params ?? extraParams) as
     | Record<string, unknown>
     | undefined;
   const model =
+    textOf(metadata?.ls_model_name) ??
     (invocationParams?.model as string | undefined) ??
     (invocationParams?.model_name as string | undefined) ??
     nameOf(llm, "unknown");
-  const provider = llm?.id && llm.id.length > 1 ? llm.id[llm.id.length - 2] : nameOf(llm, "unknown");
+  const provider = textOf(metadata?.ls_provider) ?? providerFromId(llm?.id) ?? nameOf(llm, "unknown");
   return { model, provider };
 }
 
@@ -306,8 +336,8 @@ export function createLangChainCallbackHandler(
       });
     },
 
-    handleLLMStart(llm, prompts, runId, parentRunId, extraParams, _tags, _metadata, name) {
-      const { model, provider } = extractModelAndProvider(llm, extraParams);
+    handleLLMStart(llm, prompts, runId, parentRunId, extraParams, _tags, metadata, name) {
+      const { model, provider } = extractModelAndProvider(llm, extraParams, metadata);
       tracker.start(runId, {
         kind: "llm_call",
         startedAtMs: Date.now(),
@@ -317,8 +347,8 @@ export function createLangChainCallbackHandler(
       });
       void prompts;
     },
-    handleChatModelStart(llm, messages, runId, parentRunId, extraParams, _tags, _metadata, name) {
-      const { model, provider } = extractModelAndProvider(llm, extraParams);
+    handleChatModelStart(llm, messages, runId, parentRunId, extraParams, _tags, metadata, name) {
+      const { model, provider } = extractModelAndProvider(llm, extraParams, metadata);
       tracker.start(runId, {
         kind: "llm_call",
         startedAtMs: Date.now(),
