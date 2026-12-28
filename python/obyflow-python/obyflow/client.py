@@ -303,24 +303,96 @@ class ObyflowHandle:
     stop: Callable[[], None]
 
 
+_LLM_PROVIDERS = ("anthropic", "openai", "gemini", "ollama", "none")
+_PROJECT_LANGUAGES = ("node", "python", "unknown")
+_APPLIED_AT = ("ingestion", "evidence")
+
+
+def _invalid_config(config_path: Path, detail: str) -> ValueError:
+    return ValueError(f"Invalid Obyflow config at {config_path}: {detail}")
+
+
+def _validate_config(config_path: Path, data: Any) -> Dict[str, Any]:
+    """Check a parsed config the way the Node schema does, for the keys present.
+
+    A section that is absent keeps its defaults, as before; a present value of
+    the wrong type or outside its allowed set is an error, so an invalid config
+    cannot silently drop the custom redaction fields.
+    """
+    if not isinstance(data, dict):
+        raise _invalid_config(config_path, "config: expected an object")
+    version = data.get("version", 1)
+    if isinstance(version, bool) or not isinstance(version, int):
+        raise _invalid_config(config_path, "version: expected an integer")
+
+    def section(name: str) -> Dict[str, Any]:
+        value = data.get(name, {})
+        if not isinstance(value, dict):
+            raise _invalid_config(config_path, f"{name}: expected an object")
+        return value
+
+    def non_empty_string(section_name: str, values: Dict[str, Any], key: str) -> None:
+        if key in values and not (isinstance(values[key], str) and values[key]):
+            raise _invalid_config(
+                config_path, f"{section_name}.{key}: expected a non-empty string"
+            )
+
+    def one_of(
+        section_name: str, values: Dict[str, Any], key: str, allowed: Any
+    ) -> None:
+        if key in values and values[key] not in allowed:
+            raise _invalid_config(
+                config_path,
+                f"{section_name}.{key}: expected one of {', '.join(allowed)}",
+            )
+
+    project = section("project")
+    if "project" in data:
+        non_empty_string("project", project, "name")
+        if "name" not in project:
+            raise _invalid_config(
+                config_path, "project.name: expected a non-empty string"
+            )
+    one_of("project", project, "language", _PROJECT_LANGUAGES)
+    non_empty_string("storage", section("storage"), "dbPath")
+    llm = section("llm")
+    one_of("llm", llm, "provider", _LLM_PROVIDERS)
+    model = llm.get("model")
+    if model is not None and not isinstance(model, str):
+        raise _invalid_config(config_path, "llm.model: expected a string or null")
+    redaction = section("redaction")
+    if "enabled" in redaction and not isinstance(redaction["enabled"], bool):
+        raise _invalid_config(config_path, "redaction.enabled: expected a boolean")
+    if "fields" in redaction and not (
+        isinstance(redaction["fields"], list)
+        and all(isinstance(field, str) for field in redaction["fields"])
+    ):
+        raise _invalid_config(
+            config_path, "redaction.fields: expected an array of strings"
+        )
+    one_of("redaction", redaction, "applied_at", _APPLIED_AT)
+    return redaction
+
+
 def _load_redaction_config(
     explicit: Optional[RedactionConfig], directory: Optional[Path] = None
 ) -> RedactionConfig:
     if explicit is not None:
         return explicit
     config_path = (directory or Path.cwd()) / "obyflow.config.json"
-    if config_path.exists():
-        try:
-            data = json.loads(config_path.read_text())
-            redaction = data.get("redaction", {})
-            return RedactionConfig(
-                enabled=redaction.get("enabled", True),
-                fields=redaction.get("fields", DEFAULT_REDACTION_CONFIG.fields),
-                applied_at=redaction.get("applied_at", "ingestion"),
-            )
-        except Exception:
-            pass
-    return DEFAULT_REDACTION_CONFIG
+    if not config_path.exists():
+        return DEFAULT_REDACTION_CONFIG
+    try:
+        data = json.loads(config_path.read_text())
+    except (OSError, ValueError) as exc:
+        raise _invalid_config(config_path, f"not valid JSON ({exc})") from exc
+    redaction = _validate_config(config_path, data)
+    return RedactionConfig(
+        enabled=redaction.get("enabled", True),
+        fields=redaction.get("fields", DEFAULT_REDACTION_CONFIG.fields),
+        applied_at=redaction.get("applied_at", "ingestion"),
+    )
+
 
 
 def start(
