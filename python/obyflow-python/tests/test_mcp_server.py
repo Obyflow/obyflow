@@ -120,6 +120,29 @@ def test_matches_numeric_looking_service_names_as_exact_text(tmp_path):
         assert json.loads(result.content[0].text)["trace_id"] == expected
 
 
+@pytest.mark.parametrize(
+    "contents,detail",
+    [
+        ("{ nope", "not valid JSON"),
+        (
+            json.dumps(
+                {"redaction": {"fields": ["email"]}, "llm": {"provider": "bogus"}}
+            ),
+            "llm.provider",
+        ),
+        (json.dumps({"redaction": {"fields": "email"}}), "redaction.fields"),
+        (json.dumps({"redaction": {"enabled": "yes"}}), "redaction.enabled"),
+    ],
+)
+def test_invalid_config_next_to_the_database_is_a_clear_error(
+    db_path, contents, detail
+):
+    (db_path.parent / "obyflow.config.json").write_text(contents)
+    with pytest.raises(ValueError, match="Invalid Obyflow config") as caught:
+        create_mcp_server(str(db_path))
+    assert detail in str(caught.value)
+
+
 def test_uses_redaction_config_next_to_the_database(db_path):
     config = {"redaction": {"enabled": False}}
     (db_path.parent / "obyflow.config.json").write_text(json.dumps(config))
