@@ -1,4 +1,4 @@
-import { newSpanId } from "@obyflow/core";
+import { newSpanId, newTraceId } from "@obyflow/core";
 import {
   ChainRunDetails,
   InstrumentationContext,
@@ -44,8 +44,17 @@ export function toPreview(value: unknown): string | null {
 export class RunTracker {
   private readonly runs = new Map<string, TrackedRun>();
 
+  constructor(private readonly getTraceId?: () => string | null) {}
+
+  /**
+   * Starts a run and gives it a trace ID: the active one, else the one of its
+   * parent run, else a new one. So all steps of a run outside a request share
+   * a trace, and separate runs do not.
+   */
   start(runId: string, run: TrackedRun): void {
-    this.runs.set(runId, run);
+    const parent = run.parentRunId ? this.runs.get(run.parentRunId) : undefined;
+    const traceId = this.getTraceId?.() ?? parent?.traceId ?? newTraceId();
+    this.runs.set(runId, { ...run, traceId });
   }
 
   /** Ends a run, returning its tracked data (and elapsed ms) if known. */
@@ -65,7 +74,7 @@ export class RunTracker {
 export function emitChainEvent(ctx: InstrumentationContext, details: ChainRunDetails): void {
   ctx.emit({
     type: "chain",
-    trace_id: ctx.getTraceId ? ctx.getTraceId() : null,
+    trace_id: ctx.getTraceId?.() ?? details.traceId ?? null,
     span_id: newSpanId(),
     parent_span_id: ctx.getSpanId ? ctx.getSpanId() : null,
     request_id: ctx.getRequestId ? ctx.getRequestId() : null,
@@ -91,7 +100,7 @@ export function emitChainEvent(ctx: InstrumentationContext, details: ChainRunDet
 export function emitToolCallEvent(ctx: InstrumentationContext, details: ToolCallDetails): void {
   ctx.emit({
     type: "tool_call",
-    trace_id: ctx.getTraceId ? ctx.getTraceId() : null,
+    trace_id: ctx.getTraceId?.() ?? details.traceId ?? null,
     span_id: newSpanId(),
     parent_span_id: ctx.getSpanId ? ctx.getSpanId() : null,
     request_id: ctx.getRequestId ? ctx.getRequestId() : null,
@@ -115,7 +124,7 @@ export function emitToolCallEvent(ctx: InstrumentationContext, details: ToolCall
 export function emitLlmCallEvent(ctx: InstrumentationContext, details: LlmCallDetails): void {
   ctx.emit({
     type: "llm_call",
-    trace_id: ctx.getTraceId ? ctx.getTraceId() : null,
+    trace_id: ctx.getTraceId?.() ?? details.traceId ?? null,
     span_id: newSpanId(),
     parent_span_id: ctx.getSpanId ? ctx.getSpanId() : null,
     request_id: ctx.getRequestId ? ctx.getRequestId() : null,
