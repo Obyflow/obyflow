@@ -81,3 +81,52 @@ def test_safe_validate_event_returns_error_without_raising():
     result = safe_validate_event(_base_event(service=None))
     assert result["ok"] is False
     assert isinstance(result["error"], EventValidationError)
+
+
+@pytest.mark.parametrize(
+    ("event_type", "attributes"),
+    [
+        ("llm_call", {"model": "m", "provider": "p", "prompt_tokens": -1}),
+        ("llm_call", {"model": "m", "provider": "p", "completion_tokens": -1}),
+        ("llm_call", {"model": "m", "provider": "p", "latency_ms": -0.1}),
+        ("embedding", {"model": "m", "provider": "p", "input_tokens": -1}),
+        ("embedding", {"model": "m", "provider": "p", "dimensions": 0}),
+        ("embedding", {"model": "m", "provider": "p", "latency_ms": -0.1}),
+        ("embedding", {"model": "m", "provider": "p", "batch_size": 0}),
+        (
+            "vector_op",
+            {"operation": "query", "db_provider": "qdrant", "top_k": 0},
+        ),
+        (
+            "vector_op",
+            {"operation": "query", "db_provider": "qdrant", "result_count": -1},
+        ),
+        (
+            "vector_op",
+            {"operation": "query", "db_provider": "qdrant", "latency_ms": -0.1},
+        ),
+    ],
+)
+def test_validate_event_rejects_out_of_range_numeric_attributes(
+    event_type, attributes
+):
+    # Mirrors the Node schema (event.schema.ts): token/result counts and
+    # latency are non-negative; dimensions, batch_size and top_k are positive.
+    with pytest.raises(EventValidationError):
+        validate_event(_base_event(type=event_type, attributes=attributes))
+
+
+def test_validate_event_accepts_zero_counts_and_latency():
+    event = validate_event(
+        _base_event(
+            type="llm_call",
+            attributes={
+                "model": "m",
+                "provider": "p",
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "latency_ms": 0,
+            },
+        )
+    )
+    assert event.type == "llm_call"
