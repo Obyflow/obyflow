@@ -154,6 +154,7 @@ export function registerConfigCommand(program: Command): void {
               `Invalid provider "${options.provider}". Expected one of: ${LLMProvider.options.join(", ")}`,
             ),
           );
+          process.exitCode = 1;
           return;
         }
         config.llm.provider = parsed.data;
