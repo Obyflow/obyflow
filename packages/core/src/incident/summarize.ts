@@ -232,7 +232,7 @@ export function summarizeIncident(
     fingerprint,
     syntheticTraceId,
   );
-  if (shouldRecordIncident(evidence)) {
+  if (options.recordIncident !== false && shouldRecordIncident(evidence)) {
     recordIncidentFingerprint(
       store,
       syntheticTraceId,

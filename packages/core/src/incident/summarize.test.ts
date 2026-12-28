@@ -99,6 +99,21 @@ describe("summarizeIncident", () => {
     expect(result.evidence.evidence.length).toBeGreaterThan(0);
   });
 
+  it("records the traces and the window unless recordIncident is false", () => {
+    store = new SqliteStore(":memory:");
+    const sinceIso = new Date(Date.now() - 1000).toISOString();
+    store.insert(makeEvent({ id: "e1", type: "error", trace_id: "t1", severity: "error" }));
+
+    summarizeIncident(store, sinceIso, { recordIncident: false });
+    expect(store.getRecentIncidents()).toHaveLength(0);
+
+    summarizeIncident(store, sinceIso);
+    expect(store.getRecentIncidents().map((row) => row.trace_id).sort()).toEqual([
+      `incident:${sinceIso}`,
+      "t1",
+    ]);
+  });
+
   it("respects maxTraces and maxIncidentEvidenceItems", () => {
     store = new SqliteStore(":memory:");
     const base = Date.now();
