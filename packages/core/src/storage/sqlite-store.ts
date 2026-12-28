@@ -93,6 +93,30 @@ function migrateIncidentResolutionColumns(db: DatabaseType): void {
   }
 }
 
+/**
+ * A read-only connection cannot create tables that a database from an older version
+ * lacks. Temporary tables are private to the connection and never touch the file, so
+ * empty ones stand in and those reads return no rows.
+ */
+function addMissingTablesAsTemporary(db: DatabaseType): void {
+  const tables: Array<{ name: string; ddl: string }> = [
+    { name: "telemetry_failures", ddl: "id, timestamp, service, operation, reason" },
+    {
+      name: "incidents",
+      ddl: "id, trace_id, window_start, window_end, services, fingerprint, summary, created_at",
+    },
+  ];
+  const find = db.prepare("SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = ?");
+  for (const { name, ddl } of tables) {
+    if (!find.get(name)) db.exec(`CREATE TEMP TABLE ${name} (${ddl})`);
+  }
+}
+
+export interface SqliteStoreOptions {
+  /** Open an existing database without creating or migrating anything in it. */
+  readonly?: boolean;
+}
+
 export interface IncidentRow {
   id: string;
   trace_id: string;
@@ -234,7 +258,17 @@ export class SqliteStore {
   private db: DatabaseType;
   private redaction: RedactionConfig;
 
-  constructor(dbPath: string = "obyflow.db", redaction: RedactionConfig = DEFAULT_REDACTION_CONFIG) {
+  constructor(
+    dbPath: string = "obyflow.db",
+    redaction: RedactionConfig = DEFAULT_REDACTION_CONFIG,
+    options: SqliteStoreOptions = {},
+  ) {
+    this.redaction = redaction;
+    if (options.readonly) {
+      this.db = new Database(dbPath, { readonly: true });
+      addMissingTablesAsTemporary(this.db);
+      return;
+    }
     this.db = new Database(dbPath);
     this.db.pragma("journal_mode = WAL");
     this.db.exec(SCHEMA_SQL);
@@ -243,7 +277,6 @@ export class SqliteStore {
     this.db.exec(INCIDENTS_SCHEMA_SQL);
     migrateIncidentResolutionColumns(this.db);
     migrateIncidentTraceIdUnique(this.db);
-    this.redaction = redaction;
   }
 
   private applyIngestionRedaction(event: Event): Event {

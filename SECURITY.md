@@ -39,4 +39,4 @@ Don't include real secrets or personal data in the report.
 - Data returned by their tools is sent to your coding agent's model provider.
 - Events are redacted before they are returned, unless redaction is disabled in `obyflow.config.json`.
 - Recorded events can contain text controlled by your application's users, which may attempt prompt injection. Review your agent's actions before approving them.
-- The Python server opens the database read-only.
+- Both servers open the database read-only.

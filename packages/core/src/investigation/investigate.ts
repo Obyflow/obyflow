@@ -27,6 +27,8 @@ export interface InvestigateOptions {
   anomalyOptions?: RollingBaselineOptions;
   evidenceOptions?: BuildEvidenceOptions;
   gitRepoPath?: string;
+  /** Store the incident so later investigations can find it. Defaults to true. */
+  recordIncident?: boolean;
 }
 
 export interface InvestigationResult {
@@ -110,7 +112,7 @@ export function investigateTrace(
     fingerprint,
     trace.trace_id,
   );
-  if (shouldRecordIncident(evidence)) {
+  if (options.recordIncident !== false && shouldRecordIncident(evidence)) {
     recordIncidentFingerprint(
       store,
       trace.trace_id,

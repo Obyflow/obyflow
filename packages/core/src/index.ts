@@ -26,7 +26,7 @@ export {
 } from "./event-model/validators.js";
 
 export { SqliteStore, rowToEvent } from "./storage/sqlite-store.js";
-export type { IncidentResolutionStatus } from "./storage/sqlite-store.js";
+export type { IncidentResolutionStatus, SqliteStoreOptions } from "./storage/sqlite-store.js";
 export type {
   EventRow,
   ServiceSummary,

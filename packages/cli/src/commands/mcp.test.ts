@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -92,6 +92,25 @@ describe("obyflow mcp", () => {
     const client = await connect(seed());
     const result = await client.callTool({ name: "investigate_trace", arguments: { trace_id: "nope" } });
     expect(result.isError).toBe(true);
+  });
+
+  it("does not change the database when investigating", async () => {
+    const dbPath = seed();
+    const before = readFileSync(dbPath);
+    const client = await connect(dbPath);
+    for (const [name, args] of [
+      ["list_errors", {}],
+      ["investigate_trace", { trace_id: "t1" }],
+      ["get_latency", {}],
+    ] as const) {
+      const result = await client.callTool({ name, arguments: args });
+      expect(result.isError).toBeFalsy();
+    }
+
+    expect(readFileSync(dbPath).equals(before)).toBe(true);
+    const store = new SqliteStore(dbPath);
+    expect(store.getRecentIncidents()).toHaveLength(0);
+    store.close();
   });
 
   it("does not create a database that is missing", async () => {
