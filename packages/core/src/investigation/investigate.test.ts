@@ -357,6 +357,22 @@ describe("findMostSevereTraceInWindow", () => {
     expect(result).toBe("t1");
   });
 
+  it("matches numeric-looking service names as exact text", () => {
+    store = new SqliteStore(":memory:");
+    const timestamp = new Date().toISOString();
+    const event = (id: string, service: string, traceId: string) => makeEvent({
+      id, type: "error", trace_id: traceId, service, severity: "error", timestamp,
+    });
+    store.insertMany([
+      event("e1", "001", "zero-padded"),
+      event("e2", "1", "plain"),
+      event("e3", "1", "plain"),
+    ]);
+    expect(findMostSevereTraceInWindow(store, timestamp, "001")).toBe("zero-padded");
+    expect(findMostSevereTraceInWindow(store, timestamp, "1")).toBe("plain");
+    expect(findMostSevereTraceInWindow(store, timestamp)).toBe("plain");
+  });
+
   it("ignores errors before the since timestamp", () => {
     store = new SqliteStore(":memory:");
     const base = Date.now();

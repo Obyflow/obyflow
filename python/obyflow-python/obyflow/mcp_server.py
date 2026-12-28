@@ -84,12 +84,14 @@ def _most_severe_trace(
         "timestamp >= ?",
     ]
     params = [since_iso]
+    # Unary + disables the service/trace indexes for these expressions, so SQLite
+    # can use the timestamp range index rather than scan historical traces.
     if service:
-        conditions.append("service = ?")
+        conditions.append("+service = ?")
         params.append(service)
     where = " AND ".join(conditions)
     row = conn.execute(
-        f"SELECT trace_id FROM events WHERE {where} GROUP BY trace_id "
+        f"SELECT trace_id FROM events WHERE {where} GROUP BY +trace_id "
         "ORDER BY COUNT(*) DESC, MAX(timestamp) DESC, trace_id ASC LIMIT 1",
         params,
     ).fetchone()

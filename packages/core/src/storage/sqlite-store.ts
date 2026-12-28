@@ -511,14 +511,16 @@ export class SqliteStore {
       "timestamp >= ?",
     ];
     const params: string[] = [sinceIso];
+    // Unary + disables the service/trace indexes for these expressions, so SQLite
+    // can use the timestamp range index rather than scan historical traces.
     if (service) {
-      conditions.push("service = ?");
+      conditions.push("+service = ?");
       params.push(service);
     }
 
     const row = this.db.prepare(
       `SELECT trace_id FROM events WHERE ${conditions.join(" AND ")}
-       GROUP BY trace_id
+       GROUP BY +trace_id
        ORDER BY COUNT(*) DESC, MAX(timestamp) DESC, trace_id ASC
        LIMIT 1`,
     ).get(...params) as { trace_id: string } | undefined;

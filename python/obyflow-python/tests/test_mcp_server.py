@@ -102,6 +102,24 @@ def test_severity_selection_ties_and_filters(tmp_path):
     assert _call(path, "investigate_trace", {"since": "1h", "service": "missing"}).is_error
 
 
+def test_matches_numeric_looking_service_names_as_exact_text(tmp_path):
+    path = tmp_path / "obyflow.db"
+    store = SqliteStore(path)
+    store.insert_many([
+        _event("e1", "zero-padded", service="001"),
+        _event("e2", "plain", service="1"),
+        _event("e3", "plain", service="1"),
+    ])
+    store.close()
+
+    for service, expected in [("001", "zero-padded"), ("1", "plain"), (None, "plain")]:
+        arguments = {"since": "1h"}
+        if service is not None:
+            arguments["service"] = service
+        result = _call(path, "investigate_trace", arguments)
+        assert json.loads(result.content[0].text)["trace_id"] == expected
+
+
 def test_uses_redaction_config_next_to_the_database(db_path):
     config = {"redaction": {"enabled": False}}
     (db_path.parent / "obyflow.config.json").write_text(json.dumps(config))
