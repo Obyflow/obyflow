@@ -52,6 +52,11 @@ def _name_of(
     return fallback
 
 
+def _graph_node(metadata: dict[str, Any] | None) -> str | None:
+    node = metadata.get("langgraph_node") if isinstance(metadata, dict) else None
+    return node if isinstance(node, str) and node else None
+
+
 def _extract_model_and_provider(
     serialized: Optional[Dict[str, Any]], kwargs: Dict[str, Any]
 ) -> Dict[str, str]:
@@ -194,7 +199,7 @@ class FrameworkInstrumentationContext:
 
 class ObyflowLangChainCallbackHandler:
     def __init__(
-        self, ctx: FrameworkInstrumentationContext, framework: str = "langchain"
+        self, ctx: FrameworkInstrumentationContext, framework: str | None = None
     ):
         self._ctx = ctx
         self._framework = framework
@@ -240,6 +245,7 @@ class ObyflowLangChainCallbackHandler:
             parent_run_id,
             _name_of(serialized, "chain", kwargs.get("name")),
             input_preview=_to_preview(inputs),
+            graph_node=_graph_node(metadata),
         )
 
     def on_chain_end(
@@ -269,12 +275,16 @@ class ObyflowLangChainCallbackHandler:
     ) -> None:
         run = self._end_run(run_id)
         meta = (run or {}).get("meta", {})
+        graph_node = meta.get("graph_node")
+        framework = self._framework
+        if framework is None:
+            framework = "langgraph" if graph_node is not None else "langchain"
         self._ctx.emit(
             "chain",
             {
-                "framework": self._framework,
+                "framework": framework,
                 "chain_name": (run or {}).get("name"),
-                "graph_node": None,
+                "graph_node": graph_node,
                 "run_id": str(run_id),
                 "parent_run_id": str(parent_run_id)
                 if parent_run_id
@@ -365,6 +375,7 @@ class ObyflowLangChainCallbackHandler:
             "chain",
             parent_run_id,
             f"retriever:{_name_of(serialized, 'retriever', kwargs.get('name'))}",
+            graph_node=_graph_node(metadata),
         )
 
     def on_retriever_end(
@@ -497,9 +508,10 @@ def create_langchain_callback_handler(
     service: str,
     store: SqliteStore,
     deployment_id: Optional[str] = None,
-    framework: str = "langchain",
+    framework: str | None = None,
     resource_attributes: ResourceAttributesInput | None = None,
 ) -> ObyflowLangChainCallbackHandler:
+    """Create a handler that detects LangGraph nodes unless framework is overridden."""
 
     try:
         from langchain_core.callbacks.base import BaseCallbackHandler

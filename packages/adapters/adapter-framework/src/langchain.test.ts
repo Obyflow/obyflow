@@ -29,6 +29,7 @@ describe("createLangChainCallbackHandler — chain lifecycle", () => {
     expect(event.trace_id).toBe("trace-1");
     expect(event.attributes).toMatchObject({
       framework: "langchain",
+      graph_node: null,
       chain_name: "RetrievalQAChain",
       run_id: "run-1",
       parent_run_id: null,
@@ -51,6 +52,42 @@ describe("createLangChainCallbackHandler — chain lifecycle", () => {
     expect(event.attributes.output_preview).toContain("tool timed out");
     expect(event.attributes.parent_run_id).toBe("run-parent");
     expect(event.severity).toBe("error");
+  });
+
+  it("records the LangGraph node separately for interleaved successful and failed runs", async () => {
+    const { ctx, emit } = makeCtx();
+    const handler = createLangChainCallbackHandler(ctx);
+
+    await handler.handleChainStart({ name: "Runnable" }, {}, "search", "root", [], { langgraph_node: "search" });
+    await handler.handleChainStart({ name: "Runnable" }, {}, "answer", "root", [], { langgraph_node: "answer" });
+    await handler.handleChainEnd({}, "answer");
+    await handler.handleChainError(new Error("search failed"), "search");
+
+    expect(emit.mock.calls.map(([event]) => event.attributes)).toMatchObject([
+      { framework: "langgraph", graph_node: "answer", run_id: "answer", parent_run_id: "root", status: "success" },
+      { framework: "langgraph", graph_node: "search", run_id: "search", parent_run_id: "root", status: "error" },
+    ]);
+  });
+
+  it.each([undefined, "", 42, { name: "search" }])(
+    "keeps the LangChain defaults for missing or invalid node metadata (%j)",
+    async (node) => {
+      const { ctx, emit } = makeCtx();
+      const handler = createLangChainCallbackHandler(ctx);
+      await handler.handleChainStart({ name: "Runnable" }, {}, "run", undefined, [], { langgraph_node: node });
+      await handler.handleChainEnd({}, "run");
+
+      expect(emit.mock.calls[0][0].attributes).toMatchObject({ framework: "langchain", graph_node: null });
+    },
+  );
+
+  it("preserves an explicit framework override while recording the node", async () => {
+    const { ctx, emit } = makeCtx();
+    const handler = createLangChainCallbackHandler(ctx, { framework: "langchain" });
+    await handler.handleChainStart({ name: "Runnable" }, {}, "run", undefined, [], { langgraph_node: "answer" });
+    await handler.handleChainEnd({}, "run");
+
+    expect(emit.mock.calls[0][0].attributes).toMatchObject({ framework: "langchain", graph_node: "answer" });
   });
 
   it("still emits a usable event when *End fires for an untracked run_id", async () => {
@@ -100,6 +137,20 @@ describe("createLangChainCallbackHandler — tool calls", () => {
 });
 
 describe("createLangChainCallbackHandler — retriever runs", () => {
+  it("records LangGraph metadata on retriever runs, which are chain events", async () => {
+    const { ctx, emit } = makeCtx();
+    const handler = createLangChainCallbackHandler(ctx);
+    await handler.handleRetrieverStart({ name: "Retriever" }, "question", "success", "root", [], { langgraph_node: "search" });
+    await handler.handleRetrieverStart({ name: "Retriever" }, "question", "error", "root", [], { langgraph_node: "fallback" });
+    await handler.handleRetrieverEnd([], "success");
+    await handler.handleRetrieverError(new Error("missing documents"), "error");
+
+    expect(emit.mock.calls.map(([event]) => event.attributes)).toMatchObject([
+      { framework: "langgraph", graph_node: "search", status: "success" },
+      { framework: "langgraph", graph_node: "fallback", status: "error" },
+    ]);
+  });
+
   it("maps a successful retriever run onto a chain event carrying result_count", async () => {
     const { ctx, emit } = makeCtx();
     const handler = createLangChainCallbackHandler(ctx);

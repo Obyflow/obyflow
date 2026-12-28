@@ -36,6 +36,8 @@ def test_chain_lifecycle_emits_event_with_duration_and_linkage(tmp_path):
     assert len(rows) == 1
     assert rows[0].type == "chain"
     assert rows[0].attributes["chain_name"] == "RetrievalQAChain"
+    assert rows[0].attributes["framework"] == "langchain"
+    assert rows[0].attributes["graph_node"] is None
     assert rows[0].attributes["status"] == "success"
     assert rows[0].attributes["run_id"] == "run-1"
     assert rows[0].duration_ms is not None
@@ -64,6 +66,118 @@ def test_chain_error_sets_error_status_and_severity(tmp_path):
     assert "tool timed out" in rows[0].attributes["output_preview"]
     assert rows[0].attributes["parent_run_id"] == "parent-1"
     assert rows[0].severity == "error"
+
+
+def test_langgraph_chain_nodes_are_kept_per_run_on_success_and_error(tmp_path):
+    store = SqliteStore(tmp_path / "obyflow.db")
+    ctx = FrameworkInstrumentationContext(service="rag-svc", store=store)
+    handler = ObyflowLangChainCallbackHandler(ctx)
+
+    token = _traced(store, "trace-graph", "req-graph")
+    try:
+        handler.on_chain_start(
+            {"name": "Runnable"},
+            {},
+            run_id="search",
+            parent_run_id="root",
+            metadata={"langgraph_node": "search"},
+        )
+        handler.on_chain_start(
+            {"name": "Runnable"},
+            {},
+            run_id="answer",
+            parent_run_id="root",
+            metadata={"langgraph_node": "answer"},
+        )
+        handler.on_chain_end({}, run_id="answer")
+        handler.on_chain_error(RuntimeError("search failed"), run_id="search")
+    finally:
+        reset_trace_context(token)
+
+    by_run = {
+        row.attributes["run_id"]: row.attributes
+        for row in store.get_by_trace_id("trace-graph")
+    }
+    for run_id, status in [("answer", "success"), ("search", "error")]:
+        assert by_run[run_id]["framework"] == "langgraph"
+        assert by_run[run_id]["graph_node"] == run_id
+        assert by_run[run_id]["parent_run_id"] == "root"
+        assert by_run[run_id]["status"] == status
+
+
+@pytest.mark.parametrize("node", [None, "", 42, {"name": "search"}])
+def test_invalid_graph_node_metadata_keeps_langchain_default(tmp_path, node):
+    store = SqliteStore(tmp_path / "obyflow.db")
+    ctx = FrameworkInstrumentationContext(service="rag-svc", store=store)
+    handler = ObyflowLangChainCallbackHandler(ctx)
+    token = _traced(store, "trace-invalid", "req-invalid")
+    try:
+        handler.on_chain_start(
+            {"name": "Runnable"}, {}, run_id="run", metadata={"langgraph_node": node}
+        )
+        handler.on_chain_end({}, run_id="run")
+    finally:
+        reset_trace_context(token)
+
+    event = store.get_by_trace_id("trace-invalid")[0]
+    assert event.attributes["framework"] == "langchain"
+    assert event.attributes["graph_node"] is None
+
+
+def test_graph_node_is_recorded_with_an_explicit_framework_override(tmp_path):
+    store = SqliteStore(tmp_path / "obyflow.db")
+    ctx = FrameworkInstrumentationContext(service="rag-svc", store=store)
+    handler = ObyflowLangChainCallbackHandler(ctx, framework="langchain")
+    token = _traced(store, "trace-explicit", "req-explicit")
+    try:
+        handler.on_chain_start(
+            {"name": "Runnable"},
+            {},
+            run_id="run",
+            metadata={"langgraph_node": "answer"},
+        )
+        handler.on_chain_end({}, run_id="run")
+    finally:
+        reset_trace_context(token)
+
+    event = store.get_by_trace_id("trace-explicit")[0]
+    assert event.attributes["framework"] == "langchain"
+    assert event.attributes["graph_node"] == "answer"
+
+
+def test_langgraph_retriever_chain_events_record_the_node(tmp_path):
+    store = SqliteStore(tmp_path / "obyflow.db")
+    ctx = FrameworkInstrumentationContext(service="rag-svc", store=store)
+    handler = ObyflowLangChainCallbackHandler(ctx)
+    token = _traced(store, "trace-retriever", "req-retriever")
+    try:
+        handler.on_retriever_start(
+            {"name": "Retriever"},
+            "question",
+            run_id="success",
+            metadata={"langgraph_node": "search"},
+        )
+        handler.on_retriever_start(
+            {"name": "Retriever"},
+            "question",
+            run_id="error",
+            metadata={"langgraph_node": "fallback"},
+        )
+        handler.on_retriever_end([], run_id="success")
+        handler.on_retriever_error(RuntimeError("missing documents"), run_id="error")
+    finally:
+        reset_trace_context(token)
+
+    by_run = {
+        row.attributes["run_id"]: row.attributes
+        for row in store.get_by_trace_id("trace-retriever")
+    }
+    assert by_run["success"]["framework"] == "langgraph"
+    assert by_run["success"]["graph_node"] == "search"
+    assert by_run["success"]["status"] == "success"
+    assert by_run["error"]["framework"] == "langgraph"
+    assert by_run["error"]["graph_node"] == "fallback"
+    assert by_run["error"]["status"] == "error"
 
 
 def test_chain_end_for_untracked_run_id_still_emits_event(tmp_path):
