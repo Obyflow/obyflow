@@ -84,7 +84,7 @@ function nearestRank(sorted: number[], percent: number): number {
   return sorted[Math.ceil((percent * sorted.length) / 100) - 1]!;
 }
 
-export function computeLatency(events: Event[]): LatencyGroup[] {
+export function computeLatency(events: Iterable<Event>): LatencyGroup[] {
   const groups = new Map<
     string,
     { service: string; kind: LatencyGroup["kind"]; operation: string; durations: number[] }
@@ -124,6 +124,10 @@ export function getLatency(
   filter: LatencyFilter = {},
   redaction: RedactionConfig = DEFAULT_REDACTION_CONFIG,
 ): LatencyGroup[] {
-  const events = store.exportEvents(filter).map((row) => redactEvent(rowToEvent(row), redaction));
-  return computeLatency(events);
+  function* events(): IterableIterator<Event> {
+    for (const row of store.iterateEvents({ ...filter, types: ["trace", "llm_call", "vector_op"] })) {
+      yield redactEvent(rowToEvent(row), redaction);
+    }
+  }
+  return computeLatency(events());
 }

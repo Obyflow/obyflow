@@ -43,6 +43,29 @@ describe("SqliteStore", () => {
     expect(rows[0].id).toBe("evt_1");
   });
 
+  it("iterates only requested event types with the existing filters", () => {
+    const timestamp = "2026-01-03T00:00:00.000Z";
+    store.insertMany([
+      makeEvent({ id: "trace", timestamp }),
+      makeEvent({ id: "llm", type: "llm_call", timestamp: "2026-01-04T00:00:00.000Z" }),
+      makeEvent({ id: "vector", type: "vector_op", timestamp: "2026-01-05T00:00:00.000Z" }),
+      makeEvent({ id: "log", type: "log", timestamp }),
+      makeEvent({ id: "old", timestamp: "2026-01-01T00:00:00.000Z" }),
+      makeEvent({ id: "other", timestamp, service: "other" }),
+    ]);
+    const filter = {
+      types: ["trace", "llm_call", "vector_op"],
+      service: "checkout-service",
+      sinceIso: "2026-01-02T00:00:00.000Z",
+    };
+    expect(Array.from(store.iterateEvents(filter), (row) => row.id)).toEqual([
+      "trace", "llm", "vector",
+    ]);
+    expect(store.exportEvents(filter).map((row) => row.id)).toEqual(["trace", "llm", "vector"]);
+    expect(Array.from(store.iterateEvents({ ...filter, limit: 1 }), (row) => row.id)).toEqual(["trace"]);
+    expect(Array.from(store.iterateEvents({ types: [] }))).toEqual([]);
+  });
+
   it("counts events older than a given timestamp", () => {
     store.insert(
       makeEvent({
