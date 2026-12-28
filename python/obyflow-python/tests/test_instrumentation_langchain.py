@@ -301,3 +301,50 @@ def test_create_langchain_callback_handler_returns_a_real_base_callback_handler(
     rows = store.get_by_trace_id("trace-11")
     assert len(rows) == 1
     assert rows[0].type == "chain"
+
+
+@pytest.mark.parametrize("use_callable", [False, True])
+def test_handle_langchain_records_custom_resource_attributes(tmp_path, use_callable):
+    pytest.importorskip("langchain_core.callbacks.base")
+    from langchain_core.language_models.fake import FakeListLLM
+    from langchain_core.runnables import RunnableLambda
+    from langchain_core.tools import StructuredTool
+
+    from obyflow.client import start
+    from obyflow.instrumentation.outbound_http import (
+        _reset_outbound_http_instrumentation_for_tests,
+    )
+
+    custom = {"git_sha": "initial-build", "region": "local-test"}
+    handle = start(
+        service="rag-svc",
+        db_path=tmp_path / "obyflow.db",
+        resource_attributes=(lambda: custom) if use_callable else custom,
+    )
+    try:
+        callback = handle.instrument.langchain()
+        custom["git_sha"] = "test-build"
+        config = {"callbacks": [callback]}
+        chain = RunnableLambda(lambda value: value.upper())
+        tool = StructuredTool.from_function(
+            lambda value: value, name="echo", description="Echo a value"
+        )
+        llm = FakeListLLM(responses=["test response"])
+        token = _traced(handle.store, "resource-trace", "resource-request")
+        try:
+            chain.invoke("chain", config=config)
+            tool.invoke({"value": "tool"}, config=config)
+            llm.invoke("prompt", config=config)
+        finally:
+            reset_trace_context(token)
+
+        rows = handle.get_trace("resource-trace")
+        assert {row.type for row in rows} == {"chain", "tool_call", "llm_call"}
+        for row in rows:
+            assert row.resource_attributes["git_sha"] == "test-build"
+            assert row.resource_attributes["region"] == "local-test"
+            assert "python_version" in row.resource_attributes
+            assert row.service == "rag-svc"
+    finally:
+        handle.stop()
+        _reset_outbound_http_instrumentation_for_tests()
