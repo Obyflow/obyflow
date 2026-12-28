@@ -198,6 +198,81 @@ def test_chain_end_for_untracked_run_id_still_emits_event(tmp_path):
     assert rows[0].duration_ms is None
 
 
+def test_standalone_steps_share_a_trace_and_separate_runs_do_not(
+    tmp_path, monkeypatch
+):
+    store = SqliteStore(tmp_path / "obyflow.db")
+    events = []
+    monkeypatch.setattr(store, "insert", events.append)
+    ctx = FrameworkInstrumentationContext(service="rag-svc", store=store)
+    handler = ObyflowLangChainCallbackHandler(ctx)
+
+    for run in ("a", "b"):
+        handler.on_chain_start({"name": "Agent"}, {}, run_id=run)
+        handler.on_tool_start(
+            {"name": "search"}, "{}", run_id=f"{run}-tool", parent_run_id=run
+        )
+        handler.on_retriever_start(
+            {"name": "Docs"}, "q", run_id=f"{run}-docs", parent_run_id=f"{run}-tool"
+        )
+        handler.on_llm_start(
+            {"id": ["openai", "OpenAI"]}, ["hi"], run_id=f"{run}-llm", parent_run_id=run
+        )
+    for run in ("a", "b"):
+        handler.on_retriever_end([], run_id=f"{run}-docs", parent_run_id=f"{run}-tool")
+        handler.on_tool_error(
+            RuntimeError("timeout"), run_id=f"{run}-tool", parent_run_id=run
+        )
+        # A step can end after the run that started it.
+        handler.on_chain_end({}, run_id=run)
+        handler.on_llm_end({}, run_id=f"{run}-llm", parent_run_id=run)
+
+    traces = [
+        event["trace_id"] if isinstance(event, dict) else event.trace_id
+        for event in events
+    ]
+    assert len(traces) == 8
+    assert len(set(traces[:4])) == 1
+    assert len(set(traces[4:])) == 1
+    assert traces[0] != traces[4]
+
+
+def test_a_run_keeps_its_trace_when_the_context_is_gone_at_the_end(tmp_path):
+    store = SqliteStore(tmp_path / "obyflow.db")
+    ctx = FrameworkInstrumentationContext(service="rag-svc", store=store)
+    handler = ObyflowLangChainCallbackHandler(ctx)
+
+    token = _traced(store, "trace-gone", "req-gone")
+    try:
+        handler.on_chain_start({"name": "Agent"}, {}, run_id="run")
+    finally:
+        reset_trace_context(token)
+    handler.on_tool_start({"name": "search"}, "{}", run_id="tool", parent_run_id="run")
+    handler.on_tool_end("ok", run_id="tool", parent_run_id="run")
+    handler.on_chain_end({}, run_id="run")
+
+    assert len(store.get_by_trace_id("trace-gone")) == 2
+
+
+def test_the_active_trace_is_preferred_over_the_trace_of_the_run(tmp_path):
+    store = SqliteStore(tmp_path / "obyflow.db")
+    ctx = FrameworkInstrumentationContext(service="rag-svc", store=store)
+    handler = ObyflowLangChainCallbackHandler(ctx)
+
+    handler.on_chain_start({"name": "Agent"}, {}, run_id="run")
+    token = _traced(store, "trace-active", "req-active")
+    try:
+        handler.on_tool_start(
+            {"name": "search"}, "{}", run_id="tool", parent_run_id="run"
+        )
+        handler.on_tool_end("ok", run_id="tool", parent_run_id="run")
+        handler.on_chain_end({}, run_id="run")
+    finally:
+        reset_trace_context(token)
+
+    assert len(store.get_by_trace_id("trace-active")) == 2
+
+
 def test_tool_call_success_and_failure(tmp_path):
     store = SqliteStore(tmp_path / "obyflow.db")
     ctx = FrameworkInstrumentationContext(service="rag-svc", store=store)
