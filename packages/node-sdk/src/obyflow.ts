@@ -67,18 +67,15 @@ export interface ObyflowHandle {
 
 function resolveRedactionConfig(explicit?: RedactionConfig): RedactionConfig {
   if (explicit) return explicit;
-  try {
-    const path = resolveConfigPath(process.cwd());
-    if (configExists(path)) {
-      const config = loadConfig(path);
-      return config.redaction;
-    }
-  } catch {
-    return DEFAULT_REDACTION_CONFIG;
+  const path = resolveConfigPath(process.cwd());
+  if (configExists(path)) {
+    // An invalid config throws instead of silently dropping the custom
+    // redaction fields and recording them unredacted.
+    return loadConfig(path).redaction;
   }
   return DEFAULT_REDACTION_CONFIG;
 }
-
+ 
 export function start(options: ObyflowStartOptions): ObyflowHandle {
   const redaction = resolveRedactionConfig(options.redaction);
   const dbPath = options.dbPath ?? "obyflow.db";
