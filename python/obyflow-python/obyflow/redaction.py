@@ -22,11 +22,13 @@ _ASSIGNED_NAME = re.compile(
     r"(?<![A-Za-z0-9_-])([A-Za-z][A-Za-z0-9_-]*)"
     r"(?:\\{0,8}[\"'])?[ \t]*(?:=(?![=>])|:(?!:|//))[ \t]*"
 )
+# The closing quote has as many backslashes as the opening one. Quotes with more
+# belong to the value.
 _ESCAPED_QUOTED_VALUE = re.compile(
-    r"(\\{1,8}([\"']))((?:(?!\\{1,8}\2)[^\r\n])*)(\\{1,8}\2)"
+    r"(\\{1,8}[\"'])((?:(?!\1)\\+(?:[\"']|(?![\\\"']))|[^\\\r\n])*)\1"
 )
 _QUOTED_VALUE = re.compile(r"([\"'])((?:\\.|(?!\1)[^\\\r\n])*)\1")
-_UNCLOSED_VALUE = re.compile(r"([\"'])[^\s\"'][^\r\n]*")
+_UNCLOSED_VALUE = re.compile(r"(\\{0,8}[\"'])(?![\"'\s])[^\r\n]+")
 _BARE_VALUE = re.compile(
     r"(?:(?:Basic|Bearer|Digest|Token|ApiKey)[ \t]+)?[^\s&#;,\"']+", re.IGNORECASE
 )
@@ -159,7 +161,7 @@ def _mask_value(text: str, start: int, quoted_name: bool) -> Optional[Tuple[str,
         return REDACTED_PLACEHOLDER, _bracketed_end(text, start)
     escaped = _ESCAPED_QUOTED_VALUE.match(text, start)
     if escaped:
-        return f"{escaped[1]}{REDACTED_PLACEHOLDER}{escaped[4]}", escaped.end()
+        return f"{escaped[1]}{REDACTED_PLACEHOLDER}{escaped[1]}", escaped.end()
     quoted = _QUOTED_VALUE.match(text, start)
     if quoted:
         if not quoted[2]:
