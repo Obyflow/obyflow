@@ -188,6 +188,45 @@ def test_llm_call_captures_model_provider_and_token_usage(tmp_path):
     assert rows[0].attributes["stop_reason"] == "stop"
 
 
+def test_llm_call_falls_back_to_message_usage_metadata(tmp_path):
+    store = SqliteStore(tmp_path / "obyflow.db")
+    ctx = FrameworkInstrumentationContext(service="rag-svc", store=store)
+    handler = ObyflowLangChainCallbackHandler(ctx)
+
+    token = _traced(store, "trace-usage", "req-usage")
+    try:
+        handler.on_llm_start(
+            {"id": ["langchain", "chat_models", "openai", "ChatOpenAI"]},
+            ["Summarize this."],
+            run_id="llm-usage",
+            invocation_params={"model": "gpt-4o-mini"},
+        )
+        handler.on_llm_end(
+            {
+                "generations": [
+                    [
+                        {
+                            "message": {
+                                "usage_metadata": {
+                                    "input_tokens": 17,
+                                    "output_tokens": 5,
+                                }
+                            }
+                        }
+                    ]
+                ],
+                "llm_output": {},
+            },
+            run_id="llm-usage",
+        )
+    finally:
+        reset_trace_context(token)
+
+    rows = store.get_by_trace_id("trace-usage")
+    assert rows[0].attributes["prompt_tokens"] == 17
+    assert rows[0].attributes["completion_tokens"] == 5
+
+
 def test_chat_model_start_captures_model_provider(tmp_path):
     store = SqliteStore(tmp_path / "obyflow.db")
     ctx = FrameworkInstrumentationContext(service="rag-svc", store=store)

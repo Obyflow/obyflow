@@ -79,26 +79,58 @@ def _extract_llm_result(output: Any) -> Dict[str, Optional[Any]]:
     token_usage = llm_output.get("token_usage") or llm_output.get("tokenUsage") or {}
     usage = llm_output.get("usage") or {}
 
-    prompt_tokens = token_usage.get("prompt_tokens") or usage.get("input_tokens")
-    completion_tokens = token_usage.get("completion_tokens") or usage.get(
-        "output_tokens"
-    )
-
     generations = getattr(output, "generations", None)
     if generations is None and isinstance(output, dict):
         generations = output.get("generations")
-    stop_reason = None
+    first = None
     if generations:
         try:
             first = generations[0][0]
-        except (IndexError, TypeError):
+        except (IndexError, TypeError, KeyError):
             first = None
-        if first is not None:
-            info = getattr(first, "generation_info", None)
-            if info is None and isinstance(first, dict):
-                info = first.get("generation_info") or first.get("generationInfo")
-            if info:
-                stop_reason = info.get("finish_reason") or info.get("finishReason")
+
+    # Streaming / chat-model integrations may report usage only on the
+    # generated message instead of in llm_output.
+    message_usage = {}
+    if first is not None:
+        message = getattr(first, "message", None)
+        if message is None and isinstance(first, dict):
+            message = first.get("message")
+        if message is not None:
+            raw_usage = getattr(message, "usage_metadata", None)
+            if raw_usage is None and isinstance(message, dict):
+                raw_usage = message.get("usage_metadata") or message.get(
+                    "usageMetadata"
+                )
+            if isinstance(raw_usage, dict):
+                message_usage = raw_usage
+
+    def _first_present(*values):
+        for value in values:
+            if value is not None:
+                return value
+        return None
+
+    prompt_tokens = _first_present(
+        token_usage.get("prompt_tokens"),
+        token_usage.get("promptTokens"),
+        usage.get("input_tokens"),
+        message_usage.get("input_tokens"),
+    )
+    completion_tokens = _first_present(
+        token_usage.get("completion_tokens"),
+        token_usage.get("completionTokens"),
+        usage.get("output_tokens"),
+        message_usage.get("output_tokens"),
+    )
+
+    stop_reason = None
+    if first is not None:
+        info = getattr(first, "generation_info", None)
+        if info is None and isinstance(first, dict):
+            info = first.get("generation_info") or first.get("generationInfo")
+        if info:
+            stop_reason = info.get("finish_reason") or info.get("finishReason")
 
     return {
         "prompt_tokens": prompt_tokens,

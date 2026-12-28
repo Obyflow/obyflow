@@ -160,6 +160,29 @@ describe("createLangChainCallbackHandler — LLM calls", () => {
     });
   });
 
+  it("falls back to message usage_metadata when llmOutput has no token usage", async () => {
+    const { ctx, emit } = makeCtx();
+    const handler = createLangChainCallbackHandler(ctx);
+
+    await handler.handleLLMStart({ id: ["langchain", "chat_models", "openai", "ChatOpenAI"] }, ["x"], "llm-run-usage", undefined, {
+      invocation_params: { model: "gpt-4o-mini" },
+    });
+    await handler.handleLLMEnd(
+      {
+        generations: [
+          [{ message: { usage_metadata: { input_tokens: 17, output_tokens: 5 } } }],
+        ],
+        llmOutput: {},
+      },
+      "llm-run-usage",
+      undefined,
+    );
+
+    const event = emit.mock.calls[0][0];
+    expect(event.attributes.prompt_tokens).toBe(17);
+    expect(event.attributes.completion_tokens).toBe(5);
+  });
+
   it("emits an llm_call event via handleChatModelStart for chat-style models", async () => {
     const { ctx, emit } = makeCtx();
     const handler = createLangChainCallbackHandler(ctx);
