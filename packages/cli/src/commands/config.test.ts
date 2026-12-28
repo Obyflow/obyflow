@@ -57,22 +57,30 @@ describe("obyflow config", () => {
     expect(config.llm.provider).toBe("anthropic");
   });
 
-  it("rejects an unknown llm provider and leaves the config unchanged", async () => {
+  it("exits nonzero for an unknown llm provider and leaves the config unchanged", async () => {
     dir = mkdtempSync(join(tmpdir(), "obyflow-cli-"));
+    const originalExitCode = process.exitCode;
     const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
-
     const program = buildProgram();
-    await program.parseAsync(["init", "--cwd", dir], { from: "user" });
-    await program.parseAsync(["config", "llm", "--provider", "bogus", "--cwd", dir], {
-      from: "user",
-    });
 
-    const output = logSpy.mock.calls.map((call) => call.join(" ")).join("\n");
-    logSpy.mockRestore();
+    try {
+      await program.parseAsync(["init", "--cwd", dir], { from: "user" });
+      process.exitCode = undefined;
+      const configPath = join(dir, "obyflow.config.json");
+      const before = readFileSync(configPath, "utf-8");
+      await program.parseAsync(
+        ["config", "llm", "--provider", "foo", "--cwd", dir],
+        { from: "user" },
+      );
 
-    expect(output).toContain("Invalid provider");
-    const config = JSON.parse(readFileSync(join(dir, "obyflow.config.json"), "utf-8"));
-    expect(config.llm.provider).toBe("none");
+      const output = logSpy.mock.calls.map((call) => call.join(" ")).join("\n");
+      expect(output).toContain('Invalid provider "foo"');
+      expect(readFileSync(configPath, "utf-8")).toBe(before);
+      expect(process.exitCode).toBe(1);
+    } finally {
+      process.exitCode = originalExitCode;
+      logSpy.mockRestore();
+    }
   });
 
   it("config list falls back to defaults without writing a file when none exists", async () => {
