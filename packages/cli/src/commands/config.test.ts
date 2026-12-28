@@ -108,4 +108,59 @@ describe("obyflow config", () => {
     logSpy.mockRestore();
     expect(output).toContain("Unknown config key");
   });
+
+  it("config get with an unknown key exits with code 1", async () => {
+    dir = mkdtempSync(join(tmpdir(), "obyflow-cli-"));
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    const originalExitCode = process.exitCode;
+    process.exitCode = undefined;
+
+    const program = buildProgram();
+    await program.parseAsync(["init", "--cwd", dir], { from: "user" });
+    await program.parseAsync(["config", "get", "llm.provder", "--cwd", dir], {
+      from: "user",
+    });
+
+    logSpy.mockRestore();
+    expect(process.exitCode).toBe(1);
+    process.exitCode = originalExitCode;
+  });
+
+  it("config get still reads a whole section", async () => {
+    dir = mkdtempSync(join(tmpdir(), "obyflow-cli-"));
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    const originalExitCode = process.exitCode;
+    process.exitCode = undefined;
+
+    const program = buildProgram();
+    await program.parseAsync(["init", "--cwd", dir], { from: "user" });
+    logSpy.mockClear();
+    await program.parseAsync(["config", "get", "llm", "--cwd", dir], { from: "user" });
+
+    const output = logSpy.mock.calls.map((call) => call.join(" ")).join("\n");
+    logSpy.mockRestore();
+    expect(process.exitCode).toBeUndefined();
+    expect(output).toContain("provider");
+    process.exitCode = originalExitCode;
+  });
+
+  it("config set rejects an unknown key and writes nothing", async () => {
+    dir = mkdtempSync(join(tmpdir(), "obyflow-cli-"));
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    const originalExitCode = process.exitCode;
+    process.exitCode = undefined;
+
+    const program = buildProgram();
+    await program.parseAsync(["config", "set", "llm.provder", "openai", "--cwd", dir], {
+      from: "user",
+    });
+
+    const output = logSpy.mock.calls.map((call) => call.join(" ")).join("\n");
+    logSpy.mockRestore();
+    expect(process.exitCode).toBe(1);
+    expect(output).toContain("Unknown config key: llm.provder");
+    expect(output).toContain("llm.provider");
+    expect(existsSync(join(dir, "obyflow.config.json"))).toBe(false);
+    process.exitCode = originalExitCode;
+  });
 });
