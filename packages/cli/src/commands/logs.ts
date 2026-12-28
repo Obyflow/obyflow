@@ -69,7 +69,7 @@ export function registerLogsCommand(program: Command): void {
                   (row) =>
                     row.type === "log" &&
                     (!options.service || row.service === options.service) &&
-                    (!sinceIso || row.timestamp >= sinceIso),
+                    (!sinceIso || Date.parse(row.timestamp) >= Date.parse(sinceIso)),
                 )
                 .slice(
                   0,

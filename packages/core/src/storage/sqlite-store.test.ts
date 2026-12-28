@@ -91,6 +91,45 @@ describe("SqliteStore", () => {
     expect(store.countOlderThan("2026-03-01T00:00:00.000Z")).toBe(2);
   });
 
+  it("compares mixed Node/Python timestamp formats by instant, not text", () => {
+    // The Python SDK stores isoformat() timestamps (microseconds, +00:00)
+    // in the same database the Node SDK writes millisecond Z timestamps to.
+    const node = "2026-03-01T00:00:00.123Z";
+    const python = "2026-03-01T00:00:00.123456+00:00"; // 456us after `node`
+    const offset = "2026-03-01T07:00:01+07:00"; // 2026-03-01T00:00:01Z
+    const offsetEarly = "2026-03-01T07:00:00+07:00"; // 2026-03-01T00:00:00Z
+    store.insertMany([
+      makeEvent({ id: "offset", timestamp: offset }),
+      makeEvent({ id: "node", timestamp: node }),
+      makeEvent({ id: "python", timestamp: python }),
+      makeEvent({ id: "offset-early", timestamp: offsetEarly }),
+    ]);
+    store.recordTelemetryFailure({ operation: "export", reason: "python", timestamp: python });
+
+    expect(store.getByTraceId("trace_1").map((row) => row.id)).toEqual([
+      "offset-early",
+      "node",
+      "python",
+      "offset",
+    ]);
+    expect(
+      store.getByService("checkout-service", node).map((row) => row.id),
+    ).toEqual(["node", "python", "offset"]);
+    expect(
+      store
+        .exportEvents({
+          sinceIso: node,
+          untilIso: "2026-03-01T00:00:02.000Z",
+        })
+        .map((row) => row.id),
+    ).toEqual(["node", "python", "offset"]);
+    expect(store.getRecent({ limit: 1 })[0].id).toBe("offset");
+    expect(store.getServices()[0].last_seen).toBe(offset);
+    expect(store.oldestTimestamp()).toBe(offsetEarly);
+    expect(store.getTelemetryFailureCount({ sinceIso: node })).toBe(1);
+    expect(store.getTelemetryFailures({ sinceIso: node })).toHaveLength(1);
+  });
+
   it("prunes old telemetry failures and events while preserving the cutoff and incidents", () => {
     const old = "2026-01-01T00:00:00.000Z";
     const cutoff = "2026-03-01T00:00:00.123Z";

@@ -74,7 +74,7 @@ export function investigateTrace(
     const events = rows.map(rowToEvent);
     anomalies.push(...detectAnomalies(events, service, anomalyOptions));
     for (const event of events) {
-      if (event.timestamp < trace.window.start) {
+      if (Date.parse(event.timestamp) < Date.parse(trace.window.start)) {
         historicalEvents.push(event);
       }
     }
@@ -132,5 +132,22 @@ export function findMostSevereTraceInWindow(
   sinceIso: string,
   service?: string,
 ): string | null {
-  return store.getMostSevereTraceInWindow(sinceIso, service);
+  const errorRows = store.getErrors({ service, sinceIso, limit: 500 });
+  const counts = new Map<string, number>();
+
+  for (const row of errorRows) {
+    if (!row.trace_id) continue;
+    counts.set(row.trace_id, (counts.get(row.trace_id) ?? 0) + 1);
+  }
+
+  let best: string | null = null;
+  let bestCount = -1;
+  for (const [traceId, count] of counts) {
+    if (count > bestCount) {
+      best = traceId;
+      bestCount = count;
+    }
+  }
+
+  return best;
 }
