@@ -167,8 +167,9 @@ class FrameworkInstrumentationContext:
         attributes: Dict[str, Any],
         duration_ms: Optional[float],
         severity: Optional[str] = None,
+        trace_id: Optional[str] = None,
     ) -> None:
-        trace_id = get_active_trace_id() or new_trace_id()
+        trace_id = get_active_trace_id() or trace_id or new_trace_id()
         candidate = {
             "id": str(uuid.uuid4()),
             "type": event_type,
@@ -213,8 +214,12 @@ class ObyflowLangChainCallbackHandler:
         name: Optional[str],
         **meta: Any,
     ) -> None:
+        # Without an active trace, all steps of a run share the trace ID of its root.
+        parent = self._runs.get(str(parent_run_id)) if parent_run_id else None
+        trace_id = get_active_trace_id() or (parent or {}).get("trace_id")
         self._runs[str(run_id)] = {
             "kind": kind,
+            "trace_id": trace_id or new_trace_id(),
             "started_at": time.monotonic(),
             "parent_run_id": str(parent_run_id) if parent_run_id else None,
             "name": name,
@@ -295,6 +300,7 @@ class ObyflowLangChainCallbackHandler:
             },
             (run or {}).get("latency_ms"),
             severity="error" if status == "error" else None,
+            trace_id=(run or {}).get("trace_id"),
         )
 
     def on_tool_start(
@@ -357,6 +363,7 @@ class ObyflowLangChainCallbackHandler:
             },
             (run or {}).get("latency_ms"),
             severity="error" if status == "error" else None,
+            trace_id=(run or {}).get("trace_id"),
         )
 
     def on_retriever_start(
@@ -501,6 +508,7 @@ class ObyflowLangChainCallbackHandler:
             },
             (run or {}).get("latency_ms"),
             severity="error" if status == "error" else None,
+            trace_id=(run or {}).get("trace_id"),
         )
 
 
