@@ -390,7 +390,8 @@ export function createLangChainCallbackHandler(
         parentRunId: parentRunId ?? ended?.run.parentRunId ?? null,
         model: meta?.model ?? ended?.run.name ?? "unknown",
         provider: meta?.provider ?? "unknown",
-        stopReason: errorMessage(err),
+        stopReason: null,
+        errorMessage: errorMessage(err),
         status: "error",
         latencyMs: ended?.latencyMs ?? null,
       });

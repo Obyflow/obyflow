@@ -221,7 +221,11 @@ export function buildEvidence(
   const chainStepDiagnosis = diagnoseChainSteps(
     trace,
     historicalEvents,
-    options.chainStepDiagnosisOptions,
+    {
+      ...options.chainStepDiagnosisOptions,
+      redactionConfig:
+        options.chainStepDiagnosisOptions?.redactionConfig ?? redactionConfig,
+    },
   );
   const chainStepSignalsByEvent = groupChainStepSignalsByEvent(
     chainStepDiagnosis.signals,
