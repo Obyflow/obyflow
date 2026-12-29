@@ -1,4 +1,5 @@
 import http from "node:http";
+import https from "node:https";
 import { randomUUID } from "node:crypto";
 import type { SqliteStore } from "@obyflow/core";
 import type { Event } from "@obyflow/core";
@@ -15,7 +16,8 @@ interface HttpInstrumentationOptions {
 
 let patched = false;
 let activeOptions: HttpInstrumentationOptions | null = null;
-const originalEmit = http.Server.prototype.emit;
+const originalHttpEmit = http.Server.prototype.emit;
+const originalHttpsEmit = https.Server.prototype.emit;
 
 export function instrumentHttp(options: HttpInstrumentationOptions): void {
   if (!options || !options.store || typeof options.store.insert !== "function") {
@@ -27,7 +29,12 @@ export function instrumentHttp(options: HttpInstrumentationOptions): void {
   if (patched) return;
   patched = true;
 
-  http.Server.prototype.emit = function (this: http.Server, event: string, ...args: unknown[]) {
+  http.Server.prototype.emit = wrapServerEmit(originalHttpEmit);
+  https.Server.prototype.emit = wrapServerEmit(originalHttpsEmit);
+}
+
+function wrapServerEmit(originalEmit: typeof http.Server.prototype.emit) {
+  return function (this: http.Server | https.Server, event: string, ...args: unknown[]) {
     if (event !== "request") {
       return originalEmit.apply(this, [event, ...args] as unknown as Parameters<typeof originalEmit>);
     }
@@ -97,7 +104,8 @@ export function instrumentHttp(options: HttpInstrumentationOptions): void {
 }
 
 export function _resetHttpInstrumentationForTests(): void {
-  http.Server.prototype.emit = originalEmit;
+  http.Server.prototype.emit = originalHttpEmit;
+  https.Server.prototype.emit = originalHttpsEmit;
   patched = false;
   activeOptions = null;
 }
