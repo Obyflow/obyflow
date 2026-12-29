@@ -41,11 +41,17 @@ export function instrumentHttp(options: HttpInstrumentationOptions): void {
     const startedAt = Date.now();
     const timestamp = new Date(startedAt).toISOString();
 
-    res.on("finish", () => {
+    // A response may close without finishing (for example, a client aborting a
+    // streaming request). Normal responses emit both events, so record once.
+    let recorded = false;
+    const record = (aborted: boolean) => {
+      if (recorded) return;
+      recorded = true;
       const currentOptions = activeOptions;
       if (!currentOptions) return;
 
       const durationMs = Date.now() - startedAt;
+      const statusCode = aborted && !res.headersSent ? null : res.statusCode;
       const traceEvent: Event = {
         id: randomUUID(),
         type: "trace",
@@ -62,10 +68,13 @@ export function instrumentHttp(options: HttpInstrumentationOptions): void {
         attributes: {
           method: req.method ?? null,
           url: req.url ?? null,
-          status_code: res.statusCode,
+          status_code: statusCode,
+          ...(aborted ? { aborted: true } : {}),
         },
         resource_attributes: resolveResourceAttributes(currentOptions.resourceAttributes),
-        severity: res.statusCode >= 500 ? "error" : res.statusCode >= 400 ? "warn" : "info",
+        severity: statusCode !== null && statusCode >= 500
+          ? "error"
+          : aborted || (statusCode !== null && statusCode >= 400) ? "warn" : "info",
       };
 
       try {
@@ -77,7 +86,9 @@ export function instrumentHttp(options: HttpInstrumentationOptions): void {
           reason: err instanceof Error ? err.message : String(err),
         });
       }
-    });
+    };
+    res.once("finish", () => record(false));
+    res.once("close", () => record(!res.writableFinished));
 
     return runWithTraceContext({ traceId, requestId, spanId, parentSpanId }, () =>
       originalEmit.apply(this, [event, ...args] as unknown as Parameters<typeof originalEmit>),
