@@ -81,7 +81,13 @@ function emitOutboundEvent(
 /** Add trace headers without mutating the caller's options or raw header list. */
 function withTraceHeaders(args: unknown[], headers: Record<string, string>): unknown[] {
   const first = args[0];
-  const hasUrl = typeof first === "string" || first instanceof URL;
+  const hasUrl =
+    typeof first === "string" ||
+    first instanceof URL ||
+    Boolean(
+      first && typeof first === "object" && "href" in first && "protocol" in first &&
+      !("auth" in first) && !("path" in first),
+    );
   const optionsIndex = hasUrl ? 1 : 0;
   const input = args[optionsIndex];
   if (input !== undefined && input !== null && typeof input !== "function" && typeof input !== "object") {
@@ -95,13 +101,22 @@ function withTraceHeaders(args: unknown[], headers: Record<string, string>): unk
   let mergedHeaders: http.RequestOptions["headers"];
 
   if (Array.isArray(originalHeaders)) {
-    if (originalHeaders.length % 2 !== 0) return args;
+    const flatHeaders: unknown[] = [];
+    if (Array.isArray(originalHeaders[0])) {
+      for (const pair of originalHeaders) {
+        if (!Array.isArray(pair) || pair.length !== 2) return args;
+        flatHeaders.push(pair[0], pair[1]);
+      }
+    } else {
+      flatHeaders.push(...originalHeaders);
+    }
+    if (flatHeaders.length % 2 !== 0) return args;
     const rawHeaders: string[] = [];
-    for (let i = 0; i < originalHeaders.length; i += 2) {
-      const name = originalHeaders[i];
+    for (let i = 0; i < flatHeaders.length; i += 2) {
+      const name = flatHeaders[i];
       if (typeof name !== "string") return args;
       if (!Object.hasOwn(headers, name.toLowerCase())) {
-        rawHeaders.push(name, originalHeaders[i + 1]);
+        rawHeaders.push(name, flatHeaders[i + 1] as string);
       }
     }
     for (const [name, value] of Object.entries(headers)) rawHeaders.push(name, value);
@@ -158,7 +173,18 @@ function wrapRequestFn(
     try {
       method = (req.method as string) ?? "GET";
       const protocol = req.protocol ?? "http:";
-      const host = req.getHeader("host") ?? req.host ?? "";
+      // Raw headers do not populate getHeader("host"); preserve the URL port.
+      const first = args[0];
+      const requestedUrl = typeof first === "string"
+        ? new URL(first)
+        : first && typeof first === "object" && "href" in first
+          ? new URL(String(first.href))
+          : null;
+      const requestOptions = (requestedUrl ? args[1] : first) as http.RequestOptions | undefined;
+      const fallbackHost = requestOptions?.hostname ?? requestOptions?.host ?? req.host ?? "";
+      const fallbackPort = requestOptions?.port;
+      const host = req.getHeader("host") ??
+        (requestedUrl ? requestedUrl.host : fallbackPort ? `${fallbackHost}:${fallbackPort}` : fallbackHost);
       url = `${protocol}//${host}${req.path ?? ""}`;
     } catch {
       url = "";
