@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 import uuid
 from dataclasses import dataclass
@@ -63,6 +64,26 @@ INSERT INTO events (
 """
 
 
+def _json_safe(value: Any) -> Any:
+    """Replace non-finite floats with None, recursively.
+
+    json.dumps writes NaN/Infinity by default, which is not valid JSON and
+    crashes strict parsers (the Node CLI). Stored attributes must be strict
+    JSON, so a non-finite number is stored as null.
+    """
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {key: _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    return value
+
+
+def _dumps_attributes(value: Any) -> str:
+    return json.dumps(_json_safe(value), allow_nan=False)
+
+
 def _event_to_row_params(event: Event) -> tuple:
     return (
         event.id,
@@ -77,8 +98,8 @@ def _event_to_row_params(event: Event) -> tuple:
         event.deployment_id,
         event.timestamp,
         event.duration_ms,
-        json.dumps(event.attributes),
-        json.dumps(event.resource_attributes)
+        _dumps_attributes(event.attributes),
+        _dumps_attributes(event.resource_attributes)
         if event.resource_attributes is not None
         else None,
         event.severity,

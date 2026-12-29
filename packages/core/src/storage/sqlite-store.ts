@@ -713,13 +713,62 @@ export class SqliteStore {
   }
 }
 
+// Rows written by older Python SDKs can contain bare NaN/Infinity tokens
+// (Python's json.dumps default), which JSON.parse rejects. Replace those
+// tokens with null outside strings so existing databases stay readable, and
+// never let one malformed row crash a whole read.
+function parseStoredJson(raw: string, fallback: unknown): unknown {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    let sanitized = "";
+    let inString = false;
+    for (let i = 0; i < raw.length; i++) {
+      const char = raw[i];
+      if (inString) {
+        sanitized += char;
+        if (char === "\\") sanitized += raw[++i] ?? "";
+        else if (char === '"') inString = false;
+        continue;
+      }
+      if (char === '"') {
+        inString = true;
+        sanitized += char;
+        continue;
+      }
+      const token = /^-?Infinity\b|^NaN\b/.exec(raw.slice(i));
+      if (token) {
+        sanitized += "null";
+        i += token[0].length - 1;
+        continue;
+      }
+      sanitized += char;
+    }
+    try {
+      return JSON.parse(sanitized);
+    } catch {
+      return fallback;
+    }
+  }
+}
+
+// attributes is typed as an object; valid-but-non-object JSON in a legacy
+// row ("null", "123", bare "NaN" sanitized to "null") must fall back to {}.
+function asAttributes(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
 export function rowToEvent(row: EventRow): Event {
   return {
     ...row,
     span_id: row.span_id ?? null,
     parent_span_id: row.parent_span_id ?? null,
     duration_ms: row.duration_ms,
-    attributes: JSON.parse(row.attributes),
-    resource_attributes: row.resource_attributes ? JSON.parse(row.resource_attributes) : null,
+    attributes: asAttributes(parseStoredJson(row.attributes, {})),
+    resource_attributes: row.resource_attributes
+      ? parseStoredJson(row.resource_attributes, null)
+      : null,
   } as Event;
 }
