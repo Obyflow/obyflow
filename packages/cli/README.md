@@ -73,6 +73,8 @@ The prune command removes events and telemetry failure records strictly older th
 
 `npx obyflow receive --db obyflow.db` accepts `GET /healthz` for liveness probes (for example, `curl http://127.0.0.1:4318/healthz`). It returns HTTP 200 and `{"status":"ok"}` without a bearer token, even when the ingestion queue is full. Ingestion routes still require authentication when a token is configured. This checks that the HTTP server responds, not database or ingestion readiness.
 
+The collector binds to `127.0.0.1` by default. To allow a probe from outside the collector's host or container, bind it to an appropriate reachable address (for example, `--host 0.0.0.0`). A non-loopback bind requires `--token` or `OBYFLOW_TOKEN` to protect ingestion; the health endpoint itself remains unauthenticated. Restrict network access and use a TLS reverse proxy for remote traffic.
+
 ## Use with a coding agent (MCP)
 
 Let your coding agent investigate with its own model. No LLM provider, API key or model needs to be configured in Obyflow. Add this to your agent's MCP config, using an absolute database path:
