@@ -20,7 +20,7 @@ import {
   shouldRecordIncident,
   SimilarIncident,
 } from "../incident/memory.js";
-import { DEFAULT_REDACTION_CONFIG, RedactionConfig, redactAttributes, redactEvent } from "../evidence/redact.js";
+import { DEFAULT_REDACTION_CONFIG, RedactionConfig, redactAttributes } from "../evidence/redact.js";
 import { enrichChangesWithGitMetadata } from "../correlation/git-correlate.js";
 
 export interface InvestigateOptions {
@@ -93,10 +93,7 @@ export function investigateTrace(
     ).toISOString();
     const rows = store.getByServiceWindow(service, baselineStartIso, trace.window.end);
     const events = rows.map(rowToEvent);
-    const processedEvents = redaction.enabled
-      ? events.map((event) => redactEvent(event, redaction))
-      : events;
-    anomalies.push(...detectAnomalies(processedEvents, service, anomalyOptions));
+    anomalies.push(...detectAnomalies(events, service, anomalyOptions));
     for (const event of events) {
       if (event.timestamp < trace.window.start) {
         historicalEvents.push(event);
@@ -148,7 +145,7 @@ export function investigateTrace(
 
   const confidence = assessConfidence(evidence);
 
-  return { trace, anomalies, evidence, confidence };
+  return { trace, anomalies: evidence.anomalies, evidence, confidence };
 }
 
 export function findMostSevereTraceInWindow(
