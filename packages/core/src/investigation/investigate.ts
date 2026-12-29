@@ -133,7 +133,13 @@ export function investigateTrace(
     fingerprint,
     trace.trace_id,
   ).map((incident) => redactSimilarIncident(incident, redaction));
-  if (options.recordIncident !== false && shouldRecordIncident(evidence)) {
+  // Match the trace's raw metric names against raw anomaly labels only for
+  // incident attribution. The returned evidence and summary remain redacted.
+  const isIncident = shouldRecordIncident({ ...evidence, anomalies }, {
+    events: trace.events,
+    zScoreThreshold: anomalyOptions.zScoreThreshold,
+  });
+  if (options.recordIncident !== false && isIncident) {
     recordIncidentFingerprint(
       store,
       trace.trace_id,

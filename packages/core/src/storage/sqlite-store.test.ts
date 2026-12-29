@@ -200,6 +200,43 @@ describe("SqliteStore", () => {
     expect(event.attributes).toEqual({ nested: { a: 1, b: [1, 2, 3] } });
   });
 
+  it("reads legacy rows whose attributes contain bare NaN/Infinity tokens", () => {
+    const dbPath = join(mkdtempSync(join(tmpdir(), "obyflow-nan-")), "legacy-nan.db");
+    const legacy = new Database(dbPath);
+    legacy.exec(`CREATE TABLE events (
+      id TEXT PRIMARY KEY, type TEXT NOT NULL, trace_id TEXT, span_id TEXT,
+      parent_span_id TEXT, request_id TEXT, service TEXT NOT NULL, host TEXT,
+      container TEXT, deployment_id TEXT, timestamp TEXT NOT NULL,
+      duration_ms REAL, attributes TEXT NOT NULL, resource_attributes TEXT, severity TEXT
+    );
+    INSERT INTO events (id, type, trace_id, service, timestamp, attributes, resource_attributes, severity)
+    VALUES ('evt_nan', 'log', 'trace_1', 's', '2026-01-01T00:00:00.000Z',
+      '{"message":"m","score":NaN,"nested":{"limit":Infinity,"floor":-Infinity},"label":"NaN and Infinity stay text"}',
+      '{"ratio":NaN}', 'error'),
+    ('evt_bad', 'log', 'trace_1', 's', '2026-01-01T00:00:01.000Z', 'not json', NULL, 'error'),
+    ('evt_null', 'log', 'trace_1', 's', '2026-01-01T00:00:02.000Z', 'null', NULL, 'error'),
+    ('evt_num', 'log', 'trace_1', 's', '2026-01-01T00:00:03.000Z', '123', NULL, 'error'),
+    ('evt_bare_nan', 'log', 'trace_1', 's', '2026-01-01T00:00:04.000Z', 'NaN', NULL, 'error');`);
+    legacy.close();
+
+    const legacyStore = new SqliteStore(dbPath, undefined, { readonly: true });
+    const events = legacyStore.getByTraceId("trace_1").map(rowToEvent);
+    legacyStore.close();
+    expect(events[0].attributes).toEqual({
+      message: "m",
+      score: null,
+      nested: { limit: null, floor: null },
+      label: "NaN and Infinity stay text",
+    });
+    expect(events[0].resource_attributes).toEqual({ ratio: null });
+    // One malformed row does not crash the read.
+    expect(events[1].attributes).toEqual({});
+    // Valid but non-object JSON also falls back to {}.
+    expect(events[2].attributes).toEqual({});
+    expect(events[3].attributes).toEqual({});
+    expect(events[4].attributes).toEqual({});
+  });
+
   it("returns events for a trace ordered by timestamp ascending", () => {
     const t0 = new Date(Date.now() - 2000).toISOString();
     const t1 = new Date(Date.now() - 1000).toISOString();

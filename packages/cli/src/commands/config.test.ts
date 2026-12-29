@@ -18,6 +18,7 @@ describe("obyflow config", () => {
   let dir: string;
 
   afterEach(() => {
+    process.exitCode = undefined;
     if (dir) rmSync(dir, { recursive: true, force: true });
   });
 
@@ -94,7 +95,7 @@ describe("obyflow config", () => {
     expect(existsSync(join(dir, "obyflow.config.json"))).toBe(false);
   });
 
-  it("config get reports an unknown key", async () => {
+  it("config get reports an unknown key and sets exitCode 1", async () => {
     dir = mkdtempSync(join(tmpdir(), "obyflow-cli-"));
     const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
 
@@ -107,5 +108,51 @@ describe("obyflow config", () => {
     const output = logSpy.mock.calls.map((call) => call.join(" ")).join("\n");
     logSpy.mockRestore();
     expect(output).toContain("Unknown config key");
+    expect(process.exitCode).toBe(1);
+  });
+
+  it("config set accepts project.language and redaction.applied_at", async () => {
+    dir = mkdtempSync(join(tmpdir(), "obyflow-cli-"));
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+
+    const program = buildProgram();
+    await program.parseAsync(["init", "--cwd", dir], { from: "user" });
+    await program.parseAsync(["config", "set", "project.language", "python", "--cwd", dir], {
+      from: "user",
+    });
+    await program.parseAsync(
+      ["config", "set", "redaction.applied_at", "evidence", "--cwd", dir],
+      { from: "user" },
+    );
+    logSpy.mockClear();
+    await program.parseAsync(["config", "get", "redaction.applied_at", "--cwd", dir], {
+      from: "user",
+    });
+
+    const output = logSpy.mock.calls.map((call) => call.join(" ")).join("\n");
+    logSpy.mockRestore();
+    expect(output).toContain("evidence");
+    expect(process.exitCode).toBeUndefined();
+
+    const config = JSON.parse(readFileSync(join(dir, "obyflow.config.json"), "utf-8"));
+    expect(config.project.language).toBe("python");
+    expect(config.redaction.applied_at).toBe("evidence");
+  });
+
+  it("config set rejects an unknown key without writing a file", async () => {
+    dir = mkdtempSync(join(tmpdir(), "obyflow-cli-"));
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+
+    const program = buildProgram();
+    await program.parseAsync(["config", "set", "llm.provder", "openai", "--cwd", dir], {
+      from: "user",
+    });
+
+    const output = logSpy.mock.calls.map((call) => call.join(" ")).join("\n");
+    logSpy.mockRestore();
+    expect(output).toContain("Unknown config key");
+    expect(output).toContain("llm.provider");
+    expect(process.exitCode).toBe(1);
+    expect(existsSync(join(dir, "obyflow.config.json"))).toBe(false);
   });
 });

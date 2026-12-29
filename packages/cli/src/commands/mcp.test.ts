@@ -248,4 +248,39 @@ describe("obyflow mcp", () => {
     const result = await client.callTool({ name: "list_errors", arguments: {} });
     expect(result.isError).toBe(true);
   });
+
+  it("lists events without a trace id apart from the trace, redacted and capped", async () => {
+    dir = mkdtempSync(join(tmpdir(), "obyflow-cli-mcp-"));
+    const dbPath = join(dir, "obyflow.db");
+    const store = new SqliteStore(dbPath, { enabled: false, fields: [], applied_at: "ingestion" });
+    const now = Date.now();
+    const event = {
+      request_id: null, service: "checkout-api", host: null, container: null,
+      deployment_id: null, duration_ms: null, timestamp: new Date(now).toISOString(),
+    };
+    store.insertMany([
+      { ...event, id: "mine", type: "trace", trace_id: "t1", severity: null, attributes: {} },
+      { ...event, id: "other", type: "error", trace_id: "t2", severity: "error", attributes: {} },
+      ...Array.from({ length: 51 }, (_, i) => ({
+        ...event, id: `log-${i}`, type: "log" as const, trace_id: null, severity: null,
+        attributes: { message: "cache refreshed", password: "hunter2" },
+      })),
+    ]);
+    store.close();
+
+    const client = await connect(dbPath);
+    const text = textOf(
+      await client.callTool({ name: "investigate_trace", arguments: { trace_id: "t1" } }),
+    );
+    const body = JSON.parse(text);
+    expect(body.total_events).toBe(1);
+    expect(body.events.map((e: { id: string }) => e.id)).toEqual(["mine"]);
+    expect(body.evidence.summary.error_count).toBe(0);
+    expect(body.nearby_context).toHaveLength(50);
+    expect(body.omitted_nearby_events).toBe(1);
+    expect(body.nearby_context[0].attributes.message).toBe("cache refreshed");
+    expect(text).not.toContain("hunter2");
+    expect(text).not.toContain('"other"');
+    await client.close();
+  });
 });

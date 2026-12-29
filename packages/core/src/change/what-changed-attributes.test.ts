@@ -33,6 +33,7 @@ function makeTrace(events: Event[], windowStart: string, windowEnd: string): Cor
     ),
     window: { start: windowStart, end: windowEnd },
     events,
+    nearby_context: [],
     logs: [],
     metrics: [],
     errors: [],

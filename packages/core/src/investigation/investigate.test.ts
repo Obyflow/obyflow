@@ -17,8 +17,8 @@ function makeEvent(overrides: Partial<Event>): Event {
     timestamp: overrides.timestamp ?? new Date().toISOString(),
     duration_ms: overrides.duration_ms ?? null,
     attributes: overrides.attributes ?? {},
+    resource_attributes: overrides.resource_attributes ?? null,
     severity: overrides.severity ?? null,
-    resource_attributes: overrides.resource_attributes,
   };
 }
 
@@ -305,8 +305,181 @@ describe("investigateTrace", () => {
     const narrow = investigateTrace(store, "t1", { windowPaddingMs: 100 });
     const wide = investigateTrace(store, "t1", { windowPaddingMs: 10000 });
 
-    expect(narrow.trace.events.map((e) => e.id)).not.toContain("nearby-log");
-    expect(wide.trace.events.map((e) => e.id)).toContain("nearby-log");
+    expect(narrow.trace.nearby_context).toHaveLength(0);
+    expect(wide.trace.nearby_context.map((e) => e.id)).toEqual(["nearby-log"]);
+    expect(wide.trace.events.map((e) => e.id)).toEqual(["t1-event"]);
+  });
+
+  it("does not blame a healthy trace for a concurrent request's error", () => {
+    store = new SqliteStore(":memory:");
+    const base = Date.now();
+    const resource_attributes = { git_sha: "abc123" };
+    store.insertMany([
+      makeEvent({
+        id: "health",
+        trace_id: "healthy",
+        timestamp: new Date(base).toISOString(),
+        duration_ms: 100,
+        resource_attributes,
+      }),
+      makeEvent({
+        id: "pay",
+        trace_id: "failing",
+        timestamp: new Date(base).toISOString(),
+        duration_ms: 1,
+        severity: "error",
+        resource_attributes,
+      }),
+    ]);
+
+    const healthy = investigateTrace(store, "healthy");
+    expect(healthy.evidence.summary.event_count).toBe(1);
+    expect(healthy.evidence.summary.error_count).toBe(0);
+    expect(healthy.evidence.evidence.map((item) => item.id)).toEqual(["health"]);
+    expect(store.getRecentIncidents()).toHaveLength(0);
+
+    const failing = investigateTrace(store, "failing");
+    expect(failing.evidence.summary.error_count).toBe(1);
+    expect(store.getRecentIncidents().map((i) => i.trace_id)).toEqual(["failing"]);
+  });
+
+  describe("when the service has baseline history", () => {
+    const base = Date.parse("2026-01-01T12:00:00.000Z");
+    const at = (minutes: number) => new Date(base + minutes * 60_000).toISOString();
+    const queueDepth = (value: number): Partial<Event> => ({
+      type: "metric",
+      attributes: { name: "queue_depth", value },
+    });
+
+    it.each<{ metric: string; normal: Partial<Event>[]; healthy: Partial<Event>; bad: Partial<Event> }>([
+      {
+        metric: "error_rate",
+        normal: [{}, {}, {}, {}],
+        healthy: {},
+        bad: { severity: "error" },
+      },
+      {
+        metric: "duration_ms",
+        normal: [98, 100, 102, 100].map((duration_ms) => ({ duration_ms })),
+        healthy: { duration_ms: 101 },
+        bad: { duration_ms: 9000 },
+      },
+      {
+        metric: "metric:queue_depth",
+        normal: [4, 5, 6, 5].map(queueDepth),
+        healthy: queueDepth(5),
+        bad: queueDepth(500),
+      },
+    ])("saves an incident for a $metric anomaly only when the trace is part of it", ({ metric, normal, healthy, bad }) => {
+      store = new SqliteStore(":memory:");
+      store.insertMany([
+        ...normal.map((event, i) =>
+          makeEvent({ ...event, trace_id: `past-${i}`, timestamp: at(-10 * (i + 1)) }),
+        ),
+        makeEvent({ ...healthy, trace_id: "healthy", timestamp: at(0) }),
+        makeEvent({ ...bad, trace_id: "bad", timestamp: at(0) }),
+      ]);
+      const isAnomalous = (traceId: string) =>
+        investigateTrace(store, traceId).anomalies.find((a) => a.metric === metric)?.is_anomalous;
+
+      // The anomaly covers the whole service, so both traces report it.
+      expect(isAnomalous("healthy")).toBe(true);
+      expect(store.getRecentIncidents()).toHaveLength(0);
+
+      expect(isAnomalous("bad")).toBe(true);
+      expect(store.getRecentIncidents().map((i) => i.trace_id)).toEqual(["bad"]);
+    });
+  });
+
+  it("attributes a masked metric anomaly to its own trace only", () => {
+    const redaction = { enabled: true, fields: ["username"], applied_at: "evidence" as const };
+    store = new SqliteStore(":memory:", redaction);
+    const base = Date.parse("2026-01-01T12:00:00.000Z");
+    const at = (minutes: number) => new Date(base + minutes * 60_000).toISOString();
+    const metric = (value: number): Partial<Event> => ({
+      type: "metric", attributes: { name: "private-queue-name", value },
+    });
+    store.insertMany([
+      ...[4, 5, 6, 5].map((value, index) => makeEvent({
+        ...metric(value), id: "past-" + index, trace_id: "past-" + index, timestamp: at(-10 * (index + 1)),
+      })),
+      makeEvent({ ...metric(5), id: "healthy", trace_id: "healthy", timestamp: at(0) }),
+      makeEvent({ ...metric(500), id: "bad", trace_id: "bad", timestamp: at(0) }),
+    ]);
+    const options = { evidenceOptions: { redactionConfig: redaction } };
+    const healthy = investigateTrace(store, "healthy", options);
+    expect(healthy.anomalies).toEqual(expect.arrayContaining([
+      expect.objectContaining({ metric: "metric:[REDACTED]", is_anomalous: true }),
+    ]));
+    expect(healthy.evidence.evidence.map((item) => item.id)).toEqual(["healthy"]);
+    expect(store.getRecentIncidents()).toHaveLength(0);
+    const bad = investigateTrace(store, "bad", options);
+    expect(bad.anomalies).toEqual(expect.arrayContaining([
+      expect.objectContaining({ metric: "metric:[REDACTED]", is_anomalous: true }),
+    ]));
+    expect(bad.evidence.evidence.map((item) => item.id)).toEqual(["bad"]);
+    expect(store.getRecentIncidents().map((incident) => incident.trace_id)).toEqual(["bad"]);
+    expect(JSON.stringify({ anomalies: bad.anomalies, evidence: bad.evidence })).not.toContain("private-queue-name");
+  });
+
+  it("does not let nearby context change the evidence, graph, confidence or incidents", () => {
+    const investigate = (withNearby: boolean) => {
+      const db = new SqliteStore(":memory:");
+      try {
+        const base = Date.parse("2026-01-01T00:00:00.000Z");
+        db.insert(
+          makeEvent({
+            id: "mine",
+            trace_id: "t1",
+            timestamp: new Date(base).toISOString(),
+            duration_ms: 5,
+          }),
+        );
+        if (withNearby) {
+          for (let i = 0; i < 12; i += 1) {
+            db.insert(
+              makeEvent({
+                id: `log-${i}`,
+                type: "log",
+                severity: "error",
+                deployment_id: "dep-9",
+                timestamp: new Date(base + i).toISOString(),
+              }),
+            );
+          }
+        }
+        const { trace, evidence, confidence } = investigateTrace(db, "t1");
+        return {
+          nearby: trace.nearby_context.length,
+          summary: evidence.summary,
+          evidence: evidence.evidence,
+          graph: evidence.evidence_graph,
+          changes: evidence.what_changed,
+          confidence,
+          incidents: db.getRecentIncidents().length,
+        };
+      } finally {
+        db.close();
+      }
+    };
+
+    const alone = investigate(false);
+    const { nearby, ...rest } = investigate(true);
+    expect(nearby).toBe(12);
+    expect({ nearby: 0, ...rest }).toEqual(alone);
+  });
+
+  it("does not report a telemetry gap while the service was logging without a trace id", () => {
+    store = new SqliteStore(":memory:");
+    const base = Date.now();
+    const at = (seconds: number) => new Date(base + seconds * 1000).toISOString();
+    store.insertMany([
+      makeEvent({ id: "first", trace_id: "t1", timestamp: at(0) }),
+      makeEvent({ id: "log", type: "log", timestamp: at(20) }),
+      makeEvent({ id: "last", trace_id: "t1", timestamp: at(40) }),
+    ]);
+
+    expect(investigateTrace(store, "t1").evidence.telemetry_health.gaps).toHaveLength(0);
   });
 });
 

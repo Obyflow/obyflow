@@ -2,6 +2,7 @@ import { SqliteStore } from "../storage/sqlite-store.js";
 import type { IncidentResolutionStatus } from "../storage/sqlite-store.js";
 import { EvidenceObject } from "../evidence/build-evidence.js";
 import { TimeWindow } from "../correlation/join-keys.js";
+import { AnomalyEvent, contributesToAnomaly } from "../anomaly/baseline.js";
 
 export interface IncidentFingerprint {
   services: string[];
@@ -155,9 +156,25 @@ export function recordIncidentFingerprint(
   });
 }
 
-export function shouldRecordIncident(evidence: EvidenceObject): boolean {
-  const hasAnomaly = evidence.anomalies.some((a) => a.is_anomalous);
-  return evidence.summary.error_count > 0 || hasAnomaly || evidence.what_changed.length > 0;
+export interface ShouldRecordIncidentOptions {
+  /** All events of the trace. Defaults to the evidence items, which can be capped or redacted. */
+  events?: AnomalyEvent[];
+  zScoreThreshold?: number;
+}
+
+export function shouldRecordIncident(
+  evidence: EvidenceObject,
+  options: ShouldRecordIncidentOptions = {},
+): boolean {
+  const events = options.events ?? evidence.evidence;
+  // Anomalies are measured across the whole service, so another request can cause one.
+  const hasAnomaly = evidence.anomalies.some((anomaly) =>
+    events.some((event) => contributesToAnomaly(event, anomaly, options.zScoreThreshold)),
+  );
+  // The first value ever seen for a service is not a change from anything, so on its own it
+  // does not make a healthy trace an incident.
+  const hasChange = evidence.what_changed.some((change) => change.from_value !== null);
+  return evidence.summary.error_count > 0 || hasAnomaly || hasChange;
 }
 
 export interface RecordResolutionInput {

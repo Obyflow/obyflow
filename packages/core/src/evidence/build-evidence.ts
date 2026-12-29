@@ -310,7 +310,8 @@ export function buildEvidence(
           reason: redactAttributes({ reason: failure.reason }, redactionConfig).reason as string,
         }))
       : telemetryFailures,
-    gaps: detectTelemetryGaps(trace.events, trace.window),
+    // A nearby event still shows that its service was reporting at that moment.
+    gaps: detectTelemetryGaps([...trace.events, ...trace.nearby_context], trace.window),
   };
 
   const whatChanged = detectWhatChanged(rawTrace, rawHistoricalEvents, anomalies, redactionConfig);

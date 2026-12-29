@@ -72,7 +72,7 @@ describe("correlateTrace", () => {
     expect(result.llm_calls.map((e) => e.id)).toEqual(["e3"]);
   });
 
-  it("pulls in logs/metrics without trace_id via service + timestamp window", () => {
+  it("keeps logs/metrics without trace_id as nearby context via service + timestamp window", () => {
     store = new SqliteStore(":memory:");
     const base = Date.now();
     store.insert(
@@ -116,11 +116,35 @@ describe("correlateTrace", () => {
     );
 
     const result = correlateTrace(store, "t1", 1000);
-    const ids = result.events.map((e) => e.id);
-    expect(ids).toContain("trace1");
-    expect(ids).toContain("log1");
-    expect(ids).not.toContain("log2");
-    expect(ids).not.toContain("log3");
+    expect(result.events.map((e) => e.id)).toEqual(["trace1"]);
+    expect(result.logs).toHaveLength(0);
+    expect(result.nearby_context.map((e) => e.id)).toEqual(["log1"]);
+  });
+
+  it("leaves out events of other traces from the same service and window", () => {
+    store = new SqliteStore(":memory:");
+    const base = Date.now();
+    store.insertMany([
+      makeEvent({
+        id: "mine",
+        trace_id: "t1",
+        span_id: "span-1",
+        timestamp: new Date(base).toISOString(),
+      }),
+      makeEvent({
+        id: "other",
+        trace_id: "t2",
+        span_id: "span-2",
+        severity: "error",
+        timestamp: new Date(base + 10).toISOString(),
+      }),
+    ]);
+
+    const result = correlateTrace(store, "t1");
+    expect(result.correlation_strategy).toBe("time_window");
+    expect(result.events.map((e) => e.id)).toEqual(["mine"]);
+    expect(result.errors).toHaveLength(0);
+    expect(result.nearby_context).toHaveLength(0);
   });
 
   it("collects distinct services and deployment ids", () => {
@@ -203,6 +227,7 @@ describe("correlateTrace", () => {
 
     expect(result.correlation_strategy).toBe("span_hierarchy");
     expect(result.events.map((e) => e.id).sort()).toEqual(["child", "grandchild", "root"]);
+    expect(result.nearby_context).toHaveLength(0);
     expect(result.span_tree).toHaveLength(1);
     expect(result.span_tree[0].span_id).toBe("span-root");
     expect(result.span_tree[0].children[0].span_id).toBe("span-child");

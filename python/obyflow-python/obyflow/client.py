@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import RLock
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Union
 
 if TYPE_CHECKING:
@@ -62,6 +64,26 @@ INSERT INTO events (
 """
 
 
+def _json_safe(value: Any) -> Any:
+    """Replace non-finite floats with None, recursively.
+
+    json.dumps writes NaN/Infinity by default, which is not valid JSON and
+    crashes strict parsers (the Node CLI). Stored attributes must be strict
+    JSON, so a non-finite number is stored as null.
+    """
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {key: _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    return value
+
+
+def _dumps_attributes(value: Any) -> str:
+    return json.dumps(_json_safe(value), allow_nan=False)
+
+
 def _event_to_row_params(event: Event) -> tuple:
     return (
         event.id,
@@ -76,8 +98,8 @@ def _event_to_row_params(event: Event) -> tuple:
         event.deployment_id,
         event.timestamp,
         event.duration_ms,
-        json.dumps(event.attributes),
-        json.dumps(event.resource_attributes)
+        _dumps_attributes(event.attributes),
+        _dumps_attributes(event.resource_attributes)
         if event.resource_attributes is not None
         else None,
         event.severity,
@@ -116,30 +138,34 @@ class SqliteStore:
         db_path: Union[str, Path] = "obyflow.db",
         redaction: RedactionConfig = DEFAULT_REDACTION_CONFIG,
     ):
+        # A single connection can be used across threads, but each complete
+        # query or transaction must be serialized until its results are fetched.
+        self._lock = RLock()
         self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode = WAL")
-        self._conn.executescript(_SCHEMA_SQL)
-        self._conn.commit()
-        self._migrate_schema()
+        with self._lock:
+            self._conn.row_factory = sqlite3.Row
+            self._conn.execute("PRAGMA journal_mode = WAL")
+            self._conn.executescript(_SCHEMA_SQL)
+            self._conn.commit()
+            self._migrate_schema()
         self._redaction = redaction
 
     def _migrate_schema(self) -> None:
-        existing = {
-            row[1] for row in self._conn.execute("PRAGMA table_info(events)").fetchall()
-        }
-        migrations = {
-            "span_id": "ALTER TABLE events ADD COLUMN span_id TEXT",
-            "parent_span_id": "ALTER TABLE events ADD COLUMN parent_span_id TEXT",
-            "resource_attributes": "ALTER TABLE events ADD COLUMN resource_attributes TEXT",
-        }
-        for column, statement in migrations.items():
-            if column not in existing:
-                self._conn.execute(statement)
-        self._conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_events_span_id ON events(span_id)"
-        )
-        self._conn.commit()
+        with self._lock, self._conn:
+            existing = {
+                row[1] for row in self._conn.execute("PRAGMA table_info(events)").fetchall()
+            }
+            migrations = {
+                "span_id": "ALTER TABLE events ADD COLUMN span_id TEXT",
+                "parent_span_id": "ALTER TABLE events ADD COLUMN parent_span_id TEXT",
+                "resource_attributes": "ALTER TABLE events ADD COLUMN resource_attributes TEXT",
+            }
+            for column, statement in migrations.items():
+                if column not in existing:
+                    self._conn.execute(statement)
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_events_span_id ON events(span_id)"
+            )
 
     def _apply_ingestion_redaction(self, event: Event) -> Event:
         if not self._redaction.enabled or self._redaction.applied_at != "ingestion":
@@ -148,57 +174,63 @@ class SqliteStore:
 
     def insert(self, event: Event) -> None:
         event = self._apply_ingestion_redaction(event)
-        self._conn.execute(_INSERT_SQL, _event_to_row_params(event))
-        self._conn.commit()
+        with self._lock, self._conn:
+            self._conn.execute(_INSERT_SQL, _event_to_row_params(event))
 
     def insert_many(self, events: List[Event]) -> None:
         events = [self._apply_ingestion_redaction(e) for e in events]
-        self._conn.executemany(_INSERT_SQL, [_event_to_row_params(e) for e in events])
-        self._conn.commit()
+        with self._lock, self._conn:
+            self._conn.executemany(
+                _INSERT_SQL, [_event_to_row_params(e) for e in events]
+            )
 
     def get_by_trace_id(self, trace_id: str) -> List[Event]:
-        rows = self._conn.execute(
-            "SELECT * FROM events WHERE trace_id = ? ORDER BY timestamp ASC",
-            (trace_id,),
-        ).fetchall()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM events WHERE trace_id = ? ORDER BY timestamp ASC",
+                (trace_id,),
+            ).fetchall()
         return [row_to_event(r) for r in rows]
 
     def get_by_service(
         self, service: str, since_iso: Optional[str] = None
     ) -> List[Event]:
-        if since_iso:
-            rows = self._conn.execute(
-                "SELECT * FROM events WHERE service = ? AND timestamp >= ? ORDER BY timestamp ASC",
-                (service, since_iso),
-            ).fetchall()
-        else:
-            rows = self._conn.execute(
-                "SELECT * FROM events WHERE service = ? ORDER BY timestamp ASC",
-                (service,),
-            ).fetchall()
+        with self._lock:
+            if since_iso:
+                rows = self._conn.execute(
+                    "SELECT * FROM events WHERE service = ? AND timestamp >= ? ORDER BY timestamp ASC",
+                    (service, since_iso),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM events WHERE service = ? ORDER BY timestamp ASC",
+                    (service,),
+                ).fetchall()
         return [row_to_event(r) for r in rows]
 
     def get_by_service_window(
         self, service: str, start_iso: str, end_iso: str
     ) -> List[Event]:
-        rows = self._conn.execute(
-            "SELECT * FROM events WHERE service = ? AND timestamp >= ? AND timestamp <= ? "
-            "ORDER BY timestamp ASC",
-            (service, start_iso, end_iso),
-        ).fetchall()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM events WHERE service = ? AND timestamp >= ? AND timestamp <= ? "
+                "ORDER BY timestamp ASC",
+                (service, start_iso, end_iso),
+            ).fetchall()
         return [row_to_event(r) for r in rows]
 
     def get_services(self) -> List[Dict[str, Any]]:
-        rows = self._conn.execute(
-            """SELECT
-                 service,
-                 COUNT(*) as event_count,
-                 MAX(timestamp) as last_seen,
-                 SUM(CASE WHEN severity IN ('error', 'critical') THEN 1 ELSE 0 END) as error_count
-               FROM events
-               GROUP BY service
-               ORDER BY last_seen DESC"""
-        ).fetchall()
+        with self._lock:
+            rows = self._conn.execute(
+                """SELECT
+                     service,
+                     COUNT(*) as event_count,
+                     MAX(timestamp) as last_seen,
+                     SUM(CASE WHEN severity IN ('error', 'critical') THEN 1 ELSE 0 END) as error_count
+                   FROM events
+                   GROUP BY service
+                   ORDER BY last_seen DESC"""
+            ).fetchall()
         return [dict(r) for r in rows]
 
     def record_telemetry_failure(
@@ -209,18 +241,18 @@ class SqliteStore:
         timestamp: Optional[str] = None,
     ) -> None:
         try:
-            self._conn.execute(
-                "INSERT INTO telemetry_failures (id, timestamp, service, operation, reason) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (
-                    str(uuid.uuid4()),
-                    timestamp or datetime.now(timezone.utc).isoformat(),
-                    service,
-                    operation,
-                    reason,
-                ),
-            )
-            self._conn.commit()
+            with self._lock, self._conn:
+                self._conn.execute(
+                    "INSERT INTO telemetry_failures (id, timestamp, service, operation, reason) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (
+                        str(uuid.uuid4()),
+                        timestamp or datetime.now(timezone.utc).isoformat(),
+                        service,
+                        operation,
+                        reason,
+                    ),
+                )
         except Exception:
             pass
 
@@ -234,9 +266,10 @@ class SqliteStore:
             service, since_iso, until_iso
         )
         where = " WHERE " + " AND ".join(conditions) if conditions else ""
-        row = self._conn.execute(
-            f"SELECT COUNT(*) as c FROM telemetry_failures{where}", params
-        ).fetchone()
+        with self._lock:
+            row = self._conn.execute(
+                f"SELECT COUNT(*) as c FROM telemetry_failures{where}", params
+            ).fetchone()
         return row["c"]
 
     def get_telemetry_failures(
@@ -250,10 +283,11 @@ class SqliteStore:
             service, since_iso, until_iso
         )
         where = " WHERE " + " AND ".join(conditions) if conditions else ""
-        rows = self._conn.execute(
-            f"SELECT * FROM telemetry_failures{where} ORDER BY timestamp DESC LIMIT ?",
-            (*params, limit),
-        ).fetchall()
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM telemetry_failures{where} ORDER BY timestamp DESC LIMIT ?",
+                (*params, limit),
+            ).fetchall()
         return [dict(r) for r in rows]
 
     def _build_telemetry_failure_filter(
@@ -276,7 +310,8 @@ class SqliteStore:
         return conditions, params
 
     def close(self) -> None:
-        self._conn.close()
+        with self._lock:
+            self._conn.close()
 
 
 @dataclass

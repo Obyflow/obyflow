@@ -24,11 +24,11 @@ Severity = Literal["debug", "info", "warn", "error", "critical"]
 class EmbeddingAttributes(BaseModel):
     model_config = ConfigDict(extra="allow")
     model: str
-    input_tokens: Optional[int] = None
-    dimensions: Optional[int] = None
+    input_tokens: Optional[int] = Field(default=None, ge=0)
+    dimensions: Optional[int] = Field(default=None, gt=0)
     provider: str
-    latency_ms: Optional[float] = None
-    batch_size: Optional[int] = None
+    latency_ms: Optional[float] = Field(default=None, ge=0)
+    batch_size: Optional[int] = Field(default=None, gt=0)
 
 
 class VectorOpAttributes(BaseModel):
@@ -38,11 +38,11 @@ class VectorOpAttributes(BaseModel):
         "pinecone", "qdrant", "weaviate", "chroma", "pgvector", "milvus", "custom"
     ]
     collection: Optional[str] = None
-    top_k: Optional[int] = None
+    top_k: Optional[int] = Field(default=None, gt=0)
     filter: Optional[Dict[str, Any]] = None
-    result_count: Optional[int] = None
+    result_count: Optional[int] = Field(default=None, ge=0)
     similarity_scores: Optional[List[float]] = None
-    latency_ms: Optional[float] = None
+    latency_ms: Optional[float] = Field(default=None, ge=0)
 
 
 class ChainAttributes(BaseModel):
@@ -69,9 +69,9 @@ class LlmCallAttributes(BaseModel):
     model_config = ConfigDict(extra="allow")
     model: str
     provider: str
-    prompt_tokens: Optional[int] = None
-    completion_tokens: Optional[int] = None
-    latency_ms: Optional[float] = None
+    prompt_tokens: Optional[int] = Field(default=None, ge=0)
+    completion_tokens: Optional[int] = Field(default=None, ge=0)
+    latency_ms: Optional[float] = Field(default=None, ge=0)
     stop_reason: Optional[str] = None
 
 

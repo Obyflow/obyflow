@@ -14,6 +14,11 @@ export interface CorrelatedTrace {
   deployment_ids: string[];
   window: TimeWindow;
   events: Event[];
+  /**
+   * Events without a trace id that the same services recorded around this trace. They may or may
+   * not belong to it, so they are not in `events` or in anything derived from `events`.
+   */
+  nearby_context: Event[];
   logs: Event[];
   metrics: Event[];
   errors: Event[];
@@ -72,6 +77,7 @@ export function correlateTrace(
       deployment_ids: [],
       window: { start: now, end: now },
       events: [],
+      nearby_context: [],
       logs: [],
       metrics: [],
       errors: [],
@@ -99,26 +105,24 @@ export function correlateTrace(
     (e) => e.span_id && (e.parent_span_id || directEvents.some((o) => o.parent_span_id === e.span_id)),
   );
 
-  const merged = new Map<string, Event>();
-  for (const event of directEvents) {
-    merged.set(event.id, event);
-  }
+  const byTimestamp = (a: Event, b: Event) =>
+    new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime();
 
+  const nearbyContext: Event[] = [];
   if (!hasSpanHierarchy) {
     for (const service of services) {
       const rows = store.getByServiceWindow(service, window.start, window.end);
       for (const row of rows) {
+        // An event with another trace id belongs to a different request.
+        if (row.trace_id) continue;
         const event = rowToEvent(row);
-        if (isWithinWindow(event.timestamp, window)) {
-          merged.set(event.id, event);
-        }
+        if (isWithinWindow(event.timestamp, window)) nearbyContext.push(event);
       }
     }
   }
+  nearbyContext.sort(byTimestamp);
 
-  const events = Array.from(merged.values()).sort(
-    (a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime(),
-  );
+  const events = [...directEvents].sort(byTimestamp);
 
   const byType = (type: Event["type"]) => events.filter((e) => e.type === type);
 
@@ -128,6 +132,7 @@ export function correlateTrace(
     deployment_ids: deploymentIds,
     window,
     events,
+    nearby_context: nearbyContext,
     logs: byType("log"),
     metrics: byType("metric"),
     errors: events.filter((e) => e.severity === "error" || e.severity === "critical"),

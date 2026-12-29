@@ -1,6 +1,6 @@
 import { Command, InvalidArgumentError } from "commander";
 import { createHash } from "node:crypto";
-import { writeFileSync } from "node:fs";
+import { statSync, writeFileSync } from "node:fs";
 import chalk from "chalk";
 import { rowToEvent } from "@obyflow/core";
 import type { Event, EventRow } from "@obyflow/core";
@@ -135,6 +135,15 @@ function toOtlp(events: Event[]): unknown {
   };
 }
 
+function isSourceDatabase(db: string, out: string): boolean {
+  if (db === ":memory:") return false;
+  // stat follows symlinks, and comparing device/inode also catches hard links.
+  const source = statSync(db, { bigint: true, throwIfNoEntry: false });
+  if (source === undefined) return false; // Preserve openExistingStore's missing database error.
+  const destination = statSync(out, { bigint: true, throwIfNoEntry: false });
+  return destination !== undefined && source.dev === destination.dev && source.ino === destination.ino;
+}
+
 export function registerExportCommand(program: Command): void {
   program
     .command("export")
@@ -146,8 +155,11 @@ export function registerExportCommand(program: Command): void {
     .option("--until <window>", "upper bound time window, e.g. 1h", parseTimeWindowOption)
     .option("--limit <n>", "max number of events to export", parseLimit)
     .option("--format <format>", "json | csv | otlp", parseFormat, "json")
-    .option("--out <file>", "write output to a file instead of stdout")
+    .option("--out <file>", "write output to a file instead of stdout (not the source database)")
     .action((options: ExportCommandOptions) => {
+      if (options.out && isSourceDatabase(options.db, options.out)) {
+        program.error("Export output file is the source database. Choose a different --out path.");
+      }
       const store = openExistingStore(program, options.db);
       try {
         const rows: EventRow[] = store.exportEvents({

@@ -246,6 +246,29 @@ describe("shouldRecordIncident", () => {
     });
     expect(shouldRecordIncident(evidence)).toBe(true);
   });
+
+  it("ignores a first-seen value but counts a real change", () => {
+    const withCommit = (from: string | null) =>
+      makeEvidence({
+        what_changed: [
+          {
+            type: "commit",
+            service: "checkout-service",
+            from_deployment_id: null,
+            to_deployment_id: "abc123",
+            from_value: from,
+            to_value: "abc123",
+            detected_at: "2026-01-01T00:00:00.000Z",
+            ms_before_incident_window: 0,
+            correlated_anomaly_count: 0,
+            relevance_score: 2,
+            reason: "commit",
+          },
+        ],
+      });
+    expect(shouldRecordIncident(withCommit(null))).toBe(false);
+    expect(shouldRecordIncident(withCommit("def456"))).toBe(true);
+  });
 });
 
 describe("fingerprintToTokens", () => {
