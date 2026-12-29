@@ -2,6 +2,7 @@ import argparse
 import json
 import re
 import sqlite3
+from collections import Counter
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -23,6 +24,7 @@ from .latency import compute_latency
 from .redaction import redact_event
 
 MAX_TRACE_EVENTS = 200
+MAX_SEVERITY_SCAN = 500
 
 _SINCE_PATTERN = r"^\d+(m|h|d)$"
 _UNITS = {"m": "minutes", "h": "hours", "d": "days"}
@@ -64,38 +66,13 @@ def _error_rows(
         conditions.append("service = ?")
         params.append(service)
     if since_iso:
-        conditions.append("timestamp >= ?")
+        conditions.append("julianday(timestamp) >= julianday(?)")
         params.append(since_iso)
     where = " AND ".join(conditions)
     return conn.execute(
-        f"SELECT * FROM events WHERE {where} ORDER BY timestamp DESC LIMIT ?",
+        f"SELECT * FROM events WHERE {where} ORDER BY julianday(timestamp) DESC, rowid DESC LIMIT ?",
         (*params, limit),
     ).fetchall()
-
-
-def _most_severe_trace(
-    conn: sqlite3.Connection, service: Optional[str], since_iso: str  # noqa: FA100
-) -> Optional[str]:  # noqa: FA100
-    # Count all errors; match Node's tie-break by newest matching error, then trace ID.
-    conditions = [
-        "severity IN ('error', 'critical')",
-        "trace_id IS NOT NULL",
-        "trace_id <> ''",
-        "timestamp >= ?",
-    ]
-    params = [since_iso]
-    # Unary + disables the service/trace indexes for these expressions, so SQLite
-    # can use the timestamp range index rather than scan historical traces.
-    if service:
-        conditions.append("+service = ?")
-        params.append(service)
-    where = " AND ".join(conditions)
-    row = conn.execute(
-        f"SELECT trace_id FROM events WHERE {where} GROUP BY +trace_id "
-        "ORDER BY COUNT(*) DESC, MAX(timestamp) DESC, trace_id ASC LIMIT 1",
-        params,
-    ).fetchone()
-    return row["trace_id"] if row else None
 
 
 def create_mcp_server(db_path: str = "obyflow.db") -> MCPServer:
@@ -146,12 +123,14 @@ def create_mcp_server(db_path: str = "obyflow.db") -> MCPServer:
                 since_iso = _since_iso(since)
                 if not since_iso:
                     raise ToolError("Provide trace_id or since.")
-                target = _most_severe_trace(conn, service, since_iso)
-                if target is None:
+                errors = _error_rows(conn, service, since_iso, MAX_SEVERITY_SCAN)
+                counts = Counter(row["trace_id"] for row in errors if row["trace_id"])
+                if not counts:
                     raise ToolError(f"No error events found in the last {since}.")
+                target = counts.most_common(1)[0][0]
 
             rows = conn.execute(
-                "SELECT * FROM events WHERE trace_id = ? ORDER BY timestamp ASC", (target,)
+                "SELECT * FROM events WHERE trace_id = ? ORDER BY julianday(timestamp) ASC, rowid ASC", (target,)
             ).fetchall()
             if not rows:
                 raise ToolError(f"Trace not found: {target}")
@@ -180,7 +159,7 @@ def create_mcp_server(db_path: str = "obyflow.db") -> MCPServer:
             params.append(service)
         since_iso = _since_iso(since)
         if since_iso:
-            conditions.append("timestamp >= ?")
+            conditions.append("julianday(timestamp) >= julianday(?)")
             params.append(since_iso)
         where = " AND ".join(conditions)
         with closing(connect()) as conn:

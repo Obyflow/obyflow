@@ -16,6 +16,11 @@ from .events import Event, validate_event
 from .redaction import DEFAULT_REDACTION_CONFIG, RedactionConfig, redact_event
 from .resource_attributes import ResourceAttributesInput
 
+# Stored timestamps mix formats: Node writes millisecond "Z" strings, this SDK
+# writes isoformat() strings (microseconds, "+00:00", other offsets accepted).
+# Text comparison orders those wrongly (".123456+00:00" < ".123Z"), so timestamp
+# filters/orderings compare julianday() instants (millisecond resolution, with
+# rowid breaking ties), matching the Node store and its prune cutoff.
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS events (
   id            TEXT PRIMARY KEY,
@@ -41,6 +46,7 @@ CREATE INDEX IF NOT EXISTS idx_events_service    ON events(service);
 CREATE INDEX IF NOT EXISTS idx_events_timestamp  ON events(timestamp);
 CREATE INDEX IF NOT EXISTS idx_events_deployment ON events(deployment_id);
 CREATE INDEX IF NOT EXISTS idx_events_type       ON events(type);
+CREATE INDEX IF NOT EXISTS idx_events_timestamp_instant ON events(julianday(timestamp));
 
 CREATE TABLE IF NOT EXISTS telemetry_failures (
   id         TEXT PRIMARY KEY,
@@ -52,6 +58,7 @@ CREATE TABLE IF NOT EXISTS telemetry_failures (
 
 CREATE INDEX IF NOT EXISTS idx_telemetry_failures_timestamp ON telemetry_failures(timestamp);
 CREATE INDEX IF NOT EXISTS idx_telemetry_failures_service   ON telemetry_failures(service);
+CREATE INDEX IF NOT EXISTS idx_telemetry_failures_timestamp_instant ON telemetry_failures(julianday(timestamp));
 """
 
 _INSERT_SQL = """
@@ -158,7 +165,7 @@ class SqliteStore:
 
     def get_by_trace_id(self, trace_id: str) -> List[Event]:
         rows = self._conn.execute(
-            "SELECT * FROM events WHERE trace_id = ? ORDER BY timestamp ASC",
+            "SELECT * FROM events WHERE trace_id = ? ORDER BY julianday(timestamp) ASC, rowid ASC",
             (trace_id,),
         ).fetchall()
         return [row_to_event(r) for r in rows]
@@ -168,12 +175,13 @@ class SqliteStore:
     ) -> List[Event]:
         if since_iso:
             rows = self._conn.execute(
-                "SELECT * FROM events WHERE service = ? AND timestamp >= ? ORDER BY timestamp ASC",
+                "SELECT * FROM events WHERE service = ? AND julianday(timestamp) >= julianday(?) "
+                "ORDER BY julianday(timestamp) ASC, rowid ASC",
                 (service, since_iso),
             ).fetchall()
         else:
             rows = self._conn.execute(
-                "SELECT * FROM events WHERE service = ? ORDER BY timestamp ASC",
+                "SELECT * FROM events WHERE service = ? ORDER BY julianday(timestamp) ASC, rowid ASC",
                 (service,),
             ).fetchall()
         return [row_to_event(r) for r in rows]
@@ -182,8 +190,9 @@ class SqliteStore:
         self, service: str, start_iso: str, end_iso: str
     ) -> List[Event]:
         rows = self._conn.execute(
-            "SELECT * FROM events WHERE service = ? AND timestamp >= ? AND timestamp <= ? "
-            "ORDER BY timestamp ASC",
+            "SELECT * FROM events WHERE service = ? AND julianday(timestamp) >= julianday(?) "
+            "AND julianday(timestamp) <= julianday(?) "
+            "ORDER BY julianday(timestamp) ASC, rowid ASC",
             (service, start_iso, end_iso),
         ).fetchall()
         return [row_to_event(r) for r in rows]
@@ -193,11 +202,14 @@ class SqliteStore:
             """SELECT
                  service,
                  COUNT(*) as event_count,
-                 MAX(timestamp) as last_seen,
+                 (SELECT timestamp FROM events AS latest
+                   WHERE latest.service = events.service
+                   ORDER BY julianday(latest.timestamp) DESC, latest.rowid DESC
+                   LIMIT 1) as last_seen,
                  SUM(CASE WHEN severity IN ('error', 'critical') THEN 1 ELSE 0 END) as error_count
                FROM events
                GROUP BY service
-               ORDER BY last_seen DESC"""
+               ORDER BY julianday(last_seen) DESC"""
         ).fetchall()
         return [dict(r) for r in rows]
 
@@ -251,7 +263,8 @@ class SqliteStore:
         )
         where = " WHERE " + " AND ".join(conditions) if conditions else ""
         rows = self._conn.execute(
-            f"SELECT * FROM telemetry_failures{where} ORDER BY timestamp DESC LIMIT ?",
+            f"SELECT * FROM telemetry_failures{where} "
+            "ORDER BY julianday(timestamp) DESC, rowid DESC LIMIT ?",
             (*params, limit),
         ).fetchall()
         return [dict(r) for r in rows]
@@ -268,10 +281,10 @@ class SqliteStore:
             conditions.append("service = ?")
             params.append(service)
         if since_iso:
-            conditions.append("timestamp >= ?")
+            conditions.append("julianday(timestamp) >= julianday(?)")
             params.append(since_iso)
         if until_iso:
-            conditions.append("timestamp <= ?")
+            conditions.append("julianday(timestamp) <= julianday(?)")
             params.append(until_iso)
         return conditions, params
 

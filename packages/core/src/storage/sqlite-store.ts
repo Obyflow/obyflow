@@ -15,9 +15,16 @@ CREATE TABLE IF NOT EXISTS telemetry_failures (
 );
 
 CREATE INDEX IF NOT EXISTS idx_telemetry_failures_timestamp ON telemetry_failures(timestamp);
+CREATE INDEX IF NOT EXISTS idx_telemetry_failures_timestamp_instant ON telemetry_failures(julianday(timestamp));
 CREATE INDEX IF NOT EXISTS idx_telemetry_failures_service   ON telemetry_failures(service);
 `;
 
+// Stored timestamps mix formats: Node writes millisecond "Z" strings, the Python
+// SDK writes isoformat() strings (microseconds, "+00:00", other offsets accepted).
+// Text comparison orders those wrongly (".123456+00:00" < ".123Z"), so every
+// timestamp filter/ordering below compares julianday() instants instead, matching
+// the prune cutoff. SQLite time functions resolve to milliseconds, so sub-ms
+// differences tie and fall back to rowid (insertion) order.
 // The CLI cutoff has millisecond precision. Truncate extra fractional digits on both
 // sides (rather than letting SQLite round them), and compare absolute times so UTC Z
 // and +00:00 agree. A finer-grained caller cutoff retains rows within its millisecond.
@@ -198,6 +205,7 @@ CREATE INDEX IF NOT EXISTS idx_events_service    ON events(service);
 CREATE INDEX IF NOT EXISTS idx_events_timestamp  ON events(timestamp);
 CREATE INDEX IF NOT EXISTS idx_events_deployment ON events(deployment_id);
 CREATE INDEX IF NOT EXISTS idx_events_type       ON events(type);
+CREATE INDEX IF NOT EXISTS idx_events_timestamp_instant ON events(julianday(timestamp));
 `;
 
 const SPAN_COLUMNS: Array<{ name: string; ddl: string }> = [
@@ -381,7 +389,7 @@ export class SqliteStore {
     const limit = filter.limit ?? 20;
     return this.db
       .prepare(
-        `SELECT * FROM telemetry_failures ${where} ORDER BY timestamp DESC LIMIT ?`,
+        `SELECT * FROM telemetry_failures ${where} ORDER BY julianday(timestamp) DESC, rowid DESC LIMIT ?`,
       )
       .all(...params, limit) as TelemetryFailureRow[];
   }
@@ -396,11 +404,11 @@ export class SqliteStore {
       params.push(filter.service);
     }
     if (filter.sinceIso) {
-      conditions.push("timestamp >= ?");
+      conditions.push("julianday(timestamp) >= julianday(?)");
       params.push(filter.sinceIso);
     }
     if (filter.untilIso) {
-      conditions.push("timestamp <= ?");
+      conditions.push("julianday(timestamp) <= julianday(?)");
       params.push(filter.untilIso);
     }
     return { conditions, params };
@@ -408,7 +416,7 @@ export class SqliteStore {
 
   getByTraceId(traceId: string): EventRow[] {
     return this.db
-      .prepare(`SELECT * FROM events WHERE trace_id = ? ORDER BY timestamp ASC`)
+      .prepare(`SELECT * FROM events WHERE trace_id = ? ORDER BY julianday(timestamp) ASC, rowid ASC`)
       .all(traceId) as EventRow[];
   }
 
@@ -420,7 +428,7 @@ export class SqliteStore {
 
   getByParentSpanId(parentSpanId: string): EventRow[] {
     return this.db
-      .prepare(`SELECT * FROM events WHERE parent_span_id = ? ORDER BY timestamp ASC`)
+      .prepare(`SELECT * FROM events WHERE parent_span_id = ? ORDER BY julianday(timestamp) ASC, rowid ASC`)
       .all(parentSpanId) as EventRow[];
   }
 
@@ -428,19 +436,19 @@ export class SqliteStore {
     if (sinceIso) {
       return this.db
         .prepare(
-          `SELECT * FROM events WHERE service = ? AND timestamp >= ? ORDER BY timestamp ASC`,
+          `SELECT * FROM events WHERE service = ? AND julianday(timestamp) >= julianday(?) ORDER BY julianday(timestamp) ASC, rowid ASC`,
         )
         .all(service, sinceIso) as EventRow[];
     }
     return this.db
-      .prepare(`SELECT * FROM events WHERE service = ? ORDER BY timestamp ASC`)
+      .prepare(`SELECT * FROM events WHERE service = ? ORDER BY julianday(timestamp) ASC, rowid ASC`)
       .all(service) as EventRow[];
   }
 
   getByServiceWindow(service: string, startIso: string, endIso: string): EventRow[] {
     return this.db
       .prepare(
-        `SELECT * FROM events WHERE service = ? AND timestamp >= ? AND timestamp <= ? ORDER BY timestamp ASC`,
+        `SELECT * FROM events WHERE service = ? AND julianday(timestamp) >= julianday(?) AND julianday(timestamp) <= julianday(?) ORDER BY julianday(timestamp) ASC, rowid ASC`,
       )
       .all(service, startIso, endIso) as EventRow[];
   }
@@ -463,7 +471,7 @@ export class SqliteStore {
       params.push(filter.service);
     }
     if (filter.sinceIso) {
-      conditions.push("timestamp >= ?");
+      conditions.push("julianday(timestamp) >= julianday(?)");
       params.push(filter.sinceIso);
     }
 
@@ -472,7 +480,7 @@ export class SqliteStore {
 
     return this.db
       .prepare(
-        `SELECT * FROM events ${where} ORDER BY timestamp DESC LIMIT ?`,
+        `SELECT * FROM events ${where} ORDER BY julianday(timestamp) DESC, rowid DESC LIMIT ?`,
       )
       .all(...params, limit) as EventRow[];
   }
@@ -490,7 +498,7 @@ export class SqliteStore {
       params.push(filter.service);
     }
     if (filter.sinceIso) {
-      conditions.push("timestamp >= ?");
+      conditions.push("julianday(timestamp) >= julianday(?)");
       params.push(filter.sinceIso);
     }
 
@@ -498,33 +506,8 @@ export class SqliteStore {
     const limit = filter.limit ?? 50;
 
     return this.db
-      .prepare(`SELECT * FROM events ${where} ORDER BY timestamp DESC LIMIT ?`)
+      .prepare(`SELECT * FROM events ${where} ORDER BY julianday(timestamp) DESC, rowid DESC LIMIT ?`)
       .all(...params, limit) as EventRow[];
-  }
-
-  /** Count all errors in the window; prefer the newest error, then trace ID, on ties. */
-  getMostSevereTraceInWindow(sinceIso: string, service?: string): string | null {
-    const conditions = [
-      "severity IN ('error', 'critical')",
-      "trace_id IS NOT NULL",
-      "trace_id <> ''",
-      "timestamp >= ?",
-    ];
-    const params: string[] = [sinceIso];
-    // Unary + disables the service/trace indexes for these expressions, so SQLite
-    // can use the timestamp range index rather than scan historical traces.
-    if (service) {
-      conditions.push("+service = ?");
-      params.push(service);
-    }
-
-    const row = this.db.prepare(
-      `SELECT trace_id FROM events WHERE ${conditions.join(" AND ")}
-       GROUP BY +trace_id
-       ORDER BY COUNT(*) DESC, MAX(timestamp) DESC, trace_id ASC
-       LIMIT 1`,
-    ).get(...params) as { trace_id: string } | undefined;
-    return row?.trace_id ?? null;
   }
 
   getServices(): ServiceSummary[] {
@@ -533,11 +516,14 @@ export class SqliteStore {
         `SELECT
            service,
            COUNT(*) as event_count,
-           MAX(timestamp) as last_seen,
+           (SELECT timestamp FROM events AS latest
+             WHERE latest.service = events.service
+             ORDER BY julianday(latest.timestamp) DESC, latest.rowid DESC
+             LIMIT 1) as last_seen,
            SUM(CASE WHEN severity IN ('error', 'critical') THEN 1 ELSE 0 END) as error_count
          FROM events
          GROUP BY service
-         ORDER BY last_seen DESC`,
+         ORDER BY julianday(last_seen) DESC`,
       )
       .all() as ServiceSummary[];
   }
@@ -563,18 +549,18 @@ export class SqliteStore {
       params.push(filter.service);
     }
     if (filter.sinceIso) {
-      conditions.push("timestamp >= ?");
+      conditions.push("julianday(timestamp) >= julianday(?)");
       params.push(filter.sinceIso);
     }
     if (filter.untilIso) {
-      conditions.push("timestamp <= ?");
+      conditions.push("julianday(timestamp) <= julianday(?)");
       params.push(filter.untilIso);
     }
 
     const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
     const limitSql = filter.limit ? " LIMIT ?" : "";
     const stmt = this.db.prepare(
-      `SELECT * FROM events ${where} ORDER BY timestamp ASC${limitSql}`,
+      `SELECT * FROM events ${where} ORDER BY julianday(timestamp) ASC, rowid ASC${limitSql}`,
     );
     if (filter.limit) params.push(filter.limit);
     return { stmt, params };
@@ -635,10 +621,12 @@ export class SqliteStore {
   }
 
   oldestTimestamp(): string | null {
-    const row = this.db.prepare(`SELECT MIN(timestamp) as t FROM events`).get() as {
-      t: string | null;
-    };
-    return row.t;
+    const row = this.db
+      .prepare(
+        `SELECT timestamp as t FROM events ORDER BY julianday(timestamp) ASC, rowid ASC LIMIT 1`,
+      )
+      .get() as { t: string } | undefined;
+    return row?.t ?? null;
   }
 
   recordIncident(input: RecordIncidentInput): void {
