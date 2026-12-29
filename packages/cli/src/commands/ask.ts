@@ -101,6 +101,7 @@ export function registerAskCommand(program: Command): void {
               title: "Answer",
               traceId,
               evidenceObject: result.evidence,
+              nearbyContext: result.trace.nearby_context,
               confidence: result.confidence,
               llmResult,
               llmNote: null,

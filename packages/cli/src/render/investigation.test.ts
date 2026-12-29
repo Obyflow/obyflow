@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { renderInvestigationReport } from "./investigation.js";
-import type { EvidenceObject, ConfidenceAssessment } from "@obyflow/core";
+import type { Event, EvidenceObject, ConfidenceAssessment } from "@obyflow/core";
 
 function makeEvidenceObject(overrides: Partial<EvidenceObject> = {}): EvidenceObject {
   return {
@@ -327,5 +327,38 @@ describe("renderInvestigationReport", () => {
       llmNote: null,
     });
     expect(report).toContain("more incident(s)");
+  });
+
+  it("lists nearby context apart from the evidence, and only when there is any", () => {
+    const input = {
+      title: "Investigation",
+      traceId: "t1",
+      evidenceObject: makeEvidenceObject(),
+      confidence: makeConfidence(),
+      llmResult: null,
+      llmNote: null,
+    };
+    expect(renderInvestigationReport(input)).not.toContain("Nearby Context");
+
+    const nearbyContext: Event[] = Array.from({ length: 12 }, (_, i) => ({
+      id: `log-${i}`,
+      type: "log",
+      trace_id: null,
+      request_id: null,
+      service: "search-service",
+      host: null,
+      container: null,
+      deployment_id: null,
+      timestamp: new Date().toISOString(),
+      duration_ms: null,
+      attributes: { message: "cache refreshed" },
+      severity: i === 11 ? "error" : null,
+    }));
+    const report = renderInvestigationReport({ ...input, nearbyContext });
+    const section = report.slice(report.indexOf("Nearby Context"));
+    expect(section).toContain("not part of this trace");
+    expect(section).toContain("log-11");
+    expect(section).toContain("2 more event(s)");
+    expect(report).toContain("(no evidence collected)");
   });
 });

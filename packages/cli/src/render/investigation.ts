@@ -1,5 +1,6 @@
 import chalk from "chalk";
 import type {
+  Event,
   EvidenceObject,
   ConfidenceAssessment,
   RetrievalDiagnosis,
@@ -11,7 +12,7 @@ import type {
   GitEnrichedChangeEvent,
   SimilarIncident,
 } from "@obyflow/core";
-import { computeResolutionInsight } from "@obyflow/core";
+import { computeResolutionInsight, selectTraceEvents } from "@obyflow/core";
 import type { LLMInvestigationResult } from "@obyflow/llm-core";
 
 const confidenceColor: Record<string, (s: string) => string> = {
@@ -360,17 +361,42 @@ function renderSimilarHistoricalIncidents(incidents: SimilarIncident[]): string[
   return lines;
 }
 
+const MAX_NEARBY_EVENTS_SHOWN = 10;
+
+function renderNearbyContext(events: Event[]): string[] {
+  if (events.length === 0) return [];
+  const lines: string[] = [];
+  lines.push("");
+  lines.push(chalk.bold.cyan("Nearby Context"));
+  lines.push(
+    chalk.dim("  same service and time, but no trace id: not part of this trace or its evidence"),
+  );
+  for (const event of selectTraceEvents(events, MAX_NEARBY_EVENTS_SHOWN)) {
+    const sev = event.severity ? ` [${event.severity}]` : "";
+    lines.push(
+      `  ${chalk.dim(shortId(event.id))}  ${chalk.bold(event.service)}  ${event.type}${sev}  ${chalk.dim(event.timestamp)}`,
+    );
+  }
+  const remaining = events.length - MAX_NEARBY_EVENTS_SHOWN;
+  if (remaining > 0) {
+    lines.push(chalk.dim(`  … ${remaining} more event(s)`));
+  }
+  return lines;
+}
+
 export interface InvestigationReportInput {
   title: string;
   traceId: string;
   evidenceObject: EvidenceObject;
+  nearbyContext?: Event[];
   confidence: ConfidenceAssessment;
   llmResult: LLMInvestigationResult | null;
   llmNote: string | null;
 }
 
 export function renderInvestigationReport(input: InvestigationReportInput): string {
-  const { title, traceId, evidenceObject, confidence, llmResult, llmNote } = input;
+  const { title, traceId, evidenceObject, nearbyContext = [], confidence, llmResult, llmNote } =
+    input;
   const summary = evidenceObject.summary;
 
   const lines: string[] = [];
@@ -415,6 +441,7 @@ export function renderInvestigationReport(input: InvestigationReportInput): stri
     lines.push(...renderChainStepDiagnosis(evidenceObject.chain_step_diagnosis));
     lines.push(...renderEvidenceGraph(evidenceObject.evidence_graph));
     lines.push(...renderTelemetryHealth(evidenceObject.telemetry_health));
+    lines.push(...renderNearbyContext(nearbyContext));
     lines.push("");
     lines.push(chalk.bold.cyan("Recommendation"));
     lines.push(llmResult.recommendation);
@@ -435,6 +462,7 @@ export function renderInvestigationReport(input: InvestigationReportInput): stri
     lines.push(...renderChainStepDiagnosis(evidenceObject.chain_step_diagnosis));
     lines.push(...renderEvidenceGraph(evidenceObject.evidence_graph));
     lines.push(...renderTelemetryHealth(evidenceObject.telemetry_health));
+    lines.push(...renderNearbyContext(nearbyContext));
 
     if (llmNote) {
       lines.push("");

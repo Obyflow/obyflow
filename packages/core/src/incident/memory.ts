@@ -157,7 +157,10 @@ export function recordIncidentFingerprint(
 
 export function shouldRecordIncident(evidence: EvidenceObject): boolean {
   const hasAnomaly = evidence.anomalies.some((a) => a.is_anomalous);
-  return evidence.summary.error_count > 0 || hasAnomaly || evidence.what_changed.length > 0;
+  // The first value ever seen for a service is not a change from anything, so on its own it
+  // does not make a healthy trace an incident.
+  const hasChange = evidence.what_changed.some((change) => change.from_value !== null);
+  return evidence.summary.error_count > 0 || hasAnomaly || hasChange;
 }
 
 export interface RecordResolutionInput {

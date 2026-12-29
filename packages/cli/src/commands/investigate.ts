@@ -121,6 +121,7 @@ export function registerInvestigateCommand(program: Command): void {
             title: "Investigation",
             traceId,
             evidenceObject: result.evidence,
+            nearbyContext: result.trace.nearby_context,
             confidence: result.confidence,
             llmResult,
             llmNote,
