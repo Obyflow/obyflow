@@ -221,6 +221,21 @@ function migrateSpanColumns(db: DatabaseType): void {
   db.exec("CREATE INDEX IF NOT EXISTS idx_events_parent_span_id ON events(parent_span_id)");
 }
 
+export const MIN_TRACE_ID_PREFIX_LENGTH = 8;
+
+export type TraceIdResolution =
+  | { status: "exact"; traceId: string }
+  | { status: "unique"; traceId: string }
+  | { status: "ambiguous"; matches: string[] }
+  | { status: "not_found" };
+
+export interface ResolveTraceIdOptions {
+  /** Which table to search for trace IDs. Defaults to "events". */
+  scope?: "events" | "incidents";
+  /** Maximum number of matches returned when ambiguous. Defaults to 20. */
+  maxMatches?: number;
+}
+
 export interface EventRow {
   id: string;
   type: string;
@@ -410,6 +425,44 @@ export class SqliteStore {
     return this.db
       .prepare(`SELECT * FROM events WHERE trace_id = ? ORDER BY timestamp ASC`)
       .all(traceId) as EventRow[];
+  }
+
+  /**
+   * Resolves a full trace ID or unique literal prefix (minimum 8 characters).
+   * Exact matches always take priority, even when shorter than 8 characters.
+   */
+  resolveTraceId(
+    prefix: string,
+    options: ResolveTraceIdOptions = {},
+  ): TraceIdResolution {
+    if (!prefix) return { status: "not_found" };
+
+    const table = options.scope === "incidents" ? "incidents" : "events";
+    const exact = this.db
+      .prepare(`SELECT trace_id FROM ${table} WHERE trace_id = ? LIMIT 1`)
+      .get(prefix) as { trace_id: string } | undefined;
+    if (exact) {
+      return { status: "exact", traceId: exact.trace_id };
+    }
+
+    if (prefix.length < MIN_TRACE_ID_PREFIX_LENGTH) {
+      return { status: "not_found" };
+    }
+
+    const maxMatches = options.maxMatches ?? 20;
+    const rows = this.db
+      .prepare(
+        `SELECT DISTINCT trace_id
+         FROM ${table}
+         WHERE trace_id IS NOT NULL AND substr(trace_id, 1, length(?)) = ?
+         ORDER BY trace_id ASC
+         LIMIT ?`,
+      )
+      .all(prefix, prefix, maxMatches) as Array<{ trace_id: string }>;
+
+    if (rows.length === 0) return { status: "not_found" };
+    if (rows.length === 1) return { status: "unique", traceId: rows[0].trace_id };
+    return { status: "ambiguous", matches: rows.map((row) => row.trace_id) };
   }
 
   getBySpanId(spanId: string): EventRow | undefined {

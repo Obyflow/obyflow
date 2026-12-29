@@ -10,6 +10,7 @@ import type { Event } from "@obyflow/core";
 import { openExistingStore } from "../open-store.js";
 import { parseLimit } from "./limit.js";
 import { parseWatch, resolveWatchInterval } from "./watch.js";
+import { resolveCliTraceId } from "./trace-id.js";
 
 interface LogsCommandOptions {
   db: string;
@@ -62,9 +63,16 @@ export function registerLogsCommand(program: Command): void {
         const store = openExistingStore(program, options.db);
         try {
           const sinceIso = parseSince(options.since);
-          const rows = options.trace
+          let resolvedTraceId: string | undefined;
+          if (options.trace) {
+            const resolved = resolveCliTraceId(store, options.trace);
+            if (!resolved) return;
+            resolvedTraceId = resolved;
+          }
+
+          const rows = resolvedTraceId
             ? store
-                .getByTraceId(options.trace)
+                .getByTraceId(resolvedTraceId)
                 .filter(
                   (row) =>
                     row.type === "log" &&
