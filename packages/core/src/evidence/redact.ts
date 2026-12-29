@@ -93,9 +93,13 @@ function isSecretName(name: string, fields: string[]): boolean {
 
 const ASSIGNED_NAME =
   /(?<![A-Za-z0-9_-])([A-Za-z][A-Za-z0-9_-]*)(?:\\{0,8}["'])?[ \t]*(?:=(?![=>])|:(?!:|\/\/))[ \t]*/g;
-const ESCAPED_QUOTED_VALUE = /(\\{1,8}(["']))((?:(?!\\{1,8}\2)[^\r\n])*)(\\{1,8}\2)/y;
+// The closing quote has as many backslashes as the opening one (group 2). Before it, a run of
+// backslashes is read in pairs: twice (group 2 + 1) is a backslash in the value, and one less
+// before a quote is a quote in the value. A run that does not end at a quote is part of the value.
+const ESCAPED_QUOTED_VALUE =
+  /((\\{1,8})["'])(?:(?=\\+["'])(?:\2\\\2\\|\2\\\2["']|(?!\1)\2["'])|\\+(?![\\"'])|[^\\\r\n])*\1/y;
 const QUOTED_VALUE = /(["'])((?:\\.|(?!\1)[^\\\r\n])*)\1/y;
-const UNCLOSED_VALUE = /(["'])[^\s"'][^\r\n]*/y;
+const UNCLOSED_VALUE = /(\\{0,8}["'])(?!["'\s])[^\r\n]+/y;
 const BARE_VALUE = /(?:(?:Basic|Bearer|Digest|Token|ApiKey)[ \t]+)?[^\s&#;,"']+/iy;
 
 function matchAt(pattern: RegExp, text: string, index: number): RegExpExecArray | null {
@@ -129,7 +133,7 @@ function maskValue(
   const escaped = matchAt(ESCAPED_QUOTED_VALUE, text, start);
   if (escaped) {
     return {
-      masked: `${escaped[1]}${REDACTED_PLACEHOLDER}${escaped[4]}`,
+      masked: `${escaped[1]}${REDACTED_PLACEHOLDER}${escaped[1]}`,
       length: escaped[0].length,
     };
   }
@@ -149,15 +153,45 @@ function maskValue(
   return length > 0 ? { masked: REDACTED_PLACEHOLDER, length } : null;
 }
 
+function redactJson(key: string, json: string, fields: string[]): string {
+  try {
+    return JSON.stringify(redactValue(key, JSON.parse(json), fields));
+  } catch {
+    return REDACTED_PLACEHOLDER; // cut off, or not JSON
+  }
+}
+
+/**
+ * A name in plain text is secret only if it ends with a sensitive field, so
+ * `max_tokens=100` stays. A quoted name is a key of an object that was turned
+ * into text, for example in a preview. If its value is a string, list or object,
+ * it is matched like the key of a real object. A bare value is a number or a
+ * boolean, which is kept there too unless the name is secret.
+ */
+function maskAssigned(
+  name: string,
+  text: string,
+  start: number,
+  quotedName: boolean,
+  fields: string[],
+): { masked: string; length: number } | null {
+  if (isSecretName(name, fields)) return maskValue(text, start, quotedName);
+  if (!quotedName || !/["'\\{[]/.test(text[start] ?? "")) return null;
+  if (!keyMatchesField(name, fields)) return null;
+  const found = maskValue(text, start, quotedName);
+  if (!found || (text[start] !== "{" && text[start] !== "[")) return found;
+  const json = text.slice(start, start + found.length);
+  return { masked: redactJson(name, json, fields), length: found.length };
+}
+
 function redactAssignments(value: string, fields: string[]): string {
   const names = new RegExp(ASSIGNED_NAME);
   let result = "";
   let copied = 0;
   let match: RegExpExecArray | null;
   while ((match = names.exec(value))) {
-    if (!isSecretName(match[1]!, fields)) continue;
     const start = names.lastIndex;
-    const found = maskValue(value, start, /["']/.test(match[0]));
+    const found = maskAssigned(match[1]!, value, start, /["']/.test(match[0]), fields);
     if (!found) continue;
     result += value.slice(copied, start) + found.masked;
     copied = start + found.length;

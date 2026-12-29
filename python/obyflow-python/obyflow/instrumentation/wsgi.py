@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import time
 import uuid
+from contextlib import suppress
 from datetime import datetime, timezone
 from typing import Optional
 
 from ..client import SqliteStore
-from ..context import TraceContext, reset_trace_context, set_trace_context
+from ..context import TraceContext, with_trace_context
 from ..events import validate_event
 from ..resource_attributes import ResourceAttributesInput, resolve_resource_attributes
 from ..tracing_headers import (
@@ -27,6 +28,54 @@ def _headers_from_environ(environ: dict) -> dict:
             header_name = key[len("HTTP_"):].replace("_", "-").lower()
             headers[header_name] = value
     return headers
+
+
+class _ResponseIterable:
+    """Close the application response and finish its trace exactly once."""
+
+    def __init__(self, result, context, on_error, finish):
+        self._result = result
+        self._context = context
+        self._on_error = on_error
+        self._finish = finish
+        self._iterator = None
+        self._closed = False
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self._closed:
+            raise StopIteration
+        try:
+            with with_trace_context(self._context):
+                if self._iterator is None:
+                    self._iterator = iter(self._result)
+                return next(self._iterator)
+        except StopIteration:
+            self.close()
+            raise
+        except Exception:
+            self._on_error()
+            # Cleanup must not replace the original streaming exception.
+            with suppress(Exception):
+                self.close()
+            raise
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            with with_trace_context(self._context):
+                close = getattr(self._result, "close", None)
+                if callable(close):
+                    close()
+        except Exception:
+            self._on_error()
+            raise
+        finally:
+            self._finish()
 
 
 class ObyflowWSGIMiddleware:
@@ -62,23 +111,17 @@ class ObyflowWSGIMiddleware:
                 status_code_holder["code"] = None
             return start_response(status, response_headers, exc_info)
 
-        token = set_trace_context(
-            TraceContext(
-                trace_id=trace_id,
-                request_id=request_id,
-                span_id=span_id,
-                parent_span_id=parent_span_id,
-            )
+        context = TraceContext(
+            trace_id=trace_id,
+            request_id=request_id,
+            span_id=span_id,
+            parent_span_id=parent_span_id,
         )
-        try:
-            result = self.app(environ, start_response_wrapper)
-            for chunk in result:
-                yield chunk
-        except Exception:
+
+        def on_error():
             status_code_holder["code"] = 500
-            raise
-        finally:
-            reset_trace_context(token)
+
+        def finish():
             duration_ms = (time.monotonic() - started_at) * 1000
             status_code = status_code_holder["code"] or 0
             if status_code >= 500:
@@ -120,3 +163,12 @@ class ObyflowWSGIMiddleware:
                     service=self.service,
                     reason=str(exc),
                 )
+
+        try:
+            with with_trace_context(context):
+                result = self.app(environ, start_response_wrapper)
+        except Exception:
+            on_error()
+            finish()
+            raise
+        return _ResponseIterable(result, context, on_error, finish)

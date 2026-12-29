@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
@@ -21,11 +22,16 @@ _ASSIGNED_NAME = re.compile(
     r"(?<![A-Za-z0-9_-])([A-Za-z][A-Za-z0-9_-]*)"
     r"(?:\\{0,8}[\"'])?[ \t]*(?:=(?![=>])|:(?!:|//))[ \t]*"
 )
+# The closing quote has as many backslashes as the opening one (group 2). Before it,
+# a run of backslashes is read in pairs: twice (group 2 + 1) is a backslash in the
+# value, and one less before a quote is a quote in the value. A run that does not
+# end at a quote is part of the value.
 _ESCAPED_QUOTED_VALUE = re.compile(
-    r"(\\{1,8}([\"']))((?:(?!\\{1,8}\2)[^\r\n])*)(\\{1,8}\2)"
+    r"((\\{1,8})[\"'])(?:(?=\\+[\"'])"
+    r"(?:\2\\\2\\|\2\\\2[\"']|(?!\1)\2[\"'])|\\+(?![\\\"'])|[^\\\r\n])*\1"
 )
 _QUOTED_VALUE = re.compile(r"([\"'])((?:\\.|(?!\1)[^\\\r\n])*)\1")
-_UNCLOSED_VALUE = re.compile(r"([\"'])[^\s\"'][^\r\n]*")
+_UNCLOSED_VALUE = re.compile(r"(\\{0,8}[\"'])(?![\"'\s])[^\r\n]+")
 _BARE_VALUE = re.compile(
     r"(?:(?:Basic|Bearer|Digest|Token|ApiKey)[ \t]+)?[^\s&#;,\"']+", re.IGNORECASE
 )
@@ -158,7 +164,7 @@ def _mask_value(text: str, start: int, quoted_name: bool) -> Optional[Tuple[str,
         return REDACTED_PLACEHOLDER, _bracketed_end(text, start)
     escaped = _ESCAPED_QUOTED_VALUE.match(text, start)
     if escaped:
-        return f"{escaped[1]}{REDACTED_PLACEHOLDER}{escaped[4]}", escaped.end()
+        return f"{escaped[1]}{REDACTED_PLACEHOLDER}{escaped[1]}", escaped.end()
     quoted = _QUOTED_VALUE.match(text, start)
     if quoted:
         if not quoted[2]:
@@ -174,15 +180,45 @@ def _mask_value(text: str, start: int, quoted_name: bool) -> Optional[Tuple[str,
     return (REDACTED_PLACEHOLDER, start + length) if length else None
 
 
+def _redact_json(key: str, text: str, fields: List[str]) -> str:
+    try:
+        redacted = _redact_value(key, json.loads(text), fields)
+    except (ValueError, RecursionError):
+        return REDACTED_PLACEHOLDER  # cut off, or not JSON
+    return json.dumps(redacted, ensure_ascii=False, separators=(",", ":"))
+
+
+def _mask_assigned(
+    name: str, text: str, start: int, quoted_name: bool, fields: List[str]
+) -> Optional[Tuple[str, int]]:
+    """Mask the value at ``start`` if ``name`` is sensitive.
+
+    A name in plain text is secret only if it ends with a sensitive field, so
+    ``max_tokens=100`` stays. A quoted name is a key of an object that was turned
+    into text, for example in a preview. If its value is a string, list or object,
+    it is matched like the key of a real object. A bare value is a number or a
+    boolean, which is kept there too unless the name is secret.
+    """
+    if _is_secret_name(name, fields):
+        return _mask_value(text, start, quoted_name)
+    if not quoted_name or not text.startswith(('"', "'", "\\", "{", "["), start):
+        return None
+    if not _key_matches_field(name, fields):
+        return None
+    found = _mask_value(text, start, quoted_name)
+    if found is None or not text.startswith(("{", "["), start):
+        return found
+    return _redact_json(name, text[start : found[1]], fields), found[1]
+
+
 def _redact_assignments(value: str, fields: List[str]) -> str:
     parts: List[str] = []
     copied = 0
     position = 0
     while match := _ASSIGNED_NAME.search(value, position):
         position = match.end()
-        if not _is_secret_name(match[1], fields):
-            continue
-        found = _mask_value(value, position, '"' in match[0] or "'" in match[0])
+        quoted_name = '"' in match[0] or "'" in match[0]
+        found = _mask_assigned(match[1], value, position, quoted_name, fields)
         if found is None:
             continue
         parts.extend((value[copied:position], found[0]))
