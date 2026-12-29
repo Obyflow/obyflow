@@ -218,7 +218,11 @@ export function createLangChainCallbackHandler(
 ): LangChainCallbackHandlerMethods {
   const frameworkFor = (node?: string | null) => options.framework ?? (node ? "langgraph" : "langchain");
   const tracker = new RunTracker(ctx.getTraceId);
-  const excluded = new Set(options.excludeLlmProviders?.map((provider) => provider.toLowerCase()));
+  const normalizeProvider = (provider: string) => {
+    const lower = provider.toLowerCase();
+    return lower === "google_genai" ? "gemini" : lower;
+  };
+  const excluded = new Set(options.excludeLlmProviders?.map(normalizeProvider));
 
   return {
     name: "ObyflowCallbackHandler",
@@ -371,7 +375,7 @@ export function createLangChainCallbackHandler(
       const ended = tracker.end(runId);
       const { promptTokens, completionTokens, stopReason } = extractLlmResult(output);
       const meta = ended?.run.meta as { model?: string; provider?: string } | undefined;
-      if (meta?.provider && excluded.has(meta.provider.toLowerCase())) return;
+      if (meta?.provider && excluded.has(normalizeProvider(meta.provider))) return;
       emitLlmCallEvent(ctx, {
         runId,
         traceId: ended?.run.traceId,
@@ -388,7 +392,7 @@ export function createLangChainCallbackHandler(
     handleLLMError(err, runId, parentRunId) {
       const ended = tracker.end(runId);
       const meta = ended?.run.meta as { model?: string; provider?: string } | undefined;
-      if (meta?.provider && excluded.has(meta.provider.toLowerCase())) return;
+      if (meta?.provider && excluded.has(normalizeProvider(meta.provider))) return;
       emitLlmCallEvent(ctx, {
         runId,
         traceId: ended?.run.traceId,

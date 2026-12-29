@@ -201,7 +201,9 @@ function redactAssignments(value: string, fields: string[]): string {
 }
 
 function redactText(value: string, fields: string[]): string {
-  const masked = value
+  const cardsMasked = value.replace(/(?<![\d-])(?:\d[ -]?){12,18}\d(?![\d-])/g,
+    (candidate) => looksLikeCreditCard(candidate) ? REDACTED_PLACEHOLDER : candidate);
+  const masked = cardsMasked
     .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{10,}/gi, REDACTED_PLACEHOLDER)
     .replace(
       /((?:https?|wss?):\/\/)[^\s/?#"]+@/gi,

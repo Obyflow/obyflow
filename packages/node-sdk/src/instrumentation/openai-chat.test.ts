@@ -114,3 +114,14 @@ it("captures only opt-in text and redacts joined streaming content", async () =>
   expect(rows[1].attributes).not.toContain("secret456");
   store.close();
 });
+
+it("leaves non-streaming Anthropic TTFT unset", async () => {
+  const { instrumentAnthropic } = await import("./openai-chat.js");
+  const store = new SqliteStore(":memory:");
+  const sdk = instrumentAnthropic({ messages: { create: async () => ({
+    model: "claude", content: [{ type: "text", text: "hi" }], usage: { input_tokens: 1, output_tokens: 2 },
+  }) } }, { service: "test", store });
+  await runWithTraceContext({ traceId: "trace", requestId: "request" }, async () => { await sdk.messages.create(); });
+  expect(JSON.parse(store.getByTraceId("trace")[0].attributes).time_to_first_token_ms).toBeNull();
+  store.close();
+});

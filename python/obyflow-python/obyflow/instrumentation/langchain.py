@@ -231,6 +231,11 @@ class FrameworkInstrumentationContext:
             )
 
 
+def _normalize_provider(provider: str) -> str:
+    lower = provider.lower()
+    return "gemini" if lower == "google_genai" else lower
+
+
 class ObyflowLangChainCallbackHandler:
     def __init__(
         self, ctx: FrameworkInstrumentationContext, framework: str | None = None,
@@ -238,7 +243,7 @@ class ObyflowLangChainCallbackHandler:
     ):
         self._ctx = ctx
         self._framework = framework
-        self._excluded = {provider.lower() for provider in (exclude_llm_providers or [])}
+        self._excluded = {_normalize_provider(provider) for provider in (exclude_llm_providers or [])}
         self._runs: Dict[str, Dict[str, Any]] = {}
 
     def _start_run(
@@ -526,7 +531,7 @@ class ObyflowLangChainCallbackHandler:
     ) -> None:
         run = self._end_run(run_id)
         meta = (run or {}).get("meta", {})
-        if (meta.get("provider") or "").lower() in self._excluded:
+        if _normalize_provider(meta.get("provider") or "") in self._excluded:
             return
         self._ctx.emit(
             "llm_call",

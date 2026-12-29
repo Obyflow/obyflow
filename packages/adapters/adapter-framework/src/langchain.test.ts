@@ -347,3 +347,11 @@ describe("LLM provider exclusions", () => {
     expect(emit.mock.calls[0][0].attributes.provider).toBe("anthropic");
   });
 });
+
+it("excludes Gemini when LangChain reports google_genai", async () => {
+  const { ctx, emit } = makeCtx();
+  const handler = createLangChainCallbackHandler(ctx, { excludeLlmProviders: ["gemini"] });
+  await handler.handleChatModelStart({}, [], "gemini", undefined, {}, [], { ls_provider: "google_genai" });
+  await handler.handleLLMEnd({}, "gemini");
+  expect(emit).not.toHaveBeenCalled();
+});

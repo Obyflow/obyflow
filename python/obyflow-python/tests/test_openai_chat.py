@@ -224,3 +224,35 @@ def test_opt_in_redacts_joined_stream(handle):
     assert "[REDACTED]" in attrs["response_text"]
     assert "secret123" not in str(attrs)
     assert "secret456" not in str(attrs)
+
+
+def test_context_and_nonstream_ttft(handle):
+    class Client:
+        def __init__(self):
+            self.messages = NS(create=lambda **_: NS(content=[NS(text="hi")]))
+            self.closed = False
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            self.closed = True
+    client = Client()
+    with with_trace_context(TraceContext("trace", "request")):
+        with handle.instrument.anthropic(client) as wrapped:
+            wrapped.messages.create(model="claude")
+    assert client.closed
+    assert events(handle)[0].attributes["time_to_first_token_ms"] is None
+
+
+def test_embedded_card_redaction():
+    from obyflow.redaction import redact_attributes
+    card = "4242" * 4
+    assert card not in redact_attributes({"prompt_text": f"Card {card} received"})["prompt_text"]
+
+
+def test_gemini_langchain_alias(handle):
+    pytest.importorskip("langchain_core")
+    handler = handle.instrument.langchain(exclude_llm_providers=["gemini"])
+    with with_trace_context(TraceContext("trace", "request")):
+        handler.on_chat_model_start({}, [[]], run_id="run", metadata={"ls_provider": "google_genai"})
+        handler.on_llm_end({}, run_id="run")
+    assert not events(handle)

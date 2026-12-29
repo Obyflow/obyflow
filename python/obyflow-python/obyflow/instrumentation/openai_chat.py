@@ -18,6 +18,20 @@ class _Proxy:
         self._target = target
         self.__dict__.update(overrides)
 
+    def __enter__(self):
+        self._target.__enter__()
+        return self
+
+    def __exit__(self, *args):
+        return self._target.__exit__(*args)
+
+    async def __aenter__(self):
+        await self._target.__aenter__()
+        return self
+
+    async def __aexit__(self, *args):
+        return await self._target.__aexit__(*args)
+
     def __getattr__(self, name: str) -> Any:
         return getattr(self._target, name)
 
@@ -93,20 +107,20 @@ class _Call:
                     self.usage[key] = value
         self.reason = (_field(result, "stop_reason") or
                        _field(_field(result, "delta"), "stop_reason") or self.reason)
-        if self.first_token is None and _field(result, "type") == "content_block_delta":
+        if self.streaming and self.first_token is None and _field(result, "type") == "content_block_delta":
             self.first_token = (time.monotonic() - self.started) * 1000
         for choice in _field(result, "choices") or []:
             self.reason = _field(choice, "finish_reason") or self.reason
             delta = _field(choice, "delta")
-            if self.first_token is None and delta and (
+            if self.streaming and self.first_token is None and delta and (
                 _field(delta, "content") or _field(delta, "tool_calls") or _field(delta, "refusal")
             ):
                 self.first_token = (time.monotonic() - self.started) * 1000
         for candidate in _field(result, "candidates") or []:
             self.reason = _field(candidate, "finish_reason") or self.reason
-            if self.first_token is None and _field(candidate, "content"):
+            if self.streaming and self.first_token is None and _field(candidate, "content"):
                 self.first_token = (time.monotonic() - self.started) * 1000
-        if self.first_token is None and _field(result, "content"):
+        if self.streaming and self.first_token is None and _field(result, "content"):
             self.first_token = (time.monotonic() - self.started) * 1000
 
     def finish(self, status: str) -> None:

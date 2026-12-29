@@ -228,6 +228,11 @@ def _redact_assignments(value: str, fields: List[str]) -> str:
 
 
 def _redact_text(value: str, fields: List[str]) -> str:
+    value = re.sub(
+        r"(?<![\d-])(?:\d[ -]?){12,18}\d(?![\d-])",
+        lambda m: REDACTED_PLACEHOLDER if _looks_like_credit_card(m.group()) else m.group(),
+        value,
+    )
     value = _BEARER_IN_TEXT.sub(REDACTED_PLACEHOLDER, value)
     value = _HTTP_USERINFO.sub(rf"\g<1>{REDACTED_PLACEHOLDER}@", value)
     value = _URL_CREDENTIALS.sub(f"://{REDACTED_PLACEHOLDER}@", value)

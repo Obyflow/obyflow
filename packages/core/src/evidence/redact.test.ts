@@ -119,3 +119,7 @@ describe("redactEvent", () => {
     expect(redacted).not.toBe(event);
   });
 });
+it("redacts a valid card embedded in text", () => {
+  const card = "4242".repeat(4);
+  expect(redactAttributes({ prompt_text: `Card ${card} received` }).prompt_text).not.toContain(card);
+});

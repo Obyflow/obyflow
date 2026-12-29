@@ -36,18 +36,19 @@ function extractText(value: unknown, depth = 0): string {
 }
 
 function instrumentMethod(
-  method: (...args: any[]) => any, receiver: object, options: Options, provider: string, capture: ChatCaptureOptions,
+  method: (...args: any[]) => any, receiver: object, options: Options, provider: string, capture: ChatCaptureOptions, timing?: { started: number; firstToken: number | null },
 ) {
   return (...args: any[]) => {
-    const started = performance.now();
+    const started = timing?.started ?? performance.now();
     const trace = getActiveTraceId();
     const request = getActiveRequestId();
     const parent = getActiveSpanId();
     let model = field(args[0], "model") || "unknown";
     let usage: unknown;
     let reason: string | null = null;
-    let firstToken: number | null = null;
+    let firstToken: number | null = timing?.firstToken ?? null;
     let done = false;
+    let streaming = Boolean(field(args[0], "stream")) || provider === "gemini" && method.name === "generateContentStream";
     const prompt = capture.captureContent === true
       ? extractText(field(args[0], "messages") ?? field(args[0], "contents"))
       : "";
@@ -77,17 +78,17 @@ function instrumentMethod(
         completion_tokens: field(geminiUsage, "candidatesTokenCount") ?? field(usage, "completion_tokens"),
       };
       reason = field(result, "stop_reason") || field(result, "delta")?.stop_reason || reason;
-      if (firstToken === null && field(result, "type") === "content_block_delta") {
+      if (streaming && firstToken === null && field(result, "type") === "content_block_delta") {
         firstToken = performance.now() - started;
       }
       const candidates = field(result, "candidates");
       if (Array.isArray(candidates)) {
         for (const candidate of candidates) {
           reason = field(candidate, "finishReason") || reason;
-          if (firstToken === null && field(candidate, "content")) firstToken = performance.now() - started;
+          if (streaming && firstToken === null && field(candidate, "content")) firstToken = performance.now() - started;
         }
       }
-      if (Array.isArray(field(result, "content")) && field(result, "content").length && firstToken === null) {
+      if (streaming && Array.isArray(field(result, "content")) && field(result, "content").length && firstToken === null) {
         firstToken = performance.now() - started;
       }
       const choices = field(result, "choices");
@@ -95,7 +96,7 @@ function instrumentMethod(
       for (const choice of choices) {
         reason = field(choice, "finish_reason") || reason;
         const delta = field(choice, "delta");
-        if (firstToken === null && (field(delta, "content") || field(delta, "tool_calls") || field(delta, "refusal"))) {
+        if (streaming && firstToken === null && (field(delta, "content") || field(delta, "tool_calls") || field(delta, "refusal"))) {
           firstToken = performance.now() - started;
         }
       }
@@ -133,6 +134,7 @@ function instrumentMethod(
     }
     function wrap(result: any): any {
       if (result && typeof result[Symbol.asyncIterator] === "function") {
+        streaming = true;
         return new Proxy(result, {
           get(target, key) {
             if (key === Symbol.asyncIterator) {
@@ -208,15 +210,53 @@ function wrapMethods<T extends object>(
 
 function replaceResource<T extends object>(client: T, key: string, resource: object): T {
   return new Proxy(client, {
-    get(target, prop, receiver) {
-      return prop === key ? resource : Reflect.get(target, prop, receiver);
+    get(target, prop) {
+      if (prop === key) return resource;
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
     },
   });
 }
 
 export function instrumentOpenAI<T extends Resource>(client: T, options: Options, capture: ChatCaptureOptions = {}): T {
   const completions = wrapMethods(client.chat.completions, ["create"], options, "openai", capture);
-  return replaceResource(client, "chat", replaceResource(client.chat, "completions", completions));
+  const resource = new Proxy(completions, {
+    get(target, prop, receiver) {
+      const original = Reflect.get(client.chat.completions, prop, client.chat.completions);
+      if (prop === "parse" && typeof original === "function") {
+        return instrumentMethod(original, client.chat.completions, options, "openai", capture);
+      }
+      if ((prop === "stream" || prop === "runTools") && typeof original === "function") {
+        return (...args: any[]) => {
+          const start = performance.now();
+          const runner = original.apply(client.chat.completions, args);
+          let recorded = false;
+          let firstToken: number | null = null;
+          const record = (result: unknown, error?: unknown) => {
+            const method = () => { if (error) throw error; return result; };
+            try {
+              instrumentMethod(method, {}, options, "openai", capture, { started: start, firstToken })({ ...args[0], stream: false });
+            } catch { /* runner errors are already propagated by the SDK */ }
+
+          };
+          runner.on("content", () => { if (firstToken === null) firstToken = performance.now() - start; });
+          runner.on("chatCompletion", (completion: unknown) => { recorded = true; record(completion); });
+          runner.on("error", (error: unknown) => { if (!recorded) record(null, error); });
+          return runner;
+        };
+      }
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+  const wrapped = replaceResource(client, "chat", replaceResource(client.chat, "completions", resource));
+  return new Proxy(wrapped, {
+    get(target, prop, receiver) {
+      if (prop === "withOptions" && typeof Reflect.get(client, prop, client) === "function") {
+        return (...args: unknown[]) => instrumentOpenAI((Reflect.get(client, prop, client) as (...args: unknown[]) => T).apply(client, args), options, capture);
+      }
+      return Reflect.get(target, prop, receiver);
+    },
+  });
 }
 
 export function instrumentAnthropic<T extends { messages: object }>(client: T, options: Options, capture: ChatCaptureOptions = {}): T {
