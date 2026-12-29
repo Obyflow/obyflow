@@ -79,4 +79,103 @@ describe("instrumentPgVectorClient", () => {
 
     expect(emit).not.toHaveBeenCalled();
   });
+
+  it("preserves callbacks for non-vector queries without wrapping them in a promise", () => {
+    const emit = vi.fn();
+    const ctx: InstrumentationContext = { service: "svc", emit };
+    const expectedResult = { rows: [{ n: 1 }] };
+
+    const client = {
+      query: vi.fn((_text: unknown, _values?: unknown, cb?: (err: Error | null, res: unknown) => void) => {
+        cb?.(null, expectedResult);
+        return undefined;
+      }),
+    };
+
+    const instrumented = instrumentPgVectorClient(client as any, ctx);
+    const callback = vi.fn();
+    const ret = (instrumented as any).query("SELECT $1::int AS n", [1], callback);
+
+    expect(ret).toBeUndefined();
+    expect(callback).toHaveBeenCalledTimes(1);
+    expect(callback).toHaveBeenCalledWith(null, expectedResult);
+    expect(emit).not.toHaveBeenCalled();
+  });
+
+  it("preserves callbacks and emits vector_op for callback-style pgvector queries", () => {
+    const emit = vi.fn();
+    const ctx: InstrumentationContext = { service: "svc", emit };
+    const expectedResult = { rows: [{ id: 1, distance: 0.25 }] };
+
+    const client = {
+      query: vi.fn((...args: any[]) => {
+        const cb = args[args.length - 1];
+        cb(null, expectedResult);
+        return undefined;
+      }),
+    };
+
+    const instrumented = instrumentPgVectorClient(client as any, ctx);
+    const cb3 = vi.fn();
+    const ret3 = (instrumented as any).query(
+      "SELECT id, embedding <-> $1 AS distance FROM documents ORDER BY distance LIMIT 1",
+      [[1, 2, 3]],
+      cb3,
+    );
+    expect(ret3).toBeUndefined();
+    expect(cb3).toHaveBeenCalledWith(null, expectedResult);
+    expect(emit).toHaveBeenCalledTimes(1);
+    expect(emit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "vector_op",
+        attributes: expect.objectContaining({
+          db_provider: "pgvector",
+          collection: "documents",
+          result_count: 1,
+          similarity_scores: [1 / 1.25],
+        }),
+      }),
+    );
+
+    // 2-argument callback form: query(text, callback)
+    const cb2 = vi.fn();
+    (instrumented as any).query("SELECT id, embedding <-> '[1,2]' AS distance FROM documents", cb2);
+    expect(cb2).toHaveBeenCalledWith(null, expectedResult);
+    expect(emit).toHaveBeenCalledTimes(2);
+
+    // Error callback forwards the error without emitting an event
+    const err = new Error("query failed");
+    const errClient = instrumentPgVectorClient(
+      {
+        query: vi.fn((...args: any[]) => {
+          args[args.length - 1](err, undefined);
+        }),
+      } as any,
+      ctx,
+    );
+    const errCb = vi.fn();
+    (errClient as any).query("SELECT id, embedding <-> $1 AS distance FROM documents", [[1]], errCb);
+    expect(errCb).toHaveBeenCalledWith(err, undefined);
+    expect(emit).toHaveBeenCalledTimes(2);
+  });
+
+  it("returns the original submittable object unchanged for cursors and streams", () => {
+    const emit = vi.fn();
+    const ctx: InstrumentationContext = { service: "svc", emit };
+    const cursor = {
+      text: "SELECT id, embedding <-> $1 AS distance FROM documents",
+      submit: vi.fn(),
+      read: vi.fn(),
+    };
+
+    const originalQuery = vi.fn((submittable: unknown) => submittable);
+    const client = { query: originalQuery };
+
+    const instrumented = instrumentPgVectorClient(client as any, ctx);
+    const ret = (instrumented as any).query(cursor);
+
+    expect(ret).toBe(cursor);
+    expect(originalQuery).toHaveBeenCalledWith(cursor);
+    expect(emit).not.toHaveBeenCalled();
+  });
 });
