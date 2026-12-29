@@ -1,10 +1,11 @@
 import { Event } from "../event-model/event.schema.js";
-import { CorrelatedTrace } from "../correlation/correlate.js";
+import { CorrelatedTrace, SpanNode } from "../correlation/correlate.js";
 import { TimeWindow } from "../correlation/join-keys.js";
 import { AnomalyResult } from "../anomaly/baseline.js";
 import {
   RedactionConfig,
   DEFAULT_REDACTION_CONFIG,
+  redactAttributes,
   redactEvent,
 } from "./redact.js";
 import {
@@ -202,15 +203,47 @@ function buildSummary(trace: CorrelatedTrace): TraceSummary {
   };
 }
 
+// Redact before deriving diagnostics: once an attribute has been interpolated
+// into a change reason or a diagnosis, its original sensitive key may be lost.
+function redactEvidenceTrace(trace: CorrelatedTrace, config: RedactionConfig): CorrelatedTrace {
+  if (!config.enabled) return trace;
+  const events = trace.events.map((event) => redactEvent(event, config));
+  const byId = new Map(events.map((event) => [event.id, event]));
+  const redact = (event: Event) => byId.get(event.id) ?? redactEvent(event, config);
+  const redactSpans = (nodes: SpanNode[]): SpanNode[] =>
+    nodes.map((node) => ({
+      ...node,
+      event: redact(node.event),
+      children: redactSpans(node.children),
+    }));
+  return {
+    ...trace,
+    events,
+    logs: trace.logs.map(redact),
+    metrics: trace.metrics.map(redact),
+    errors: trace.errors.map(redact),
+    chains: trace.chains.map(redact),
+    tool_calls: trace.tool_calls.map(redact),
+    llm_calls: trace.llm_calls.map(redact),
+    embeddings: trace.embeddings.map(redact),
+    vector_ops: trace.vector_ops.map(redact),
+    span_tree: redactSpans(trace.span_tree),
+  };
+}
+
 export function buildEvidence(
-  trace: CorrelatedTrace,
+  rawTrace: CorrelatedTrace,
   anomalies: AnomalyResult[],
   options: BuildEvidenceOptions = {},
-  historicalEvents: Event[] = [],
+  rawHistoricalEvents: Event[] = [],
   telemetryFailures: TelemetryFailure[] = [],
 ): EvidenceObject {
   const maxItems = options.maxEvidenceItems ?? DEFAULT_MAX_EVIDENCE_ITEMS;
   const redactionConfig = options.redactionConfig ?? DEFAULT_REDACTION_CONFIG;
+  const trace = redactEvidenceTrace(rawTrace, redactionConfig);
+  const historicalEvents = redactionConfig.enabled
+    ? rawHistoricalEvents.map((event) => redactEvent(event, redactionConfig))
+    : rawHistoricalEvents;
   const retrievalDiagnosis = diagnoseRetrievalLayer(
     trace,
     options.retrievalDiagnosisOptions,
@@ -241,19 +274,16 @@ export function buildEvidence(
 
   const evidence: EvidenceItem[] = scored.slice(0, maxItems).map(
     ({ event, score, reason }) => {
-      const processedEvent = redactionConfig.enabled
-        ? redactEvent(event, redactionConfig)
-        : event;
       return {
-        id: processedEvent.id,
-        type: processedEvent.type,
-        service: processedEvent.service,
-        timestamp: processedEvent.timestamp,
-        duration_ms: processedEvent.duration_ms,
-        severity: processedEvent.severity,
+        id: event.id,
+        type: event.type,
+        service: event.service,
+        timestamp: event.timestamp,
+        duration_ms: event.duration_ms,
+        severity: event.severity,
         relevance_score: Math.round(score * 100) / 100,
         reason,
-        attributes: processedEvent.attributes,
+        attributes: event.attributes,
       };
     },
   );
@@ -266,7 +296,12 @@ export function buildEvidence(
 
   const telemetryHealth: TelemetryHealthReport = {
     dropped_event_count: telemetryFailures.length,
-    recent_failures: telemetryFailures,
+    recent_failures: redactionConfig.enabled
+      ? telemetryFailures.map((failure) => ({
+          ...failure,
+          reason: redactAttributes({ reason: failure.reason }, redactionConfig).reason as string,
+        }))
+      : telemetryFailures,
     gaps: detectTelemetryGaps(trace.events, trace.window),
   };
 

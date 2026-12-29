@@ -18,7 +18,9 @@ import {
   buildIncidentSummaryLine,
   recordIncidentFingerprint,
   shouldRecordIncident,
+  SimilarIncident,
 } from "../incident/memory.js";
+import { DEFAULT_REDACTION_CONFIG, RedactionConfig, redactAttributes, redactEvent } from "../evidence/redact.js";
 import { enrichChangesWithGitMetadata } from "../correlation/git-correlate.js";
 
 export interface InvestigateOptions {
@@ -51,12 +53,31 @@ function computeLookbackMs(options?: RollingBaselineOptions): number {
   return (baselineBuckets + 1) * windowMs;
 }
 
+// Incident summaries and resolution notes may have been stored before
+// evidence-time redaction was enabled. Preserve their metadata, but process
+// free-text content using the same policy as the current investigation.
+function redactSimilarIncident(incident: SimilarIncident, config: RedactionConfig): SimilarIncident {
+  if (!config.enabled) return incident;
+  const fields = redactAttributes({
+    summary: incident.summary,
+    resolution_notes: incident.resolution_notes,
+    applied_recommendation: incident.applied_recommendation,
+  }, config);
+  return {
+    ...incident,
+    summary: fields.summary as string | null,
+    resolution_notes: fields.resolution_notes as string | null,
+    applied_recommendation: fields.applied_recommendation as string | null,
+  };
+}
+
 export function investigateTrace(
   store: SqliteStore,
   traceId: string,
   options: InvestigateOptions = {},
 ): InvestigationResult {
   const trace = correlateTrace(store, traceId, options.windowPaddingMs);
+  const redaction = options.evidenceOptions?.redactionConfig ?? DEFAULT_REDACTION_CONFIG;
   const anomalyOptions: RollingBaselineOptions = {
     ...DEFAULT_ANOMALY_OPTIONS,
     ...options.anomalyOptions,
@@ -72,7 +93,10 @@ export function investigateTrace(
     ).toISOString();
     const rows = store.getByServiceWindow(service, baselineStartIso, trace.window.end);
     const events = rows.map(rowToEvent);
-    anomalies.push(...detectAnomalies(events, service, anomalyOptions));
+    const processedEvents = redaction.enabled
+      ? events.map((event) => redactEvent(event, redaction))
+      : events;
+    anomalies.push(...detectAnomalies(processedEvents, service, anomalyOptions));
     for (const event of events) {
       if (event.timestamp < trace.window.start) {
         historicalEvents.push(event);
@@ -111,7 +135,7 @@ export function investigateTrace(
     store,
     fingerprint,
     trace.trace_id,
-  );
+  ).map((incident) => redactSimilarIncident(incident, redaction));
   if (options.recordIncident !== false && shouldRecordIncident(evidence)) {
     recordIncidentFingerprint(
       store,

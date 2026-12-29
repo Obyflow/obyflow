@@ -1,10 +1,10 @@
 import { describe, it, expect, afterEach } from "vitest";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { SqliteStore } from "@obyflow/core";
+import { SqliteStore, type RedactionConfig } from "@obyflow/core";
 import { createMcpServer } from "./mcp.js";
 
 async function connect(dbPath: string): Promise<Client> {
@@ -61,6 +61,83 @@ describe("obyflow mcp", () => {
     const body = JSON.parse(textOf(result));
     expect(body.trace_id).toBe("t1");
     expect(body.events[0].attributes.message).toBe("payment gateway timeout");
+  });
+
+  it.each([true, false])("honors configured redaction throughout investigation evidence (enabled=%s)", async (enabled) => {
+    dir = mkdtempSync(join(tmpdir(), "obyflow-cli-mcp-"));
+    const dbPath = join(dir, "obyflow.db");
+    const redaction: RedactionConfig = {
+      enabled, fields: ["apiToken", "chain_name", "privateMarker"], applied_at: "evidence",
+    };
+    writeFileSync(join(dir, "obyflow.config.json"), JSON.stringify({
+      project: { name: "test" }, storage: {}, llm: {}, redaction,
+    }));
+    const store = new SqliteStore(dbPath, redaction);
+    const now = Date.now();
+    const event = {
+      request_id: null, service: "checkout-api", host: null, container: null,
+      deployment_id: null, duration_ms: 25, severity: "error" as const,
+    };
+    store.insertMany([
+      {
+        ...event, id: "previous", type: "error", trace_id: "previous",
+        timestamp: new Date(now - 60_000).toISOString(), attributes: {},
+        resource_attributes: { feature_flags: { rollout: "old", api_token: "synthetic-old-secret" } },
+      },
+      {
+        ...event, id: "current", type: "chain", trace_id: "current",
+        timestamp: new Date(now).toISOString(),
+        attributes: { framework: "custom", run_id: "run", chain_name: "synthetic-step-secret",
+          status: "error", output_preview: "privateMarker=synthetic-preview-secret" },
+        resource_attributes: { feature_flags: { rollout: "new", api_token: "synthetic-new-secret" } },
+      },
+      {
+        ...event, id: "metric", type: "metric", trace_id: "current",
+        timestamp: new Date(now).toISOString(),
+        attributes: { name: "privateMarker=synthetic-metric-secret", value: 8 },
+      },
+    ]);
+    store.recordTelemetryFailure({
+      service: "checkout-api", operation: "write", timestamp: new Date(now).toISOString(),
+      reason: "write failed: privateMarker=synthetic-failure-secret",
+    });
+    store.recordIncident({
+      traceId: "older", windowStart: new Date(now - 90_000).toISOString(),
+      windowEnd: new Date(now - 80_000).toISOString(), services: ["checkout-api"],
+      fingerprint: JSON.stringify({ services: ["checkout-api"], anomaly_types: [],
+        change_types: ["checkout-api:feature_flag"], error_signatures: [] }),
+      summary: "older failure: privateMarker=synthetic-summary-secret",
+    });
+    store.resolveIncident({
+      traceId: "older", status: "resolved", notes: "privateMarker=synthetic-notes-secret",
+      appliedRecommendation: "privateMarker=synthetic-recommendation-secret",
+    });
+    store.close();
+    const before = readFileSync(dbPath);
+
+    const client = await connect(dbPath);
+    const result = await client.callTool({ name: "investigate_trace", arguments: { trace_id: "current" } });
+    expect(result.isError).toBeFalsy();
+    const text = textOf(result);
+    const body = JSON.parse(text);
+    expect(body.evidence.redaction_applied).toBe(enabled);
+    const secrets = ["old", "new", "step", "preview", "metric", "failure", "summary", "notes", "recommendation"];
+    const visibleSecrets = secrets.filter((secret) => text.includes(`synthetic-${secret}-secret`));
+    expect(visibleSecrets).toEqual(enabled ? [] : secrets);
+    expect(body.evidence.what_changed).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        type: "feature_flag",
+        from_value: JSON.stringify({ api_token: enabled ? "[REDACTED]" : "synthetic-old-secret", rollout: "old" }),
+        to_value: JSON.stringify({ api_token: enabled ? "[REDACTED]" : "synthetic-new-secret", rollout: "new" }),
+      }),
+    ]));
+    expect(body.evidence.telemetry_health.recent_failures).toHaveLength(1);
+    expect(body.evidence.telemetry_health.recent_failures[0].reason).toContain("write failed:");
+    expect(body.evidence.chain_step_diagnosis.signals).toHaveLength(1);
+    expect(body.evidence.similar_historical_incidents).toHaveLength(1);
+    expect(text).toContain("checkout-api");
+    expect(readFileSync(dbPath).equals(before)).toBe(true);
+    await client.close();
   });
 
   it("investigates the worst trace even when its errors are older than 500 newer errors", async () => {
