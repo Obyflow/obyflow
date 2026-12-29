@@ -71,13 +71,18 @@ describe("node-sdk outbound http instrumentation", () => {
   ])("injects headers before Node sends them ($label)", async ({ headers }) => {
     const store = new SqliteStore(":memory:");
     instrumentOutboundHttp({ service: "svc", store });
-    const originalHeaders = JSON.stringify(headers);
+    // Raw arrays bypass Node's automatic Host header. Supply it for HTTP/1.1.
+    const requestHeaders = Array.isArray(headers) && Array.isArray(headers[0])
+      ? [["Host", new URL(baseUrl).host], ...headers]
+      : headers;
+    const originalHeaders = JSON.stringify(requestHeaders);
     const traceId = "a".repeat(32);
 
     const received = await runWithTraceContext(
       { traceId, requestId: "req-outbound", spanId: "b".repeat(16) },
       () => new Promise<http.IncomingHttpHeaders>((resolve, reject) => {
-        const req = http.request(baseUrl, { headers }, (res) => {
+        // Node accepts nested header pairs at runtime, but @types/node omits that overload.
+        const req = http.request(baseUrl, { headers: requestHeaders as http.RequestOptions["headers"] }, (res) => {
           res.resume();
           res.on("end", () => resolve(res.headers));
         });
@@ -92,7 +97,7 @@ describe("node-sdk outbound http instrumentation", () => {
       `00-${traceId}-${received["x-received-parent-span-id"]}-01`,
     );
     if (Array.isArray(headers)) expect(received["x-received-test"]).toBe("one, two");
-    expect(JSON.stringify(headers)).toBe(originalHeaders);
+    expect(JSON.stringify(requestHeaders)).toBe(originalHeaders);
   });
 
 
@@ -117,7 +122,7 @@ describe("node-sdk outbound http instrumentation", () => {
     const received = await runWithTraceContext(
       { traceId, requestId: "req-url-like", spanId: "d".repeat(16) },
       () => new Promise<http.IncomingHttpHeaders>((resolve, reject) => {
-        const req = http.request(urlLike, { headers: ["X-Test", "one"] }, (res) => {
+        const req = http.request(urlLike, { headers: ["Host", target.host, "X-Test", "one"] }, (res) => {
           res.resume();
           res.on("end", () => resolve(res.headers));
         });
