@@ -112,7 +112,11 @@ export function investigateTrace(
     fingerprint,
     trace.trace_id,
   );
-  if (options.recordIncident !== false && shouldRecordIncident(evidence)) {
+  const isIncident = shouldRecordIncident(evidence, {
+    events: trace.events,
+    zScoreThreshold: anomalyOptions.zScoreThreshold,
+  });
+  if (options.recordIncident !== false && isIncident) {
     recordIncidentFingerprint(
       store,
       trace.trace_id,

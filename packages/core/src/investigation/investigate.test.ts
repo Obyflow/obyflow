@@ -245,6 +245,54 @@ describe("investigateTrace", () => {
     expect(store.getRecentIncidents().map((i) => i.trace_id)).toEqual(["failing"]);
   });
 
+  describe("when the service has baseline history", () => {
+    const base = Date.parse("2026-01-01T12:00:00.000Z");
+    const at = (minutes: number) => new Date(base + minutes * 60_000).toISOString();
+    const queueDepth = (value: number): Partial<Event> => ({
+      type: "metric",
+      attributes: { name: "queue_depth", value },
+    });
+
+    it.each<{ metric: string; normal: Partial<Event>[]; healthy: Partial<Event>; bad: Partial<Event> }>([
+      {
+        metric: "error_rate",
+        normal: [{}, {}, {}, {}],
+        healthy: {},
+        bad: { severity: "error" },
+      },
+      {
+        metric: "duration_ms",
+        normal: [98, 100, 102, 100].map((duration_ms) => ({ duration_ms })),
+        healthy: { duration_ms: 101 },
+        bad: { duration_ms: 9000 },
+      },
+      {
+        metric: "metric:queue_depth",
+        normal: [4, 5, 6, 5].map(queueDepth),
+        healthy: queueDepth(5),
+        bad: queueDepth(500),
+      },
+    ])("saves an incident for a $metric anomaly only when the trace is part of it", ({ metric, normal, healthy, bad }) => {
+      store = new SqliteStore(":memory:");
+      store.insertMany([
+        ...normal.map((event, i) =>
+          makeEvent({ ...event, trace_id: `past-${i}`, timestamp: at(-10 * (i + 1)) }),
+        ),
+        makeEvent({ ...healthy, trace_id: "healthy", timestamp: at(0) }),
+        makeEvent({ ...bad, trace_id: "bad", timestamp: at(0) }),
+      ]);
+      const isAnomalous = (traceId: string) =>
+        investigateTrace(store, traceId).anomalies.find((a) => a.metric === metric)?.is_anomalous;
+
+      // The anomaly covers the whole service, so both traces report it.
+      expect(isAnomalous("healthy")).toBe(true);
+      expect(store.getRecentIncidents()).toHaveLength(0);
+
+      expect(isAnomalous("bad")).toBe(true);
+      expect(store.getRecentIncidents().map((i) => i.trace_id)).toEqual(["bad"]);
+    });
+  });
+
   it("does not let nearby context change the evidence, graph, confidence or incidents", () => {
     const investigate = (withNearby: boolean) => {
       const db = new SqliteStore(":memory:");

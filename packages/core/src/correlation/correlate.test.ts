@@ -227,6 +227,7 @@ describe("correlateTrace", () => {
 
     expect(result.correlation_strategy).toBe("span_hierarchy");
     expect(result.events.map((e) => e.id).sort()).toEqual(["child", "grandchild", "root"]);
+    expect(result.nearby_context).toHaveLength(0);
     expect(result.span_tree).toHaveLength(1);
     expect(result.span_tree[0].span_id).toBe("span-root");
     expect(result.span_tree[0].children[0].span_id).toBe("span-child");
