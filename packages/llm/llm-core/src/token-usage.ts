@@ -99,12 +99,12 @@ export function buildTokenWarning(
   };
 }
 
+/** Returns an unrounded estimate in USD; round only when displaying the cost. */
 export function estimateCostUsd(usage: TokenUsage, model: string): number | null {
   const entry = MODEL_PRICING_USD_PER_MILLION_TOKENS.find((e) => e.pattern.test(model));
   if (!entry) return null;
 
   const inputTokens = usage.input_tokens ?? 0;
   const outputTokens = usage.output_tokens ?? 0;
-  const cost = (inputTokens / 1_000_000) * entry.input + (outputTokens / 1_000_000) * entry.output;
-  return Math.round(cost * 10000) / 10000;
+  return (inputTokens / 1_000_000) * entry.input + (outputTokens / 1_000_000) * entry.output;
 }
