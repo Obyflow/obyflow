@@ -366,7 +366,11 @@ def instrument_chroma_collection(
     return collection
 
 
-_PGVECTOR_OPERATOR_PATTERN = re.compile(r"<->|<=>|<#>|vector", re.IGNORECASE)
+_PGVECTOR_OPERATOR_PATTERN = re.compile(
+    r"<->|<=>|<#>|<\+>|<~>|<%>|::\s*(?:vector|halfvec|sparsevec)\b"
+    r"|\bCAST\s*\([^)]*\bAS\s+(?:vector|halfvec|sparsevec)\b",
+    re.IGNORECASE,
+)
 _TABLE_NAME_PATTERN = re.compile(
     r"(?:FROM|INTO|UPDATE)\s+([a-zA-Z0-9_.\"]+)", re.IGNORECASE
 )
@@ -374,7 +378,7 @@ _TABLE_NAME_PATTERN = re.compile(
 
 def _classify_pg_operation(sql: str) -> str:
     normalized = sql.strip().upper()
-    if normalized.startswith("INSERT"):
+    if normalized.startswith(("INSERT", "UPDATE")):
         return "upsert"
     if normalized.startswith("DELETE"):
         return "delete"
