@@ -9,11 +9,51 @@ from obyflow.context import TraceContext, reset_trace_context, set_trace_context
 from obyflow.instrumentation.vectordb import (
     VectorDbInstrumentationContext,
     instrument_chroma_collection,
+    instrument_milvus_client,
     instrument_openai_embeddings_client,
     instrument_pgvector_cursor,
     instrument_pinecone_index,
     instrument_weaviate_client,
 )
+
+
+class FakeMilvusClient:
+    def __init__(self):
+        self.result = [[{"id": 1, "distance": 0.9}]]
+
+    def search(self, **kwargs):
+        return self.result
+
+
+@pytest.mark.parametrize("filter_value", ["id > 0", {"id": 1}])
+def test_milvus_search_records_filter(tmp_path, filter_value):
+    store = SqliteStore(tmp_path / "obyflow.db")
+    ctx = VectorDbInstrumentationContext(service="svc", store=store)
+    client = instrument_milvus_client(FakeMilvusClient(), ctx)
+
+    token = set_trace_context(TraceContext(trace_id="trace-milvus", request_id="req-milvus"))
+    try:
+        assert client.search(collection_name="docs", filter=filter_value) is client.result
+    finally:
+        reset_trace_context(token)
+
+    rows = store.get_by_trace_id("trace-milvus")
+    assert len(rows) == 1
+    assert rows[0].type == "vector_op"
+    assert rows[0].attributes["db_provider"] == "milvus"
+    assert rows[0].attributes["filter"] == filter_value
+    assert not store.get_telemetry_failures()
+
+
+def test_milvus_search_preserves_result_when_event_validation_fails(tmp_path):
+    store = SqliteStore(tmp_path / "obyflow.db")
+    ctx = VectorDbInstrumentationContext(service="svc", store=store)
+    client = instrument_milvus_client(FakeMilvusClient(), ctx)
+
+    assert client.search(collection_name="docs", filter=42) is client.result
+    failures = store.get_telemetry_failures(service="svc")
+    assert len(failures) == 1
+    assert failures[0]["operation"] == "vectordb.validate"
 
 
 class FakeMatch:
