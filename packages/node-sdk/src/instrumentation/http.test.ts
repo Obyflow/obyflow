@@ -192,6 +192,85 @@ describe("node-sdk inbound http instrumentation", () => {
     );
   });
 
+  it.each([
+    { status: null, severity: "warn" },
+    { status: 200, severity: "warn" },
+    { status: 503, severity: "error" },
+  ])("records a premature close exactly once (headers status=$status)", async ({ status, severity }) => {
+    const store = new SqliteStore(":memory:");
+    instrumentHttp({ service: "svc-aborted", store });
+    let markStarted!: () => void;
+    let markClosed!: () => void;
+    const started = new Promise<void>((resolve) => { markStarted = resolve; });
+    const closed = new Promise<void>((resolve) => { markClosed = resolve; });
+
+    try {
+      await withServer(
+        (_req, res) => {
+          res.once("close", markClosed);
+          if (status !== null) {
+            res.writeHead(status);
+            res.write("first");
+          }
+          markStarted();
+          // Never finish the response: the client will disconnect.
+        },
+        async (port) => {
+          const client = http.request({ port, path: "/stream" }, (res) => {
+            res.on("error", () => {}); // Expected after aborting a partial body.
+            res.once("data", () => client.destroy());
+          });
+          client.on("error", () => {}); // Expected if destroyed before the headers.
+          client.end();
+          await started;
+          if (status === null) client.destroy();
+          await closed;
+
+          const rows = store.getByService("svc-aborted");
+          expect(rows).toHaveLength(1);
+          expect(rows[0].type).toBe("trace");
+          expect(rows[0].severity).toBe(severity);
+          expect(rows[0].duration_ms).toBeGreaterThanOrEqual(0);
+          expect(JSON.parse(rows[0].attributes)).toMatchObject({
+            method: "GET",
+            url: "/stream",
+            status_code: status,
+            aborted: true,
+          });
+        },
+      );
+    } finally {
+      store.close();
+    }
+  });
+
+  it("records a normal finish and subsequent close only once", async () => {
+    const store = new SqliteStore(":memory:");
+    instrumentHttp({ service: "svc-normal", store });
+    let markClosed!: () => void;
+    const closed = new Promise<void>((resolve) => { markClosed = resolve; });
+    try {
+      await withServer(
+        (_req, res) => {
+          res.once("close", markClosed);
+          res.writeHead(200);
+          res.end("ok");
+        },
+        async (port) => {
+          await request(port, "/normal");
+          await closed;
+          const rows = store.getByService("svc-normal");
+          expect(rows).toHaveLength(1);
+          expect(rows[0].severity).toBe("info");
+          expect(JSON.parse(rows[0].attributes)).toMatchObject({ status_code: 200 });
+          expect(JSON.parse(rows[0].attributes)).not.toHaveProperty("aborted");
+        },
+      );
+    } finally {
+      store.close();
+    }
+  });
+
   it("throws when called without a valid store", () => {
     expect(() => instrumentHttp({} as unknown as Parameters<typeof instrumentHttp>[0])).toThrow(
       TypeError,
