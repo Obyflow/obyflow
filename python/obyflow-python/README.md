@@ -50,6 +50,26 @@ handle.instrument.pinecone(index)
 handle.instrument.langchain()
 ```
 
+### OpenAI chat completions
+
+```python
+from openai import OpenAI
+
+client = handle.instrument.openai(OpenAI())
+completion = client.chat.completions.create(
+    model="gpt-4o", messages=[{"role": "user", "content": "Hello"}]
+)
+```
+
+The proxy supports sync and async clients and streams. Consume or close streams
+to record their final status. Request `stream_options={"include_usage": True}`
+to receive token counts in a streaming response. The wrapper does not capture
+message text. When the wrapped client is used by LangChain, configure the
+handler with `handle.instrument.langchain(exclude_llm_providers=["openai"])`
+to avoid recording OpenAI calls twice. This excludes all OpenAI calls from that
+handler. The optional `httpx2` transport is traced
+alongside `httpx` when installed.
+
 For pgvector, use the cursor that `pgvector()` returns. It is a proxy around the psycopg2 or psycopg 3 cursor, which itself stays unchanged:
 
 ```python

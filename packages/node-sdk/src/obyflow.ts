@@ -22,6 +22,7 @@ import {
   instrumentAnthropicEmbeddings,
   instrumentCohereEmbeddings,
 } from "./instrumentation/vectordb.js";
+import { instrumentOpenAI } from "./instrumentation/openai-chat.js";
 import { instrumentLangChain } from "./instrumentation/langchain.js";
 import { createPinoDestination, createWinstonTransport } from "./instrumentation/logs.js";
 import { RemoteStore, type RemoteExporterSettings } from "./exporter.js";
@@ -49,6 +50,7 @@ export interface ObyflowVectorInstrumentation {
   chroma: <T extends Record<string, any>>(collection: T, collectionName?: string | null) => T;
   pgvector: <T extends { query: (...args: any[]) => any }>(client: T) => T;
   milvus: <T extends Record<string, any>>(client: T) => T;
+  openai: <T extends { chat: { completions: { create: (...args: any[]) => any } } }>(client: T) => T;
   openaiEmbeddings: <T extends { embeddings: { create: (...args: any[]) => any } }>(client: T) => T;
   anthropicEmbeddings: <T extends { embeddings: { create: (...args: any[]) => any } }>(client: T) => T;
   cohereEmbeddings: <T extends { embed: (...args: any[]) => any }>(client: T) => T;
@@ -141,6 +143,7 @@ export function start(options: ObyflowStartOptions): ObyflowHandle {
     chroma: (collection, collectionName) => instrumentChroma(collection, vectorOptions, collectionName),
     pgvector: (client) => instrumentPgVector(client, vectorOptions),
     milvus: (client) => instrumentMilvus(client, vectorOptions),
+    openai: (client) => instrumentOpenAI(client, vectorOptions),
     openaiEmbeddings: (client) => instrumentOpenAIEmbeddings(client, vectorOptions),
     anthropicEmbeddings: (client) => instrumentAnthropicEmbeddings(client, vectorOptions),
     cohereEmbeddings: (client) => instrumentCohereEmbeddings(client, vectorOptions),

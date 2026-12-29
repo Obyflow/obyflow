@@ -233,10 +233,12 @@ class FrameworkInstrumentationContext:
 
 class ObyflowLangChainCallbackHandler:
     def __init__(
-        self, ctx: FrameworkInstrumentationContext, framework: str | None = None
+        self, ctx: FrameworkInstrumentationContext, framework: str | None = None,
+        exclude_llm_providers: Optional[List[str]] = None
     ):
         self._ctx = ctx
         self._framework = framework
+        self._excluded = {provider.lower() for provider in (exclude_llm_providers or [])}
         self._runs: Dict[str, Dict[str, Any]] = {}
 
     def _start_run(
@@ -524,6 +526,8 @@ class ObyflowLangChainCallbackHandler:
     ) -> None:
         run = self._end_run(run_id)
         meta = (run or {}).get("meta", {})
+        if (meta.get("provider") or "").lower() in self._excluded:
+            return
         self._ctx.emit(
             "llm_call",
             {
@@ -551,6 +555,7 @@ def create_langchain_callback_handler(
     deployment_id: Optional[str] = None,
     framework: str | None = None,
     resource_attributes: ResourceAttributesInput | None = None,
+    exclude_llm_providers: Optional[List[str]] = None,
 ) -> ObyflowLangChainCallbackHandler:
     """Create a handler that detects LangGraph nodes unless framework is overridden."""
 
@@ -574,4 +579,4 @@ def create_langchain_callback_handler(
         deployment_id=deployment_id,
         resource_attributes=resource_attributes,
     )
-    return _ObyflowLangChainCallbackHandler(ctx, framework)
+    return _ObyflowLangChainCallbackHandler(ctx, framework, exclude_llm_providers)

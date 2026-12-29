@@ -170,6 +170,29 @@ With an `endpoint`, events are sent in batches and are not stored locally, so `g
 
 Outbound requests carry the W3C `traceparent` header along with the `x-obyflow-*` headers.
 
+### OpenAI chat completions
+
+Wrap the client returned to your application to record direct OpenAI chat calls.
+
+```ts
+import OpenAI from "openai";
+
+const client = obyflow.instrument.openai(new OpenAI());
+const completion = await client.chat.completions.create({
+  model: "gpt-4o",
+  messages: [{ role: "user", content: "Hello" }],
+});
+```
+
+The wrapper records model, token usage, latency, finish reason and status. Streaming
+calls are recorded when iteration completes or is stopped. Request and response
+text are never captured by this wrapper. For streaming usage, request
+`stream_options: { include_usage: true }`. Close or fully consume streams so
+their events can be recorded. When the same client is used by LangChain, configure its handler with
+`obyflow.instrument.langchain({ excludeLlmProviders: ["openai"] })` to avoid
+recording OpenAI calls twice. This excludes all OpenAI calls from that handler,
+so use it only when the OpenAI client is wrapped.
+
 ### Application logs
 
 ```ts

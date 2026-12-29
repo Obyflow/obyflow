@@ -1,0 +1,162 @@
+import asyncio
+from types import SimpleNamespace as NS
+
+import pytest
+
+from obyflow import TraceContext, start, with_trace_context
+from obyflow.instrumentation.outbound_http import _reset_outbound_http_instrumentation_for_tests
+
+
+@pytest.fixture
+def handle(tmp_path):
+    instance = start(service="test", db_path=tmp_path / "events.db")
+    yield instance
+    instance.stop()
+    _reset_outbound_http_instrumentation_for_tests()
+
+
+def client(create):
+    return NS(chat=NS(completions=NS(create=create)))
+
+
+def events(handle):
+    return [e for e in handle.store.get_by_trace_id("trace") if e.type == "llm_call"]
+
+
+def test_sync_and_failure(handle):
+    result = NS(model="gpt-test", usage=NS(prompt_tokens=1200, completion_tokens=300),
+                choices=[NS(finish_reason="stop")])
+    def create(**kwargs):
+        if kwargs.get("fail"):
+            raise ValueError("provider failed")
+        return result
+    wrapped = handle.instrument.openai(client(create))
+    with with_trace_context(TraceContext("trace", "request", "parent")):
+        assert wrapped.chat.completions.create(model="gpt-test", messages=["private"]) is result
+        with pytest.raises(ValueError, match="provider failed"):
+            wrapped.chat.completions.create(model="gpt-test", fail=True)
+    rows = events(handle)
+    assert len(rows) == 2
+    assert rows[0].parent_span_id == "parent"
+    assert rows[0].attributes["prompt_tokens"] == 1200
+    assert rows[0].attributes["completion_tokens"] == 300
+    assert rows[0].attributes["stop_reason"] == "stop"
+    assert rows[1].attributes["status"] == "error"
+    assert "private" not in str(rows[0].attributes)
+
+
+def test_stream_completion_and_close(handle):
+    class Stream:
+        def __iter__(self):
+            yield NS(model="gpt-test", choices=[NS(delta=NS(content="hello"), finish_reason=None)])
+            yield NS(choices=[NS(delta=NS(), finish_reason="stop")],
+                     usage=NS(prompt_tokens=4, completion_tokens=2))
+        def close(self):
+            pass
+    wrapped = handle.instrument.openai(client(lambda **_: Stream()))
+    with with_trace_context(TraceContext("trace", "request")):
+        assert len(list(wrapped.chat.completions.create(model="gpt-test", stream=True))) == 2
+        wrapped.chat.completions.create(model="gpt-test", stream=True).close()
+    rows = events(handle)
+    assert len(rows) == 2
+    assert rows[0].attributes["time_to_first_token_ms"] is not None
+    assert rows[0].attributes["completion_tokens"] == 2
+    assert rows[1].attributes["status"] == "aborted"
+
+
+def test_async(handle):
+    async def create(**kwargs):
+        return NS(model="gpt-test", usage=NS(prompt_tokens=0, completion_tokens=1), choices=[])
+    wrapped = handle.instrument.openai(client(create))
+    async def run():
+        with with_trace_context(TraceContext("trace", "request")):
+            await wrapped.chat.completions.create(model="gpt-test")
+    asyncio.run(run())
+    assert events(handle)[0].attributes["prompt_tokens"] == 0
+
+
+def test_httpx2_trace_headers(handle):
+    httpx2 = pytest.importorskip("httpx2")
+    seen = []
+    def respond(request):
+        seen.append(request.headers)
+        return httpx2.Response(200, json={"ok": True})
+    with with_trace_context(TraceContext("trace", "request", "parent")):
+        with httpx2.Client(transport=httpx2.MockTransport(respond)) as http:
+            assert http.get("https://example.test/").status_code == 200
+    assert seen[0]["x-obyflow-trace-id"] == "trace"
+    assert seen[0]["x-obyflow-parent-span-id"]
+    assert any(e.type == "trace" for e in handle.store.get_by_trace_id("trace"))
+
+
+def test_async_stream(handle):
+    class Stream:
+        def __init__(self):
+            self.closed = False
+        async def __aiter__(self):
+            yield NS(model="gpt-test", choices=[NS(delta=NS(content="hello"), finish_reason="stop")],
+                     usage=NS(prompt_tokens=3, completion_tokens=1))
+        async def close(self):
+            self.closed = True
+    async def create(**kwargs):
+        return Stream()
+    wrapped = handle.instrument.openai(client(create))
+    async def run():
+        with with_trace_context(TraceContext("trace", "request")):
+            stream = await wrapped.chat.completions.create(model="gpt-test", stream=True)
+            assert len([chunk async for chunk in stream]) == 1
+            stream = await wrapped.chat.completions.create(model="gpt-test", stream=True)
+            await stream.close()
+    asyncio.run(run())
+    rows = events(handle)
+    assert rows[0].attributes["completion_tokens"] == 1
+    assert rows[1].attributes["status"] == "aborted"
+
+
+def test_real_openai_sdk(handle):
+    openai = pytest.importorskip("openai")
+    httpx2 = pytest.importorskip("httpx2")
+    def respond(request):
+        return httpx2.Response(200, json={
+            "id": "c1", "object": "chat.completion", "created": 0, "model": "gpt-test",
+            "choices": [{"index": 0, "finish_reason": "stop",
+                         "message": {"role": "assistant", "content": "hello"}}],
+            "usage": {"prompt_tokens": 1200, "completion_tokens": 300, "total_tokens": 1500},
+        })
+    transport = httpx2.Client(transport=httpx2.MockTransport(respond))
+    with openai.OpenAI(api_key="test", base_url="https://example.test/v1", http_client=transport) as sdk:
+        wrapped = handle.instrument.openai(sdk)
+        with with_trace_context(TraceContext("trace", "request", "parent")):
+            result = wrapped.chat.completions.create(model="gpt-test", messages=[{"role": "user", "content": "hi"}])
+    assert result.choices[0].message.content == "hello"
+    assert len(events(handle)) == 1
+    assert events(handle)[0].attributes["prompt_tokens"] == 1200
+
+
+def test_langchain_provider_exclusion(handle):
+    pytest.importorskip("langchain_core")
+    handler = handle.instrument.langchain(exclude_llm_providers=["openai"])
+    with with_trace_context(TraceContext("trace", "request")):
+        handler.on_chat_model_start({}, [[]], run_id="one", metadata={"ls_provider": "openai"})
+        handler.on_llm_end({}, run_id="one")
+        handler.on_chat_model_start({}, [[]], run_id="two", metadata={"ls_provider": "openai"})
+        handler.on_llm_error(ValueError("failed"), run_id="two")
+        handler.on_chat_model_start({}, [[]], run_id="three", metadata={"ls_provider": "anthropic"})
+        handler.on_llm_end({}, run_id="three")
+    assert len(events(handle)) == 1
+    assert events(handle)[0].attributes["provider"] == "anthropic"
+
+
+def test_httpx2_async_trace_headers(handle):
+    httpx2 = pytest.importorskip("httpx2")
+    seen = []
+    def respond(request):
+        seen.append(request.headers)
+        return httpx2.Response(200, json={"ok": True})
+    async def run():
+        with with_trace_context(TraceContext("trace", "request", "parent")):
+            async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond)) as http:
+                assert (await http.get("https://example.test/")).status_code == 200
+    asyncio.run(run())
+    assert seen[0]["x-obyflow-trace-id"] == "trace"
+    assert seen[0]["x-obyflow-parent-span-id"]
