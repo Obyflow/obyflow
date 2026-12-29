@@ -322,6 +322,8 @@ class ObyflowInstrumentNamespace:
     chroma: Callable[..., Any]
     pgvector: Callable[..., Any]
     milvus: Callable[..., Any]
+    anthropic: Callable[..., Any]
+    gemini: Callable[..., Any]
     openai: Callable[..., Any]
     openai_embeddings: Callable[..., Any]
     anthropic_embeddings: Callable[..., Any]
@@ -369,7 +371,9 @@ def start(
     token: Optional[str] = None,
 ) -> ObyflowHandle:
     from .exporter import RemoteStore
-    from .instrumentation.openai_chat import instrument_openai_client
+    from .instrumentation.openai_chat import (
+        instrument_anthropic_client, instrument_gemini_client, instrument_openai_client,
+    )
     from .instrumentation.langchain import create_langchain_callback_handler
     from .instrumentation.log_handler import ObyflowLogHandler
     from .instrumentation.outbound_http import instrument_outbound_http
@@ -425,6 +429,8 @@ def start(
         ),
         pgvector=lambda cursor: instrument_pgvector_cursor(cursor, vector_ctx),
         milvus=lambda client: instrument_milvus_client(client, vector_ctx),
+        anthropic=lambda client: instrument_anthropic_client(client, vector_ctx),
+        gemini=lambda client: instrument_gemini_client(client, vector_ctx),
         openai=lambda client: instrument_openai_client(client, vector_ctx),
         openai_embeddings=lambda client: instrument_openai_embeddings_client(
             client, vector_ctx

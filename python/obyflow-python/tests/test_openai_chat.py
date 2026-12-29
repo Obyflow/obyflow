@@ -160,3 +160,48 @@ def test_httpx2_async_trace_headers(handle):
     asyncio.run(run())
     assert seen[0]["x-obyflow-trace-id"] == "trace"
     assert seen[0]["x-obyflow-parent-span-id"]
+
+
+def test_anthropic_stream(handle):
+    def stream():
+        yield NS(type="message_start", message=NS(model="claude-test", usage=NS(input_tokens=12)))
+        yield NS(type="content_block_delta", delta=NS(text="private"))
+        yield NS(type="message_delta", delta=NS(stop_reason="end_turn"), usage=NS(output_tokens=5))
+    wrapped = handle.instrument.anthropic(NS(messages=NS(create=lambda **_: stream())))
+    with with_trace_context(TraceContext("trace", "request")):
+        assert len(list(wrapped.messages.create(model="claude-test", stream=True))) == 3
+    attrs = events(handle)[0].attributes
+    assert attrs["provider"] == "anthropic"
+    assert attrs["prompt_tokens"] == 12
+    assert attrs["completion_tokens"] == 5
+    assert attrs["stop_reason"] == "end_turn"
+    assert attrs["time_to_first_token_ms"] is not None
+    assert "private" not in str(attrs)
+
+
+def test_gemini_sync_and_async_stream(handle):
+    def stream(**_):
+        yield NS(candidates=[NS(content=NS(text="private"))], usage_metadata=NS(prompt_token_count=9))
+        yield NS(candidates=[NS(finish_reason="STOP")], usage_metadata=NS(candidates_token_count=4))
+    async def async_stream(**_):
+        yield NS(candidates=[NS(content=NS(text="private"))], usage_metadata=NS(prompt_token_count=7))
+    async def generate(**_):
+        return NS(model_version="gemini-test", usage_metadata=NS(prompt_token_count=3, candidates_token_count=2))
+    sdk = NS(models=NS(generate_content_stream=stream), aio=NS(models=NS(
+        generate_content=generate, generate_content_stream=async_stream)))
+    wrapped = handle.instrument.gemini(sdk)
+    async def run():
+        with with_trace_context(TraceContext("trace", "request")):
+            assert len(list(wrapped.models.generate_content_stream(model="gemini-test"))) == 2
+            await wrapped.aio.models.generate_content(model="gemini-test")
+            result = wrapped.aio.models.generate_content_stream(model="gemini-test")
+            await result.__anext__()
+            await result.aclose()
+    asyncio.run(run())
+    rows = events(handle)
+    assert len(rows) == 3
+    assert rows[0].attributes["prompt_tokens"] == 9
+    assert rows[0].attributes["completion_tokens"] == 4
+    assert rows[0].attributes["time_to_first_token_ms"] is not None
+    assert rows[1].attributes["completion_tokens"] == 2
+    assert rows[2].attributes["status"] == "aborted"

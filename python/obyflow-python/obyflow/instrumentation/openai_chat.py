@@ -1,4 +1,4 @@
-"""Opt-in instrumentation for OpenAI chat completions."""
+"""Opt-in instrumentation for provider chat and content generation."""
 from __future__ import annotations
 
 import inspect
@@ -26,35 +26,59 @@ def _field(value: Any, name: str, default: Any = None) -> Any:
 
 
 class _Call:
-    def __init__(self, options: dict, args: tuple, kwargs: dict):
+    def __init__(self, options: dict, args: tuple, kwargs: dict, provider: str, streaming: bool = False):
         self.options = options
+        self.provider = provider
         self.model = kwargs.get("model") or "unknown"
-        self.streaming = bool(kwargs.get("stream"))
+        self.streaming = streaming or bool(kwargs.get("stream"))
         self.trace = get_active_trace_id()
         self.request = get_active_request_id()
         self.parent = get_active_span_id()
         self.started = time.monotonic()
         self.first_token = None
-        self.usage = None
+        self.usage = {}
         self.reason = None
         self.done = False
 
     def observe(self, result: Any) -> None:
-        self.model = _field(result, "model") or self.model
-        usage = _field(result, "usage")
+        message = _field(result, "message")
+        self.model = (_field(result, "model") or _field(message, "model")
+                      or _field(result, "model_version") or self.model)
+        usage = _field(result, "usage") or _field(message, "usage")
         if usage is not None:
-            self.usage = usage
-        choices = _field(result, "choices") or []
-        for choice in choices:
-            reason = _field(choice, "finish_reason")
-            if reason:
-                self.reason = reason
+            for key, names in (
+                ("prompt_tokens", ("prompt_tokens", "input_tokens")),
+                ("completion_tokens", ("completion_tokens", "output_tokens")),
+            ):
+                for name in names:
+                    value = _field(usage, name)
+                    if value is not None:
+                        self.usage[key] = value
+                        break
+        gemini_usage = _field(result, "usage_metadata")
+        if gemini_usage is not None:
+            for key, name in (("prompt_tokens", "prompt_token_count"),
+                              ("completion_tokens", "candidates_token_count")):
+                value = _field(gemini_usage, name)
+                if value is not None:
+                    self.usage[key] = value
+        self.reason = (_field(result, "stop_reason") or
+                       _field(_field(result, "delta"), "stop_reason") or self.reason)
+        if self.first_token is None and _field(result, "type") == "content_block_delta":
+            self.first_token = (time.monotonic() - self.started) * 1000
+        for choice in _field(result, "choices") or []:
+            self.reason = _field(choice, "finish_reason") or self.reason
             delta = _field(choice, "delta")
             if self.first_token is None and delta and (
-                _field(delta, "content") or _field(delta, "tool_calls")
-                or _field(delta, "refusal")
+                _field(delta, "content") or _field(delta, "tool_calls") or _field(delta, "refusal")
             ):
                 self.first_token = (time.monotonic() - self.started) * 1000
+        for candidate in _field(result, "candidates") or []:
+            self.reason = _field(candidate, "finish_reason") or self.reason
+            if self.first_token is None and _field(candidate, "content"):
+                self.first_token = (time.monotonic() - self.started) * 1000
+        if self.first_token is None and _field(result, "content"):
+            self.first_token = (time.monotonic() - self.started) * 1000
 
     def finish(self, status: str) -> None:
         if self.done:
@@ -71,7 +95,7 @@ class _Call:
                 "timestamp": datetime.now(timezone.utc).isoformat(),
                 "duration_ms": elapsed, "severity": "error" if status == "error" else None,
                 "attributes": {
-                    "provider": "openai", "model": self.model,
+                    "provider": self.provider, "model": self.model,
                     "prompt_tokens": _field(self.usage, "prompt_tokens"),
                     "completion_tokens": _field(self.usage, "completion_tokens"),
                     "latency_ms": elapsed, "stop_reason": self.reason, "status": status,
@@ -82,7 +106,7 @@ class _Call:
             opts["store"].insert(event)
         except Exception as exc:  # telemetry must never affect the application
             opts["store"].record_telemetry_failure(
-                operation="openai_chat.insert", service=opts["service"], reason=str(exc)
+                operation=self.provider + "_chat.insert", service=opts["service"], reason=str(exc)
             )
 
     def wrap_result(self, result: Any) -> Any:
@@ -160,9 +184,15 @@ class _AsyncStream(_Proxy):
 
     async def close(self):
         try:
-            return await self._target.close()
+            close = getattr(self._target, "close", None) or getattr(self._target, "aclose", None)
+            if close is not None:
+                result = close()
+                return await result if inspect.isawaitable(result) else result
         finally:
             self._call.finish("aborted")
+
+    async def aclose(self):
+        return await self.close()
 
     async def __aenter__(self):
         await self._target.__aenter__()
@@ -175,31 +205,62 @@ class _AsyncStream(_Proxy):
             self._call.finish("aborted")
 
 
-def instrument_openai_client(client: Any, context: Any) -> Any:
-    """Return a client proxy. Existing client resources are left untouched."""
-    options = {
+def _wrap_methods(resource: Any, methods: dict, options: dict, provider: str) -> Any:
+    overrides = {}
+    for name, streaming in methods.items():
+        original = getattr(resource, name, None)
+        if not callable(original):
+            continue
+
+        def make_create(method, is_streaming):
+            def create(*args, **kwargs):
+                call = _Call(options, args, kwargs, provider, is_streaming)
+                try:
+                    result = method(*args, **kwargs)
+                except BaseException:
+                    call.finish("error")
+                    raise
+                if inspect.isawaitable(result):
+                    async def resolve():
+                        try:
+                            value = await result
+                        except BaseException:
+                            call.finish("error")
+                            raise
+                        return call.wrap_result(value)
+                    return resolve()
+                return call.wrap_result(result)
+            return create
+
+        overrides[name] = make_create(original, streaming)
+    return _Proxy(resource, **overrides)
+
+
+def _options(context: Any) -> dict:
+    return {
         "service": context.service, "store": context.store,
         "deployment_id": context.deployment_id,
         "resource_attributes": context.resource_attributes,
     }
-    completions = client.chat.completions
 
-    def create(*args, **kwargs):
-        call = _Call(options, args, kwargs)
-        try:
-            result = completions.create(*args, **kwargs)
-        except BaseException:
-            call.finish("error")
-            raise
-        if inspect.isawaitable(result):
-            async def resolve():
-                try:
-                    value = await result
-                except BaseException:
-                    call.finish("error")
-                    raise
-                return call.wrap_result(value)
-            return resolve()
-        return call.wrap_result(result)
 
-    return _Proxy(client, chat=_Proxy(client.chat, completions=_Proxy(completions, create=create)))
+def instrument_openai_client(client: Any, context: Any) -> Any:
+    """Return a client proxy. Existing client resources are left untouched."""
+    completions = _wrap_methods(client.chat.completions, {"create": False}, _options(context), "openai")
+    return _Proxy(client, chat=_Proxy(client.chat, completions=completions))
+
+
+def instrument_anthropic_client(client: Any, context: Any) -> Any:
+    messages = _wrap_methods(client.messages, {"create": False}, _options(context), "anthropic")
+    return _Proxy(client, messages=messages)
+
+
+def instrument_gemini_client(client: Any, context: Any) -> Any:
+    methods = {"generate_content": False, "generate_content_stream": True}
+    options = _options(context)
+    overrides = {}
+    if hasattr(client, "models"):
+        overrides["models"] = _wrap_methods(client.models, methods, options, "gemini")
+    if hasattr(client, "aio"):
+        overrides["aio"] = _Proxy(client.aio, models=_wrap_methods(client.aio.models, methods, options, "gemini"))
+    return _Proxy(client, **overrides)

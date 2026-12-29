@@ -193,6 +193,23 @@ their events can be recorded. When the same client is used by LangChain, configu
 recording OpenAI calls twice. This excludes all OpenAI calls from that handler,
 so use it only when the OpenAI client is wrapped.
 
+### Anthropic and Gemini
+
+```ts
+import Anthropic from "@anthropic-ai/sdk";
+import { GoogleGenAI } from "@google/genai";
+
+const claude = obyflow.instrument.anthropic(new Anthropic());
+const gemini = obyflow.instrument.gemini(new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY }));
+// Use claude.messages.create(...) or gemini.models.generateContent(...).
+// Streaming uses messages.create({ ..., stream: true }) or models.generateContentStream(...).
+```
+
+Consume streams fully or stop iteration to record completion or abortion. Usage and
+time to first token are recorded when supplied by the provider. These wrappers do
+not capture prompt or response text. Exclude `anthropic` or `gemini` from
+LangChain instrumentation when the same calls are already wrapped.
+
 ### Application logs
 
 ```ts

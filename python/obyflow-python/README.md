@@ -168,3 +168,21 @@ The database is opened read-only. Events are redacted using the `obyflow.config.
 ## License
 
 MIT © Anupam Kumar
+
+
+### Anthropic and Gemini
+
+```python
+from anthropic import Anthropic
+from google import genai
+
+claude = handle.instrument.anthropic(Anthropic())
+gemini = handle.instrument.gemini(genai.Client())
+# Use claude.messages.create(...) or gemini.models.generate_content(...).
+# Streaming uses messages.create(..., stream=True) or models.generate_content_stream(...).
+```
+
+The Gemini asynchronous client is available through `gemini.aio`. Consume or
+close streams to record their outcome. Usage and time to first token are recorded
+when available. These wrappers do not capture prompt or response text. Exclude
+wrapped providers from the LangChain handler to avoid duplicate events.

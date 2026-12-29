@@ -44,3 +44,50 @@ describe("OpenAI chat instrumentation", () => {
     store.close();
   });
 });
+
+describe("Anthropic and Gemini instrumentation", () => {
+  it("records Anthropic stream usage and aborts", async () => {
+    const { instrumentAnthropic } = await import("./openai-chat.js");
+    const store = new SqliteStore(":memory:");
+    async function* stream() {
+      yield { type: "message_start", message: { model: "claude-test", usage: { input_tokens: 12 } } };
+      yield { type: "content_block_delta", delta: { text: "private" } };
+      yield { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 5 } };
+    }
+    const client = instrumentAnthropic({ messages: { create: async () => stream() } }, { service: "test", store });
+    await runWithTraceContext({ traceId: "trace", requestId: "request" }, async () => {
+      for await (const chunk of await client.messages.create()) void chunk;
+      for await (const chunk of await client.messages.create()) { void chunk; break; }
+    });
+    const rows = store.getByTraceId("trace");
+    expect(rows).toHaveLength(2);
+    expect(JSON.parse(rows[0].attributes)).toMatchObject({ provider: "anthropic", model: "claude-test",
+      prompt_tokens: 12, completion_tokens: 5, stop_reason: "end_turn", status: "success" });
+    expect(JSON.parse(rows[0].attributes).time_to_first_token_ms).toBeGreaterThanOrEqual(0);
+    expect(rows[0].attributes).not.toContain("private");
+    expect(JSON.parse(rows[1].attributes).status).toBe("aborted");
+    store.close();
+  });
+
+  it("records Gemini response and streamed usage", async () => {
+    const { instrumentGemini } = await import("./openai-chat.js");
+    const store = new SqliteStore(":memory:");
+    async function* stream() {
+      yield { candidates: [{ content: { parts: [{ text: "private" }] } }], usageMetadata: { promptTokenCount: 9 } };
+      yield { candidates: [{ finishReason: "STOP" }], usageMetadata: { candidatesTokenCount: 4 } };
+    }
+    const client = instrumentGemini({ models: {
+      generateContent: async () => ({ modelVersion: "gemini-test", usageMetadata: { promptTokenCount: 3, candidatesTokenCount: 2 } }),
+      generateContentStream: async () => stream(),
+    } }, { service: "test", store });
+    await runWithTraceContext({ traceId: "trace", requestId: "request" }, async () => {
+      await client.models.generateContent();
+      for await (const chunk of await client.models.generateContentStream()) void chunk;
+    });
+    const rows = store.getByTraceId("trace");
+    expect(rows).toHaveLength(2);
+    expect(JSON.parse(rows[0].attributes)).toMatchObject({ provider: "gemini", prompt_tokens: 3, completion_tokens: 2 });
+    expect(JSON.parse(rows[1].attributes)).toMatchObject({ provider: "gemini", prompt_tokens: 9, completion_tokens: 4, stop_reason: "STOP" });
+    store.close();
+  });
+});

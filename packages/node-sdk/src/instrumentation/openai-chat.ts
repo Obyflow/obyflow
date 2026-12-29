@@ -19,9 +19,10 @@ function field(value: unknown, key: string): any {
     : undefined;
 }
 
-export function instrumentOpenAI<T extends Resource>(client: T, options: Options): T {
-  const completions = client.chat.completions;
-  const create = (...args: any[]) => {
+function instrumentMethod(
+  method: (...args: any[]) => any, receiver: object, options: Options, provider: string,
+) {
+  return (...args: any[]) => {
     const started = performance.now();
     const trace = getActiveTraceId();
     const request = getActiveRequestId();
@@ -32,8 +33,33 @@ export function instrumentOpenAI<T extends Resource>(client: T, options: Options
     let firstToken: number | null = null;
     let done = false;
     function observe(result: unknown) {
-      model = field(result, "model") || model;
-      usage = field(result, "usage") ?? usage;
+      const message = field(result, "message");
+      model = field(result, "model") || field(message, "model") || field(result, "modelVersion") || model;
+      const nextUsage = field(result, "usage") ?? field(message, "usage");
+      const geminiUsage = field(result, "usageMetadata");
+      if (nextUsage) usage = {
+        ...(usage as object), ...nextUsage,
+        prompt_tokens: field(nextUsage, "prompt_tokens") ?? field(nextUsage, "input_tokens") ?? field(usage, "prompt_tokens"),
+        completion_tokens: field(nextUsage, "completion_tokens") ?? field(nextUsage, "output_tokens") ?? field(usage, "completion_tokens"),
+      };
+      if (geminiUsage) usage = {
+        prompt_tokens: field(geminiUsage, "promptTokenCount") ?? field(usage, "prompt_tokens"),
+        completion_tokens: field(geminiUsage, "candidatesTokenCount") ?? field(usage, "completion_tokens"),
+      };
+      reason = field(result, "stop_reason") || field(result, "delta")?.stop_reason || reason;
+      if (firstToken === null && field(result, "type") === "content_block_delta") {
+        firstToken = performance.now() - started;
+      }
+      const candidates = field(result, "candidates");
+      if (Array.isArray(candidates)) {
+        for (const candidate of candidates) {
+          reason = field(candidate, "finishReason") || reason;
+          if (firstToken === null && field(candidate, "content")) firstToken = performance.now() - started;
+        }
+      }
+      if (Array.isArray(field(result, "content")) && field(result, "content").length && firstToken === null) {
+        firstToken = performance.now() - started;
+      }
       const choices = field(result, "choices");
       if (!Array.isArray(choices)) return;
       for (const choice of choices) {
@@ -56,7 +82,7 @@ export function instrumentOpenAI<T extends Resource>(client: T, options: Options
           timestamp: new Date().toISOString(), duration_ms: elapsed,
           severity: status === "error" ? "error" : null,
           attributes: {
-            provider: "openai", model, prompt_tokens: field(usage, "prompt_tokens") ?? null,
+            provider, model, prompt_tokens: field(usage, "prompt_tokens") ?? null,
             completion_tokens: field(usage, "completion_tokens") ?? null,
             latency_ms: elapsed, stop_reason: reason, status, time_to_first_token_ms: firstToken,
           },
@@ -65,7 +91,7 @@ export function instrumentOpenAI<T extends Resource>(client: T, options: Options
         options.store.insert(event);
       } catch (error) {
         options.store.recordTelemetryFailure({
-          operation: "openai_chat.insert", service: options.service, reason: String(error),
+          operation: provider + "_chat.insert", service: options.service, reason: String(error),
         });
       }
     }
@@ -102,7 +128,7 @@ export function instrumentOpenAI<T extends Resource>(client: T, options: Options
     }
     let result;
     try {
-      result = completions.create(...args);
+      result = method.apply(receiver, args);
     } catch (error) {
       finish("error");
       throw error;
@@ -128,19 +154,39 @@ export function instrumentOpenAI<T extends Resource>(client: T, options: Options
     }
     return wrap(result);
   };
-  const wrappedCompletions = new Proxy(completions, {
+}
+
+function wrapMethods<T extends object>(
+  resource: T, methods: string[], options: Options, provider: string,
+): T {
+  const wrapped = new Map<string, (...args: any[]) => any>();
+  return new Proxy(resource, {
     get(target, key, receiver) {
-      return key === "create" ? create : Reflect.get(target, key, receiver);
+      const value = Reflect.get(target, key, receiver);
+      if (typeof key !== "string" || !methods.includes(key) || typeof value !== "function") return value;
+      if (!wrapped.has(key)) wrapped.set(key, instrumentMethod(value as (...args: any[]) => any, target, options, provider));
+      return wrapped.get(key);
     },
   });
-  const chat = new Proxy(client.chat, {
-    get(target, key, receiver) {
-      return key === "completions" ? wrappedCompletions : Reflect.get(target, key, receiver);
-    },
-  });
+}
+
+function replaceResource<T extends object>(client: T, key: string, resource: object): T {
   return new Proxy(client, {
-    get(target, key, receiver) {
-      return key === "chat" ? chat : Reflect.get(target, key, receiver);
+    get(target, prop, receiver) {
+      return prop === key ? resource : Reflect.get(target, prop, receiver);
     },
   });
+}
+
+export function instrumentOpenAI<T extends Resource>(client: T, options: Options): T {
+  const completions = wrapMethods(client.chat.completions, ["create"], options, "openai");
+  return replaceResource(client, "chat", replaceResource(client.chat, "completions", completions));
+}
+
+export function instrumentAnthropic<T extends { messages: object }>(client: T, options: Options): T {
+  return replaceResource(client, "messages", wrapMethods(client.messages, ["create"], options, "anthropic"));
+}
+
+export function instrumentGemini<T extends { models: object }>(client: T, options: Options): T {
+  return replaceResource(client, "models", wrapMethods(client.models, ["generateContent", "generateContentStream"], options, "gemini"));
 }
