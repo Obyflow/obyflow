@@ -65,6 +65,8 @@ const DEFAULT_MIN_BASELINE_BUCKETS = 3;
 const DEFAULT_Z_SCORE_THRESHOLD = 2;
 const DEFAULT_MIN_SAMPLE_SIZE = 1;
 const ZERO_STDDEV_Z_SCORE = 10;
+const FLAT_DURATION_SPREAD_RATIO = 0.05;
+const MIN_FLAT_DURATION_SPREAD_MS = 1;
 const MAD_CONSISTENCY_SCALE = 1.4826;
 
 export function mean(values: number[]): number {
@@ -127,6 +129,16 @@ export function zScoreOf(value: number, baseline: BaselineStats): number {
     return value > baseline.mean ? ZERO_STDDEV_Z_SCORE : -ZERO_STDDEV_Z_SCORE;
   }
   return (value - baseline.mean) / baseline.stddev;
+}
+
+export function durationZScoreOf(durationMs: number, baseline: BaselineStats): number {
+  if (baseline.stddev !== 0) return zScoreOf(durationMs, baseline);
+
+  // A zero MAD can also mean that most timings were identical. Allow jitter
+  // without changing the reported spread or exceeding the old flat-baseline score.
+  const spreadMs = Math.max(MIN_FLAT_DURATION_SPREAD_MS, baseline.mean * FLAT_DURATION_SPREAD_RATIO);
+  const score = (durationMs - baseline.mean) / spreadMs;
+  return Math.max(-ZERO_STDDEV_Z_SCORE, Math.min(ZERO_STDDEV_Z_SCORE, score));
 }
 
 export function classifySeverity(zScore: number): DeviationSeverity {
@@ -198,6 +210,14 @@ export function computeRollingBaseline(
   points: TimeSeriesPoint[],
   options: RollingBaselineOptions = {},
 ): RollingBaselineResult {
+  return scoreRollingBaseline(points, options, zScoreOf);
+}
+
+function scoreRollingBaseline(
+  points: TimeSeriesPoint[],
+  options: RollingBaselineOptions,
+  score: typeof zScoreOf,
+): RollingBaselineResult {
   const windowMs = options.windowMs ?? DEFAULT_WINDOW_MS;
   const baselineBuckets = options.baselineBuckets ?? DEFAULT_BASELINE_BUCKETS;
   const minBaselineBuckets =
@@ -252,7 +272,7 @@ export function computeRollingBaseline(
     priorBuckets.map((b) => b.value),
     useRobustStats,
   );
-  const zScore = zScoreOf(current.value, baseline);
+  const zScore = score(current.value, baseline);
   const severity = classifySeverity(zScore);
 
   return {
@@ -299,7 +319,7 @@ export function detectLatencyAnomaly(
       value: e.duration_ms as number,
       deployment_id: e.deployment_id,
     }));
-  const result = computeRollingBaseline(points, options);
+  const result = scoreRollingBaseline(points, options ?? {}, durationZScoreOf);
   return toAnomalyResult("duration_ms", service, result);
 }
 
@@ -369,7 +389,8 @@ export function contributesToAnomaly(
   }
   const value = eventValue(event, anomaly.metric);
   if (value === null) return false;
-  const zScore = zScoreOf(value, anomaly.baseline);
+  const score = anomaly.metric === "duration_ms" ? durationZScoreOf : zScoreOf;
+  const zScore = score(value, anomaly.baseline);
   return (
     Math.abs(zScore) >= zScoreThreshold && Math.sign(zScore) === Math.sign(anomaly.z_score)
   );

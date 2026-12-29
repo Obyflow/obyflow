@@ -1,6 +1,6 @@
 import { Event } from "../event-model/event.schema.js";
 import { CorrelatedTrace } from "../correlation/correlate.js";
-import { computeBaselineStats, zScoreOf } from "../anomaly/baseline.js";
+import { computeBaselineStats, durationZScoreOf } from "../anomaly/baseline.js";
 
 export type ChainStepKind = "chain" | "tool_call" | "llm_call";
 
@@ -202,7 +202,7 @@ function detectDurationRegressionSignal(
   const baseline = computeBaselineStats(historicalDurations);
   if (event.duration_ms <= baseline.mean) return null;
 
-  const zScore = zScoreOf(event.duration_ms, baseline);
+  const zScore = durationZScoreOf(event.duration_ms, baseline);
   if (zScore < options.durationRegressionZScoreThreshold) return null;
 
   return {
