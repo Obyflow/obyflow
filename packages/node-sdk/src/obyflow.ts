@@ -25,6 +25,7 @@ import {
 import { instrumentLangChain } from "./instrumentation/langchain.js";
 import { createPinoDestination, createWinstonTransport } from "./instrumentation/logs.js";
 import { RemoteStore, type RemoteExporterSettings } from "./exporter.js";
+import { LocalStore } from "./local-store.js";
 import type {
   CreateLangChainCallbackHandlerOptions,
   LangChainCallbackHandlerMethods,
@@ -79,17 +80,24 @@ function resolveRedactionConfig(explicit?: RedactionConfig): RedactionConfig {
   return DEFAULT_REDACTION_CONFIG;
 }
 
+function openStore(options: ObyflowStartOptions, redaction: RedactionConfig): SqliteStore {
+  const dbPath = options.dbPath ?? "obyflow.db";
+  if (options.endpoint) {
+    return new RemoteStore(dbPath, options.service, {
+      ...options.exporter,
+      endpoint: options.endpoint,
+      token: options.token,
+      redaction,
+    });
+  }
+  // No other connection can open, or lock, an in-memory database.
+  if (dbPath === ":memory:") return new SqliteStore(dbPath, redaction);
+  return new LocalStore(dbPath, options.service, redaction);
+}
+
 export function start(options: ObyflowStartOptions): ObyflowHandle {
   const redaction = resolveRedactionConfig(options.redaction);
-  const dbPath = options.dbPath ?? "obyflow.db";
-  const store = options.endpoint
-    ? new RemoteStore(dbPath, options.service, {
-        ...options.exporter,
-        endpoint: options.endpoint,
-        token: options.token,
-        redaction,
-      })
-    : new SqliteStore(dbPath, redaction);
+  const store = openStore(options, redaction);
 
   instrumentHttp({
     service: options.service,
@@ -130,7 +138,7 @@ export function start(options: ObyflowStartOptions): ObyflowHandle {
   }
 
   function stop(): void | Promise<void> {
-    if (store instanceof RemoteStore) return store.shutdown();
+    if (store instanceof RemoteStore || store instanceof LocalStore) return store.shutdown();
     store.close();
   }
 

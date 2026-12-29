@@ -1,0 +1,25 @@
+import { parentPort, workerData } from "node:worker_threads";
+import { SqliteStore, type Event } from "@obyflow/core";
+import type { LocalStoreWorkerData, WriteReply, WriteRequest } from "./local-store.js";
+
+const { dbPath, redaction, busyTimeoutMs } = workerData as LocalStoreWorkerData;
+let store: SqliteStore | undefined;
+
+function write({ events, telemetryFailures }: WriteRequest): WriteReply {
+  try {
+    store ??= new SqliteStore(dbPath, redaction, { busyTimeoutMs });
+    const parsed = events.map((event) => JSON.parse(event) as Event);
+    return { rejected: store.writeBuffered({ events: parsed, telemetryFailures }, busyTimeoutMs) };
+  } catch (err) {
+    return { error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+parentPort?.on("message", (message: WriteRequest | "close") => {
+  if (message !== "close") {
+    parentPort?.postMessage(write(message));
+    return;
+  }
+  store?.close();
+  parentPort?.close();
+});
