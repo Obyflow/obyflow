@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
-import type { Server } from "node:http";
+import { request, type Server } from "node:http";
 import { gzipSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
@@ -158,6 +158,43 @@ describe("collector", () => {
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ status: "ok" });
     expect((await post("/v1/traces", {}, { authorization: "Bearer secret" })).status).toBe(503);
+  });
+
+  it("ignores a query string for liveness without weakening route matching", async () => {
+    await listen("secret");
+    const response = await fetch(`${base}/healthz?probe=live&nonce=1`);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ status: "ok" });
+    expect((await fetch(`${base}/healthz-extra?probe=live`)).status).toBe(401);
+    expect((await post("/healthz?probe=live", {})).status).toBe(401);
+  });
+
+  it("does not occupy an ingestion slot while a health probe body is still open", async () => {
+    await listen("secret", 1);
+    const probe = request(`${base}/healthz`, {
+      method: "GET",
+      headers: { "content-length": "1" },
+      agent: false,
+    });
+    const health = new Promise<number | undefined>((resolve, reject) => {
+      probe.once("response", (response) => {
+        response.resume();
+        response.once("end", () => resolve(response.statusCode));
+        response.once("error", reject);
+      });
+      probe.once("error", reject);
+    });
+    // Send only headers, keeping the body open until after an ingestion request finishes.
+    try {
+      probe.flushHeaders();
+      expect(await health).toBe(200);
+      const ingest = await post("/v1/traces", otlp([otelSpan]), { authorization: "Bearer secret" });
+      expect(ingest.status).toBe(200);
+      expect(await ingest.json()).toEqual({});
+      expect(store.getByTraceId(TRACE)).toHaveLength(1);
+    } finally {
+      probe.destroy();
+    }
   });
 
   it("keeps authentication and existing route handling for non-health requests", async () => {
