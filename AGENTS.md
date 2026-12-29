@@ -23,6 +23,8 @@ pnpm lint
 pnpm --filter @obyflow/core test   # one package
 ```
 
+Building a single package's tests may require `pnpm build` at the root first, so its workspace dependencies are built.
+
 Python, run from `python/obyflow-python` inside a virtual environment:
 
 ```bash
