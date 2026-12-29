@@ -77,14 +77,70 @@ function emitOutboundEvent(
   }
 }
 
+/** Add trace headers without mutating the caller's options or raw header list. */
+function withTraceHeaders(args: unknown[], headers: Record<string, string>): unknown[] {
+  const first = args[0];
+  const hasUrl =
+    typeof first === "string" ||
+    first instanceof URL ||
+    Boolean(
+      first && typeof first === "object" && "href" in first && "protocol" in first &&
+      !("auth" in first) && !("path" in first),
+    );
+  const optionsIndex = hasUrl ? 1 : 0;
+  const input = args[optionsIndex];
+  if (input !== undefined && input !== null && typeof input !== "function" && typeof input !== "object") {
+    return args; // Let Node handle invalid overloads.
+  }
+  if (!hasUrl && (input === null || typeof input !== "object")) return args;
+
+  const options = (input && typeof input === "object" ? input : {}) as http.RequestOptions;
+  const originalHeaders = options.headers;
+  if (originalHeaders != null && typeof originalHeaders !== "object") return args;
+  let mergedHeaders: http.RequestOptions["headers"];
+
+  if (Array.isArray(originalHeaders)) {
+    const flatHeaders: unknown[] = [];
+    if (Array.isArray(originalHeaders[0])) {
+      for (const pair of originalHeaders) {
+        if (!Array.isArray(pair) || pair.length !== 2) return args;
+        flatHeaders.push(pair[0], pair[1]);
+      }
+    } else {
+      flatHeaders.push(...originalHeaders);
+    }
+    if (flatHeaders.length % 2 !== 0) return args;
+    const rawHeaders: string[] = [];
+    for (let i = 0; i < flatHeaders.length; i += 2) {
+      const name = flatHeaders[i];
+      if (typeof name !== "string") return args;
+      if (!Object.hasOwn(headers, name.toLowerCase())) {
+        rawHeaders.push(name, flatHeaders[i + 1] as string);
+      }
+    }
+    for (const [name, value] of Object.entries(headers)) rawHeaders.push(name, value);
+    mergedHeaders = rawHeaders;
+  } else {
+    mergedHeaders = Object.fromEntries(
+      Object.entries(originalHeaders ?? {}).filter(([name]) => !Object.hasOwn(headers, name.toLowerCase())),
+    );
+    Object.assign(mergedHeaders, headers);
+  }
+
+  const patchedOptions = { ...options, headers: mergedHeaders };
+  if (!hasUrl) return [patchedOptions, ...args.slice(1)];
+  if (typeof input === "function") return [first, patchedOptions, ...args.slice(1)];
+  return [first, patchedOptions, ...args.slice(2)];
+}
+
 function wrapRequestFn(
   original: typeof http.request,
 ): typeof http.request {
   return function patchedRequest(this: unknown, ...args: unknown[]): http.ClientRequest {
-    const req = (original as (...a: unknown[]) => http.ClientRequest).apply(this, args);
+    const request = original as (...a: unknown[]) => http.ClientRequest;
     const context = getActiveTraceContext();
     if (!context) {
-      return req;
+      return request.apply(this, args);
     }
 
     const spanId = newSpanId();
@@ -92,10 +148,23 @@ function wrapRequestFn(
     const traceId = context.traceId;
     const requestId = context.requestId;
 
-    req.setHeader("x-obyflow-trace-id", context.traceId);
-    req.setHeader("x-obyflow-parent-span-id", spanId);
-    const traceparent = formatTraceparent(context.traceId, spanId);
-    if (traceparent) req.setHeader("traceparent", traceparent);
+    const headers: Record<string, string> = {
+      "x-obyflow-trace-id": traceId,
+      "x-obyflow-parent-span-id": spanId,
+    };
+    const traceparent = formatTraceparent(traceId, spanId);
+    if (traceparent) headers.traceparent = traceparent;
+
+    // Node can serialize the headers during request construction (e.g. Expect
+    // or raw header arrays). Inject before creating the request, not afterward.
+    let requestArgs = args;
+    try {
+      for (const [name, value] of Object.entries(headers)) http.validateHeaderValue(name, value);
+      requestArgs = withTraceHeaders(args, headers);
+    } catch {
+      // A bad tracing header must not break the application's request.
+    }
+    const req = request.apply(this, requestArgs);
 
     const startedAt = Date.now();
     let method = "GET";
@@ -103,7 +172,18 @@ function wrapRequestFn(
     try {
       method = (req.method as string) ?? "GET";
       const protocol = req.protocol ?? "http:";
-      const host = req.getHeader("host") ?? req.host ?? "";
+      // Raw headers do not populate getHeader("host"); preserve the URL port.
+      const first = args[0];
+      const requestedUrl = typeof first === "string"
+        ? new URL(first)
+        : first && typeof first === "object" && "href" in first
+          ? new URL(String(first.href))
+          : null;
+      const requestOptions = (requestedUrl ? args[1] : first) as http.RequestOptions | undefined;
+      const fallbackHost = requestOptions?.hostname ?? requestOptions?.host ?? req.host ?? "";
+      const fallbackPort = requestOptions?.port;
+      const host = req.getHeader("host") ??
+        (requestedUrl ? requestedUrl.host : fallbackPort ? `${fallbackHost}:${fallbackPort}` : fallbackHost);
       url = `${protocol}//${host}${req.path ?? ""}`;
     } catch {
       url = "";
