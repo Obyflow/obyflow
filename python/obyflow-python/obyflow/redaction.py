@@ -22,10 +22,13 @@ _ASSIGNED_NAME = re.compile(
     r"(?<![A-Za-z0-9_-])([A-Za-z][A-Za-z0-9_-]*)"
     r"(?:\\{0,8}[\"'])?[ \t]*(?:=(?![=>])|:(?!:|//))[ \t]*"
 )
-# The closing quote has as many backslashes as the opening one. Quotes with more
-# belong to the value.
+# The closing quote has as many backslashes as the opening one (group 2). Before it,
+# a run of backslashes is read in pairs: twice (group 2 + 1) is a backslash in the
+# value, and one less before a quote is a quote in the value. A run that does not
+# end at a quote is part of the value.
 _ESCAPED_QUOTED_VALUE = re.compile(
-    r"(\\{1,8}[\"'])((?:(?!\1)\\+(?:[\"']|(?![\\\"']))|[^\\\r\n])*)\1"
+    r"((\\{1,8})[\"'])(?:(?=\\+[\"'])"
+    r"(?:\2\\\2\\|\2\\\2[\"']|(?!\1)\2[\"'])|\\+(?![\\\"'])|[^\\\r\n])*\1"
 )
 _QUOTED_VALUE = re.compile(r"([\"'])((?:\\.|(?!\1)[^\\\r\n])*)\1")
 _UNCLOSED_VALUE = re.compile(r"(\\{0,8}[\"'])(?![\"'\s])[^\r\n]+")
