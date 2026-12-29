@@ -16,6 +16,7 @@ import { createLLMAdapter } from "../llm/create-adapter.js";
 import { parseSince, parseTimeWindowOption } from "../render/time.js";
 import { renderInvestigationReport } from "../render/investigation.js";
 import { openExistingStore } from "../open-store.js";
+import { resolveCliTraceId } from "./trace-id.js";
 
 interface IncidentSummarizeCommandOptions {
   db: string;
@@ -156,8 +157,16 @@ export function registerIncidentCommand(program: Command): void {
 
         const store = openExistingStore(program, options.db);
         try {
+          const resolvedTraceId = resolveCliTraceId(store, traceId, {
+            scope: "incidents",
+            notFoundMessage: chalk.yellow(
+              `No recorded incident found for trace ${traceId}. It may not have been investigated yet, or it never crossed the incident-recording threshold.`,
+            ),
+          });
+          if (!resolvedTraceId) return;
+
           const updated = recordIncidentResolution(store, {
-            traceId,
+            traceId: resolvedTraceId,
             status: options.status as IncidentResolutionStatus,
             notes: options.notes ?? null,
             appliedRecommendation: options.recommendation ?? null,
@@ -166,7 +175,7 @@ export function registerIncidentCommand(program: Command): void {
           if (!updated) {
             console.log(
               chalk.yellow(
-                `No recorded incident found for trace ${traceId}. It may not have been investigated yet, or it never crossed the incident-recording threshold.`,
+                `No recorded incident found for trace ${resolvedTraceId}. It may not have been investigated yet, or it never crossed the incident-recording threshold.`,
               ),
             );
             process.exitCode = 1;
@@ -174,7 +183,7 @@ export function registerIncidentCommand(program: Command): void {
           }
 
           console.log(
-            chalk.green(`Recorded resolution for ${traceId}: ${options.status}`),
+            chalk.green(`Recorded resolution for ${resolvedTraceId}: ${options.status}`),
           );
           if (options.recommendation) {
             console.log(chalk.dim(`  applied fix: ${options.recommendation}`));

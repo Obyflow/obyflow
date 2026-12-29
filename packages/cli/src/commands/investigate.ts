@@ -15,6 +15,7 @@ import { createLLMAdapter } from "../llm/create-adapter.js";
 import { parseSince, parseTimeWindowOption } from "../render/time.js";
 import { renderInvestigationReport } from "../render/investigation.js";
 import { openExistingStore } from "../open-store.js";
+import { resolveCliTraceId } from "./trace-id.js";
 
 interface InvestigateCommandOptions {
   db: string;
@@ -69,6 +70,10 @@ export function registerInvestigateCommand(program: Command): void {
           }
           traceId = found;
           console.log(chalk.dim(`Most severe trace in window: ${traceId}\n`));
+        } else {
+          const resolved = resolveCliTraceId(store, traceId);
+          if (!resolved) return;
+          traceId = resolved;
         }
 
         const result = investigateTrace(store, traceId, {
