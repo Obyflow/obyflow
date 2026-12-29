@@ -19,10 +19,12 @@ interface BaseConfigOptions {
 
 const SETTABLE_KEYS = [
   "project.name",
+  "project.language",
   "storage.dbPath",
   "llm.provider",
   "llm.model",
   "redaction.enabled",
+  "redaction.applied_at",
 ] as const;
 
 function readOrDefaultConfig(options: BaseConfigOptions): { path: string; config: ObyflowConfig } {
