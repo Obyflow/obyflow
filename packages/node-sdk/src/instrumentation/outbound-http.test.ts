@@ -67,6 +67,7 @@ describe("node-sdk outbound http instrumentation", () => {
   it.each([
     { label: "Expect: 100-continue", headers: { Expect: "100-continue", "X-Obyflow-Trace-Id": "stale" } },
     { label: "raw header array", headers: ["Host", "localhost", "X-Test", "one", "X-Test", "two", "X-Obyflow-Trace-Id", "stale"] },
+    { label: "nested header array", headers: [["X-Test", "one"], ["X-Test", "two"], ["X-Obyflow-Trace-Id", "stale"]] },
   ])("injects headers before Node sends them ($label)", async ({ headers }) => {
     const store = new SqliteStore(":memory:");
     instrumentOutboundHttp({ service: "svc", store });
@@ -92,6 +93,43 @@ describe("node-sdk outbound http instrumentation", () => {
     );
     if (Array.isArray(headers)) expect(received["x-received-test"]).toBe("one, two");
     expect(JSON.stringify(headers)).toBe(originalHeaders);
+  });
+
+
+  it("supports cross-realm-style URL objects and records the target port with raw headers", async () => {
+    const store = new SqliteStore(":memory:");
+    instrumentOutboundHttp({ service: "svc", store });
+    const target = new URL(`${baseUrl}/p`);
+    const urlLike = Object.create({
+      get href() { return target.href; },
+      get protocol() { return target.protocol; },
+      get hostname() { return target.hostname; },
+      get port() { return target.port; },
+      get pathname() { return target.pathname; },
+      get search() { return target.search; },
+      get hash() { return target.hash; },
+      get username() { return target.username; },
+      get password() { return target.password; },
+      get host() { return target.host; },
+    }) as URL;
+    expect(urlLike instanceof URL).toBe(false);
+    const traceId = "c".repeat(32);
+    const received = await runWithTraceContext(
+      { traceId, requestId: "req-url-like", spanId: "d".repeat(16) },
+      () => new Promise<http.IncomingHttpHeaders>((resolve, reject) => {
+        const req = http.request(urlLike, { headers: ["X-Test", "one"] }, (res) => {
+          res.resume();
+          res.on("end", () => resolve(res.headers));
+        });
+        req.on("error", reject);
+        req.end();
+      }),
+    );
+    expect(received["x-received-trace-id"]).toBe(traceId);
+    const rows = store.getByTraceId(traceId);
+    expect(rows.length).toBeGreaterThanOrEqual(1);
+    const attrs = JSON.parse(rows[0].attributes as unknown as string);
+    expect(attrs.url).toBe(`${baseUrl}/p`);
   });
 
   it("does not inject headers or throw when no trace context is active", async () => {
