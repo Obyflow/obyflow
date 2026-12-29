@@ -134,7 +134,7 @@ describe("diagnoseChainSteps", () => {
     expect(result.signals[0].reason).toBe('Chain step "order-lookup-chain" failed');
   });
 
-  it("includes stop_reason in step_failed detail.message for failed LLM calls", () => {
+  it("includes error_message in step_failed detail.message for failed LLM calls", () => {
     const event = makeEvent({
       type: "llm_call",
       attributes: {
@@ -143,7 +143,8 @@ describe("diagnoseChainSteps", () => {
         run_id: "run-llm-1",
         parent_run_id: "run-1",
         status: "error",
-        stop_reason: "RateLimitError: 429 Too Many Requests",
+        stop_reason: null,
+        error_message: "RateLimitError: 429 Too Many Requests",
       },
     });
     const result = diagnoseChainSteps({ chains: [], tool_calls: [], llm_calls: [event] });
@@ -153,7 +154,53 @@ describe("diagnoseChainSteps", () => {
     expect(result.signals[0].detail.message).toBe("RateLimitError: 429 Too Many Requests");
   });
 
-  it("prefers result_preview and output_preview over stop_reason when present", () => {
+  it("falls back to stop_reason for legacy failed LLM calls without error_message", () => {
+    const event = makeEvent({
+      type: "llm_call",
+      attributes: {
+        model: "claude-sonnet-5",
+        provider: "anthropic",
+        run_id: "run-llm-legacy",
+        parent_run_id: "run-1",
+        status: "error",
+        stop_reason: "RateLimitError: 429 Too Many Requests",
+      },
+    });
+    const result = diagnoseChainSteps({ chains: [], tool_calls: [], llm_calls: [event] });
+    expect(result.detected).toBe(true);
+    expect(result.signals[0].type).toBe("step_failed");
+    expect(result.signals[0].detail.message).toBe("RateLimitError: 429 Too Many Requests");
+  });
+
+  it("prefers error_message over stop_reason when both are present", () => {
+    const event = makeEvent({
+      type: "llm_call",
+      attributes: {
+        model: "claude-sonnet-5",
+        status: "error",
+        error_message: "dedicated error message",
+        stop_reason: "fallback stop reason",
+      },
+    });
+    const result = diagnoseChainSteps({ chains: [], tool_calls: [], llm_calls: [event] });
+    expect(result.signals[0].detail.message).toBe("dedicated error message");
+  });
+
+  it("prefers result_preview over stop_reason when present", () => {
+    const event = makeEvent({
+      type: "tool_call",
+      attributes: {
+        tool_name: "search_orders",
+        status: "error",
+        result_preview: "explicit tool result error",
+        stop_reason: "fallback stop reason",
+      },
+    });
+    const result = diagnoseChainSteps({ chains: [], tool_calls: [event], llm_calls: [] });
+    expect(result.signals[0].detail.message).toBe("explicit tool result error");
+  });
+
+  it("prefers output_preview over stop_reason when present", () => {
     const event = makeEvent({
       type: "llm_call",
       attributes: {
@@ -165,6 +212,50 @@ describe("diagnoseChainSteps", () => {
     });
     const result = diagnoseChainSteps({ chains: [], tool_calls: [], llm_calls: [event] });
     expect(result.signals[0].detail.message).toBe("explicit output error");
+  });
+
+  it("caps long failure messages to 500 characters", () => {
+    const event = makeEvent({
+      type: "llm_call",
+      attributes: {
+        model: "claude-sonnet-5",
+        status: "error",
+        error_message: "x".repeat(20_000),
+      },
+    });
+    const result = diagnoseChainSteps({ chains: [], tool_calls: [], llm_calls: [event] });
+    const message = result.signals[0].detail.message;
+    expect(typeof message).toBe("string");
+    expect((message as string).length).toBeLessThanOrEqual(500);
+    expect((message as string).endsWith("…")).toBe(true);
+  });
+
+  it("redacts secrets in detail.message before capping message length", () => {
+    const prefix = "a".repeat(490);
+    const secret = "sk_live_super_secret_token_987654321";
+    const event = makeEvent({
+      type: "llm_call",
+      attributes: {
+        model: "claude-sonnet-5",
+        status: "error",
+        error_message: `${prefix} Bearer ${secret} ${"b".repeat(20_000)}`,
+      },
+    });
+    const result = diagnoseChainSteps(
+      { chains: [], tool_calls: [], llm_calls: [event] },
+      [],
+      {
+        redactionConfig: {
+          enabled: true,
+          fields: ["password", "token", "authorization", "creditcard", "ssn", "apikey"],
+          applied_at: "evidence",
+        },
+      },
+    );
+    const message = result.signals[0].detail.message as string;
+    expect(message.length).toBeLessThanOrEqual(500);
+    expect(message).not.toContain("sk_live");
+    expect(message).not.toContain(secret);
   });
 
   it("detects an LLM call step duration regression against a historical baseline", () => {

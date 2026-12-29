@@ -210,7 +210,7 @@ def test_chat_model_start_captures_model_provider(tmp_path):
     assert rows[0].attributes["provider"] == "anthropic"
 
 
-def test_llm_error_sets_status_error_and_stop_reason(tmp_path):
+def test_llm_error_sets_status_error_and_error_message(tmp_path):
     store = SqliteStore(tmp_path / "obyflow.db")
     ctx = FrameworkInstrumentationContext(service="rag-svc", store=store)
     handler = ObyflowLangChainCallbackHandler(ctx)
@@ -229,7 +229,8 @@ def test_llm_error_sets_status_error_and_stop_reason(tmp_path):
 
     rows = store.get_by_trace_id("trace-9")
     assert rows[0].attributes["status"] == "error"
-    assert "rate limited" in rows[0].attributes["stop_reason"]
+    assert "rate limited" in rows[0].attributes["error_message"]
+    assert rows[0].attributes["stop_reason"] is None
     assert rows[0].severity == "error"
 
 

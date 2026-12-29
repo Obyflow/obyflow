@@ -48,6 +48,7 @@ export interface LlmCallDetails {
   promptTokens?: number | null;
   completionTokens?: number | null;
   stopReason?: string | null;
+  errorMessage?: string | null;
   status: "success" | "error";
   latencyMs?: number | null;
 }
