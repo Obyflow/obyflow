@@ -43,31 +43,30 @@ function emitOutboundEvent(
           ? "warn"
           : "info";
 
-  const event: Event = {
-    id: randomUUID(),
-    type: "trace",
-    trace_id: traceId,
-    span_id: spanId,
-    parent_span_id: parentSpanId,
-    request_id: requestId,
-    service: options.service,
-    host: null,
-    container: null,
-    deployment_id: options.deploymentId ?? null,
-    timestamp: new Date().toISOString(),
-    duration_ms: durationMs,
-    attributes: {
-      method,
-      url,
-      status_code: statusCode,
-      direction: "outbound",
-      error: error ? error.message : null,
-    },
-    resource_attributes: resolveResourceAttributes(options.resourceAttributes),
-    severity,
-  };
-
   try {
+    const event: Event = {
+      id: randomUUID(),
+      type: "trace",
+      trace_id: traceId,
+      span_id: spanId,
+      parent_span_id: parentSpanId,
+      request_id: requestId,
+      service: options.service,
+      host: null,
+      container: null,
+      deployment_id: options.deploymentId ?? null,
+      timestamp: new Date().toISOString(),
+      duration_ms: durationMs,
+      attributes: {
+        method,
+        url,
+        status_code: statusCode,
+        direction: "outbound",
+        error: error ? error.message : null,
+      },
+      resource_attributes: resolveResourceAttributes(options.resourceAttributes),
+      severity,
+    };
     options.store.insert(event);
   } catch (err) {
     options.store.recordTelemetryFailure({
@@ -110,35 +109,35 @@ function wrapRequestFn(
       url = "";
     }
 
-    req.on("response", (res: http.IncomingMessage) => {
-      const durationMs = Date.now() - startedAt;
+    const recordOutcome = (statusCode: number | null, error: Error | null): void => {
       emitOutboundEvent(
         method,
         url,
-        res.statusCode ?? null,
-        durationMs,
-        null,
+        statusCode,
+        Date.now() - startedAt,
+        error,
         traceId,
         requestId,
         spanId,
         parentSpanId,
       );
-    });
+    };
 
-    req.on("error", (err: Error) => {
-      const durationMs = Date.now() - startedAt;
-      emitOutboundEvent(
-        method,
-        url,
-        null,
-        durationMs,
-        err,
-        traceId,
-        requestId,
-        spanId,
-        parentSpanId,
-      );
-    });
+    // Wrap emit instead of adding listeners. Node discards an unread response only when nothing
+    // listens for "response", and raises an error only when nothing listens for "error".
+    const originalEmit = req.emit;
+    req.emit = function patchedEmit(
+      this: http.ClientRequest,
+      eventName: string | symbol,
+      ...eventArgs: unknown[]
+    ): boolean {
+      if (eventName === "response") {
+        recordOutcome((eventArgs[0] as http.IncomingMessage).statusCode ?? null, null);
+      } else if (eventName === "error") {
+        recordOutcome(null, eventArgs[0] as Error);
+      }
+      return Reflect.apply(originalEmit, this, [eventName, ...eventArgs]) as boolean;
+    };
 
     return req;
   } as typeof http.request;
