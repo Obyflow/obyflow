@@ -1,7 +1,15 @@
 import { describe, it, expect, afterEach } from "vitest";
+import { randomBytes } from "node:crypto";
+import { once } from "node:events";
 import http from "node:http";
+import https, { get as httpsGet } from "node:https";
 import { SqliteStore } from "@obyflow/core";
+import { runWithTraceContext } from "../context.js";
 import { instrumentHttp, _resetHttpInstrumentationForTests } from "./http.js";
+import {
+  instrumentOutboundHttp,
+  _resetOutboundHttpInstrumentationForTests,
+} from "./outbound-http.js";
 
 function request(
   port: number,
@@ -37,6 +45,48 @@ async function withServer(
 describe("node-sdk inbound http instrumentation", () => {
   afterEach(() => {
     _resetHttpInstrumentationForTests();
+    _resetOutboundHttpInstrumentationForTests();
+  });
+
+  it("links a named HTTPS get to a single inbound HTTPS request", async () => {
+    const store = new SqliteStore(":memory:");
+    instrumentHttp({ service: "server", store });
+    instrumentOutboundHttp({ service: "client", store });
+
+    // Use an ephemeral TLS pre-shared key so the test needs no certificate files.
+    const psk = randomBytes(32);
+    const tls = { maxVersion: "TLSv1.2", ciphers: "PSK-AES128-GCM-SHA256" } as const;
+    const clientTls = {
+      ...tls,
+      pskCallback: () => ({ identity: "client", psk }),
+      checkServerIdentity: () => undefined,
+    };
+    const server = https.createServer({ ...tls, pskCallback: () => psk }, (_req, res) => res.end("ok"));
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    try {
+      const address = server.address();
+      const port = typeof address === "object" && address ? address.port : 0;
+      const req = runWithTraceContext({ traceId: "trace-tls", requestId: "req-tls" }, () =>
+        httpsGet({ ...clientTls, host: "127.0.0.1", port, path: "/secure", agent: false }),
+      );
+      await once(req, "close");
+
+      const inbound = store.getByService("server");
+      const outbound = store.getByService("client");
+      expect(inbound).toHaveLength(1);
+      expect(outbound).toHaveLength(1);
+      expect(inbound[0].trace_id).toBe("trace-tls");
+      expect(inbound[0].parent_span_id).toBe(outbound[0].span_id);
+      expect(JSON.parse(inbound[0].attributes as unknown as string)).toEqual({
+        method: "GET", url: "/secure", status_code: 200,
+      });
+      expect(JSON.parse(outbound[0].attributes as unknown as string)).toMatchObject({
+        direction: "outbound", url: `https://127.0.0.1:${port}/secure`, status_code: 200,
+      });
+    } finally {
+      server.close();
+    }
   });
 
   it("generates a new trace_id when no incoming trace header is present", async () => {

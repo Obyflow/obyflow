@@ -86,8 +86,21 @@ def test_wsgi_middleware_propagates_inbound_trace_id(tmp_path: Path):
         store.close()
 
 
-@pytest.mark.parametrize("consume", ["all", "partial", "none", "error"])
-def test_wsgi_middleware_closes_response_and_records_once(tmp_path: Path, consume):
+@pytest.mark.parametrize(
+    ("consume", "status", "code", "severity"),
+    [
+        ("all", "200 OK", 200, "info"),
+        ("partial", "200 OK", 200, "warn"),
+        ("partial", "404 Not Found", 404, "warn"),
+        ("partial", "503 Service Unavailable", 503, "error"),
+        ("none", "200 OK", 200, "warn"),
+        ("none", None, None, "warn"),
+        ("error", "200 OK", 500, "error"),
+    ],
+)
+def test_wsgi_middleware_closes_response_and_records_once(
+    tmp_path: Path, consume, status, code, severity
+):
     """WSGI response cleanup runs even if the server stops consuming the body."""
     from obyflow.context import get_active_trace_context
 
@@ -108,7 +121,8 @@ def test_wsgi_middleware_closes_response_and_records_once(tmp_path: Path, consum
 
     def app(environ, start_response):
         context_ids.append(get_active_trace_context().trace_id)
-        start_response("200 OK", [])
+        if status is not None:
+            start_response(status, [])
         return Body()
 
     store = SqliteStore(tmp_path / "obyflow.db")
@@ -134,7 +148,13 @@ def test_wsgi_middleware_closes_response_and_records_once(tmp_path: Path, consum
         rows = store.get_by_service("checkout")
         assert len(rows) == 1
         assert set(context_ids) == {rows[0].trace_id}
-        assert rows[0].attributes["status_code"] == (500 if consume == "error" else 200)
+        assert rows[0].attributes["status_code"] == code
+        assert rows[0].severity == severity
+        if consume in ("none", "partial"):
+            assert rows[0].attributes["aborted"] is True
+            assert rows[0].duration_ms > 0
+        else:
+            assert "aborted" not in rows[0].attributes
         assert get_active_trace_context() is None
     finally:
         store.close()

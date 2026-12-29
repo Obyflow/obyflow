@@ -41,6 +41,8 @@ app.wsgi_app = ObyflowWSGIMiddleware(app.wsgi_app, service="checkout-api", store
 
 Unlike the Node SDK, which auto-instruments any `http`-based server via a runtime patch installed by `start()`, Python's inbound HTTP tracing requires this explicit middleware registration by design (Node's global `http.Server.prototype.emit` patch has no equivalent that's safe across Python's various sync/async server models).
 
+If an ASGI task is cancelled or a WSGI response is closed before its iterable is exhausted, the trace records the elapsed time and `aborted: true` with severity `warn` or `error`. The trace keeps the response status, or records `status_code` as `null` if the application has not started a response.
+
 `start()` auto-instruments outbound HTTP, including automatic cross-service trace propagation (`x-obyflow-trace-id` / `x-obyflow-parent-span-id` headers), so traces stay linked across service boundaries with no manual header wiring.
 
 `handle.instrument` is pre-bound to `service`/`store`/`deployment_id`/`resource_attributes`, so vector-store and LangChain instrumentation don't need those threaded through every call site:
