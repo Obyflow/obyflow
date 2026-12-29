@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { SqliteStore, type RedactionConfig } from "@obyflow/core";
+import { SqliteStore, DEFAULT_REDACTION_CONFIG, type RedactionConfig } from "@obyflow/core";
 import { createMcpServer } from "./mcp.js";
 
 async function connect(dbPath: string): Promise<Client> {
@@ -136,6 +136,34 @@ describe("obyflow mcp", () => {
     expect(body.evidence.chain_step_diagnosis.signals).toHaveLength(1);
     expect(body.evidence.similar_historical_incidents).toHaveLength(1);
     expect(text).toContain("checkout-api");
+    expect(readFileSync(dbPath).equals(before)).toBe(true);
+    await client.close();
+  });
+
+  it("masks the exact #229 reproduction with default fields", async () => {
+    dir = mkdtempSync(join(tmpdir(), "obyflow-cli-mcp-"));
+    const dbPath = join(dir, "obyflow.db");
+    const redaction: RedactionConfig = { ...DEFAULT_REDACTION_CONFIG, applied_at: "evidence" };
+    writeFileSync(join(dir, "obyflow.config.json"), JSON.stringify({
+      project: { name: "test" }, storage: {}, llm: {}, redaction,
+    }));
+    const store = new SqliteStore(dbPath, redaction);
+    store.insert({
+      id: "exact", type: "error", trace_id: "exact", request_id: null,
+      service: "checkout-api", host: null, container: null, deployment_id: null,
+      timestamp: new Date().toISOString(), duration_ms: null, severity: "error",
+      attributes: {}, resource_attributes: { feature_flags: { api_token: "abc123" } },
+    });
+    store.close();
+    const before = readFileSync(dbPath);
+    const client = await connect(dbPath);
+    const response = await client.callTool({ name: "investigate_trace", arguments: { trace_id: "exact" } });
+    const text = textOf(response);
+    expect(response.isError).toBeFalsy();
+    expect(text).not.toContain("abc123");
+    expect(JSON.parse(text).evidence.what_changed).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: "feature_flag", to_value: '{"api_token":"[REDACTED]"}' }),
+    ]));
     expect(readFileSync(dbPath).equals(before)).toBe(true);
     await client.close();
   });
