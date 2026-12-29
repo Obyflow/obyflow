@@ -429,9 +429,15 @@ def start(
         ),
         pgvector=lambda cursor: instrument_pgvector_cursor(cursor, vector_ctx),
         milvus=lambda client: instrument_milvus_client(client, vector_ctx),
-        anthropic=lambda client: instrument_anthropic_client(client, vector_ctx),
-        gemini=lambda client: instrument_gemini_client(client, vector_ctx),
-        openai=lambda client: instrument_openai_client(client, vector_ctx),
+        anthropic=lambda client, capture_content=False: instrument_anthropic_client(
+            client, vector_ctx, capture_content, resolved_redaction
+        ),
+        gemini=lambda client, capture_content=False: instrument_gemini_client(
+            client, vector_ctx, capture_content, resolved_redaction
+        ),
+        openai=lambda client, capture_content=False: instrument_openai_client(
+            client, vector_ctx, capture_content, resolved_redaction
+        ),
         openai_embeddings=lambda client: instrument_openai_embeddings_client(
             client, vector_ctx
         ),

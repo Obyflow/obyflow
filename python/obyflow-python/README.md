@@ -184,5 +184,20 @@ gemini = handle.instrument.gemini(genai.Client())
 
 The Gemini asynchronous client is available through `gemini.aio`. Consume or
 close streams to record their outcome. Usage and time to first token are recorded
-when available. These wrappers do not capture prompt or response text. Exclude
+when available. These wrappers exclude prompt and response text by default. Exclude
 wrapped providers from the LangChain handler to avoid duplicate events.
+
+
+### Optional text capture
+
+Pass `capture_content=True` to a chat wrapper to collect text.
+
+```python
+client = handle.instrument.openai(OpenAI(), capture_content=True)
+```
+
+Captured text passes through the configured redactor before storage, even when
+storage redaction is disabled. Pattern-based redaction cannot guarantee removal
+of arbitrary secrets. Only text-bearing message/content fields are collected.
+Text over 65,536 characters per direction is omitted. Review your data handling
+requirements before enabling capture.

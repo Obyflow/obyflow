@@ -205,3 +205,22 @@ def test_gemini_sync_and_async_stream(handle):
     assert rows[0].attributes["time_to_first_token_ms"] is not None
     assert rows[1].attributes["completion_tokens"] == 2
     assert rows[2].attributes["status"] == "aborted"
+
+
+def test_opt_in_redacts_joined_stream(handle):
+    def stream(**_):
+        yield NS(choices=[NS(delta=NS(content="password="))])
+        yield NS(choices=[NS(delta=NS(content="secret123"))])
+    sdk = client(lambda **kwargs: stream(**kwargs))
+    plain = handle.instrument.openai(sdk)
+    captured = handle.instrument.openai(sdk, capture_content=True)
+    with with_trace_context(TraceContext("trace", "request")):
+        list(plain.chat.completions.create(messages=[{"content": "private"}], stream=True))
+        list(captured.chat.completions.create(messages=[{"content": "password=secret456"}], stream=True))
+    rows = events(handle)
+    assert "prompt_text" not in rows[0].attributes
+    attrs = rows[1].attributes
+    assert "[REDACTED]" in attrs["prompt_text"]
+    assert "[REDACTED]" in attrs["response_text"]
+    assert "secret123" not in str(attrs)
+    assert "secret456" not in str(attrs)

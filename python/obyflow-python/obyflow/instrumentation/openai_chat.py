@@ -10,6 +10,7 @@ from typing import Any
 from ..context import get_active_request_id, get_active_span_id, get_active_trace_id
 from ..events import validate_event
 from ..resource_attributes import resolve_resource_attributes
+from ..redaction import DEFAULT_REDACTION_CONFIG, RedactionConfig, redact_attributes
 
 
 class _Proxy:
@@ -23,6 +24,23 @@ class _Proxy:
 
 def _field(value: Any, name: str, default: Any = None) -> Any:
     return value.get(name, default) if isinstance(value, dict) else getattr(value, name, default)
+
+
+def _extract_text(value: Any, depth: int = 0) -> str:
+    """Follow text-bearing fields only, excluding tool arguments and binary data."""
+    if depth > 12:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (list, tuple)):
+        return "\n".join(part for item in value if (part := _extract_text(item, depth + 1)))
+    if value is None:
+        return ""
+    for key in ("choices", "candidates", "message", "delta", "content", "parts", "text"):
+        part = _extract_text(_field(value, key), depth + 1)
+        if part:
+            return part
+    return ""
 
 
 class _Call:
@@ -39,8 +57,19 @@ class _Call:
         self.usage = {}
         self.reason = None
         self.done = False
+        self.capture = options.get("capture_content") is True
+        self.prompt = _extract_text(kwargs.get("messages", kwargs.get("contents"))) if self.capture else ""
+        self.response = ""
+        self.response_overflow = False
 
     def observe(self, result: Any) -> None:
+        if self.capture and not self.response_overflow:
+            part = _extract_text(result)
+            if len(self.response) + len(part) > 65536:
+                self.response = ""
+                self.response_overflow = True
+            else:
+                self.response += part
         message = _field(result, "message")
         self.model = (_field(result, "model") or _field(message, "model")
                       or _field(result, "model_version") or self.model)
@@ -87,6 +116,17 @@ class _Call:
         elapsed = (time.monotonic() - self.started) * 1000
         opts = self.options
         try:
+            captured = {}
+            if self.capture:
+                if self.prompt and len(self.prompt) <= 65536:
+                    captured["prompt_text"] = self.prompt
+                if self.response and not self.response_overflow:
+                    captured["response_text"] = self.response
+                config = opts.get("redaction") or DEFAULT_REDACTION_CONFIG
+                # Capture always passes through redaction, even if storage redaction is disabled.
+                captured = redact_attributes(captured, RedactionConfig(
+                    enabled=True, fields=config.fields, applied_at=config.applied_at
+                ))
             event = validate_event({
                 "id": str(uuid.uuid4()), "type": "llm_call",
                 "trace_id": self.trace, "request_id": self.request,
@@ -100,6 +140,7 @@ class _Call:
                     "completion_tokens": _field(self.usage, "completion_tokens"),
                     "latency_ms": elapsed, "stop_reason": self.reason, "status": status,
                     "time_to_first_token_ms": self.first_token,
+                    **captured,
                 },
                 "resource_attributes": resolve_resource_attributes(opts.get("resource_attributes")),
             })
@@ -236,28 +277,32 @@ def _wrap_methods(resource: Any, methods: dict, options: dict, provider: str) ->
     return _Proxy(resource, **overrides)
 
 
-def _options(context: Any) -> dict:
+def _options(context: Any, capture_content: bool, redaction: RedactionConfig) -> dict:
     return {
         "service": context.service, "store": context.store,
+        "capture_content": capture_content, "redaction": redaction,
         "deployment_id": context.deployment_id,
         "resource_attributes": context.resource_attributes,
     }
 
 
-def instrument_openai_client(client: Any, context: Any) -> Any:
+def instrument_openai_client(client: Any, context: Any, capture_content: bool = False,
+                                redaction: RedactionConfig = DEFAULT_REDACTION_CONFIG) -> Any:
     """Return a client proxy. Existing client resources are left untouched."""
-    completions = _wrap_methods(client.chat.completions, {"create": False}, _options(context), "openai")
+    completions = _wrap_methods(client.chat.completions, {"create": False}, _options(context, capture_content, redaction), "openai")
     return _Proxy(client, chat=_Proxy(client.chat, completions=completions))
 
 
-def instrument_anthropic_client(client: Any, context: Any) -> Any:
-    messages = _wrap_methods(client.messages, {"create": False}, _options(context), "anthropic")
+def instrument_anthropic_client(client: Any, context: Any, capture_content: bool = False,
+                                redaction: RedactionConfig = DEFAULT_REDACTION_CONFIG) -> Any:
+    messages = _wrap_methods(client.messages, {"create": False}, _options(context, capture_content, redaction), "anthropic")
     return _Proxy(client, messages=messages)
 
 
-def instrument_gemini_client(client: Any, context: Any) -> Any:
+def instrument_gemini_client(client: Any, context: Any, capture_content: bool = False,
+                                redaction: RedactionConfig = DEFAULT_REDACTION_CONFIG) -> Any:
     methods = {"generate_content": False, "generate_content_stream": True}
-    options = _options(context)
+    options = _options(context, capture_content, redaction)
     overrides = {}
     if hasattr(client, "models"):
         overrides["models"] = _wrap_methods(client.models, methods, options, "gemini")

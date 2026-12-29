@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { validateEvent } from "@obyflow/core";
-import type { SqliteStore } from "@obyflow/core";
+import { validateEvent, redactAttributes, DEFAULT_REDACTION_CONFIG } from "@obyflow/core";
+import type { SqliteStore, RedactionConfig } from "@obyflow/core";
 import { getActiveTraceId, getActiveRequestId, getActiveSpanId } from "../context.js";
 import { resolveResourceAttributes, type ResourceAttributesInput } from "../resource-attributes.js";
 
@@ -9,7 +9,10 @@ interface Options {
   store: SqliteStore;
   deploymentId?: string | null;
   resourceAttributes?: ResourceAttributesInput;
+  redaction?: RedactionConfig;
 }
+
+export interface ChatCaptureOptions { captureContent?: boolean }
 
 type Resource = { chat: { completions: { create: (...args: any[]) => any } } };
 
@@ -19,8 +22,21 @@ function field(value: unknown, key: string): any {
     : undefined;
 }
 
+// Only follow text-bearing fields. Tool arguments, binary parts and metadata are excluded.
+function extractText(value: unknown, depth = 0): string {
+  if (depth > 12) return "";
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) return value.map((item) => extractText(item, depth + 1)).filter(Boolean).join("\n");
+  if (!value || typeof value !== "object") return "";
+  for (const key of ["choices", "candidates", "message", "delta", "content", "parts", "text"]) {
+    const part = extractText(field(value, key), depth + 1);
+    if (part) return part;
+  }
+  return "";
+}
+
 function instrumentMethod(
-  method: (...args: any[]) => any, receiver: object, options: Options, provider: string,
+  method: (...args: any[]) => any, receiver: object, options: Options, provider: string, capture: ChatCaptureOptions,
 ) {
   return (...args: any[]) => {
     const started = performance.now();
@@ -32,7 +48,21 @@ function instrumentMethod(
     let reason: string | null = null;
     let firstToken: number | null = null;
     let done = false;
+    const prompt = capture.captureContent === true
+      ? extractText(field(args[0], "messages") ?? field(args[0], "contents"))
+      : "";
+    let response = "";
+    let responseOverflow = false;
     function observe(result: unknown) {
+      if (capture.captureContent === true && !responseOverflow) {
+        const part = extractText(result);
+        if (response.length + part.length > 65536) {
+          response = "";
+          responseOverflow = true;
+        } else if (part) {
+          response += part;
+        }
+      }
       const message = field(result, "message");
       model = field(result, "model") || field(message, "model") || field(result, "modelVersion") || model;
       const nextUsage = field(result, "usage") ?? field(message, "usage");
@@ -85,6 +115,12 @@ function instrumentMethod(
             provider, model, prompt_tokens: field(usage, "prompt_tokens") ?? null,
             completion_tokens: field(usage, "completion_tokens") ?? null,
             latency_ms: elapsed, stop_reason: reason, status, time_to_first_token_ms: firstToken,
+            ...(capture.captureContent === true
+              ? redactAttributes({
+                  ...(prompt && prompt.length <= 65536 ? { prompt_text: prompt } : {}),
+                  ...(response && !responseOverflow ? { response_text: response } : {}),
+                }, { ...(options.redaction ?? DEFAULT_REDACTION_CONFIG), enabled: true })
+              : {}),
           },
           resource_attributes: resolveResourceAttributes(options.resourceAttributes),
         });
@@ -157,14 +193,14 @@ function instrumentMethod(
 }
 
 function wrapMethods<T extends object>(
-  resource: T, methods: string[], options: Options, provider: string,
+  resource: T, methods: string[], options: Options, provider: string, capture: ChatCaptureOptions,
 ): T {
   const wrapped = new Map<string, (...args: any[]) => any>();
   return new Proxy(resource, {
     get(target, key, receiver) {
       const value = Reflect.get(target, key, receiver);
       if (typeof key !== "string" || !methods.includes(key) || typeof value !== "function") return value;
-      if (!wrapped.has(key)) wrapped.set(key, instrumentMethod(value as (...args: any[]) => any, target, options, provider));
+      if (!wrapped.has(key)) wrapped.set(key, instrumentMethod(value as (...args: any[]) => any, target, options, provider, capture));
       return wrapped.get(key);
     },
   });
@@ -178,15 +214,15 @@ function replaceResource<T extends object>(client: T, key: string, resource: obj
   });
 }
 
-export function instrumentOpenAI<T extends Resource>(client: T, options: Options): T {
-  const completions = wrapMethods(client.chat.completions, ["create"], options, "openai");
+export function instrumentOpenAI<T extends Resource>(client: T, options: Options, capture: ChatCaptureOptions = {}): T {
+  const completions = wrapMethods(client.chat.completions, ["create"], options, "openai", capture);
   return replaceResource(client, "chat", replaceResource(client.chat, "completions", completions));
 }
 
-export function instrumentAnthropic<T extends { messages: object }>(client: T, options: Options): T {
-  return replaceResource(client, "messages", wrapMethods(client.messages, ["create"], options, "anthropic"));
+export function instrumentAnthropic<T extends { messages: object }>(client: T, options: Options, capture: ChatCaptureOptions = {}): T {
+  return replaceResource(client, "messages", wrapMethods(client.messages, ["create"], options, "anthropic", capture));
 }
 
-export function instrumentGemini<T extends { models: object }>(client: T, options: Options): T {
-  return replaceResource(client, "models", wrapMethods(client.models, ["generateContent", "generateContentStream"], options, "gemini"));
+export function instrumentGemini<T extends { models: object }>(client: T, options: Options, capture: ChatCaptureOptions = {}): T {
+  return replaceResource(client, "models", wrapMethods(client.models, ["generateContent", "generateContentStream"], options, "gemini", capture));
 }

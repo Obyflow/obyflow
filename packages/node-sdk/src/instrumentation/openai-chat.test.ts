@@ -91,3 +91,26 @@ describe("Anthropic and Gemini instrumentation", () => {
     store.close();
   });
 });
+
+it("captures only opt-in text and redacts joined streaming content", async () => {
+  const store = new SqliteStore(":memory:");
+  async function* stream() {
+    yield { choices: [{ delta: { content: "password=" } }] };
+    yield { choices: [{ delta: { content: "secret123" } }] };
+  }
+  const sdk = { chat: { completions: { create: async (_args: object) => stream() } } };
+  const plain = instrumentOpenAI(sdk, { service: "test", store });
+  const capture = instrumentOpenAI(sdk, { service: "test", store }, { captureContent: true });
+  await runWithTraceContext({ traceId: "trace", requestId: "request" }, async () => {
+    for await (const chunk of await plain.chat.completions.create({ messages: [{ content: "private" }] })) void chunk;
+    for await (const chunk of await capture.chat.completions.create({ messages: [{ content: "password=secret456" }] })) void chunk;
+  });
+  const rows = store.getByTraceId("trace");
+  expect(JSON.parse(rows[0].attributes).prompt_text).toBeUndefined();
+  const attrs = JSON.parse(rows[1].attributes);
+  expect(attrs.prompt_text).toContain("[REDACTED]");
+  expect(attrs.response_text).toContain("[REDACTED]");
+  expect(rows[1].attributes).not.toContain("secret123");
+  expect(rows[1].attributes).not.toContain("secret456");
+  store.close();
+});

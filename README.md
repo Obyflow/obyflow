@@ -186,7 +186,7 @@ const completion = await client.chat.completions.create({
 
 The wrapper records model, token usage, latency, finish reason and status. Streaming
 calls are recorded when iteration completes or is stopped. Request and response
-text are never captured by this wrapper. For streaming usage, request
+text are excluded by default. For streaming usage, request
 `stream_options: { include_usage: true }`. Close or fully consume streams so
 their events can be recorded. When the same client is used by LangChain, configure its handler with
 `obyflow.instrument.langchain({ excludeLlmProviders: ["openai"] })` to avoid
@@ -206,9 +206,22 @@ const gemini = obyflow.instrument.gemini(new GoogleGenAI({ apiKey: process.env.G
 ```
 
 Consume streams fully or stop iteration to record completion or abortion. Usage and
-time to first token are recorded when supplied by the provider. These wrappers do
-not capture prompt or response text. Exclude `anthropic` or `gemini` from
+time to first token are recorded when supplied by the provider. These wrappers exclude prompt and response text by default. Exclude `anthropic` or `gemini` from
 LangChain instrumentation when the same calls are already wrapped.
+
+### Optional text capture
+
+Pass `{ captureContent: true }` as the second argument to any chat wrapper:
+
+```ts
+const client = obyflow.instrument.openai(new OpenAI(), { captureContent: true });
+```
+
+Captured text is processed by the configured redactor before storage, even when
+storage redaction is disabled. Redaction detects configured patterns and cannot
+guarantee removal of arbitrary secrets. Only text-bearing message/content fields
+are collected. Text over 65,536 characters per direction is omitted. Review your
+redaction configuration and data handling requirements before enabling capture.
 
 ### Application logs
 

@@ -22,7 +22,7 @@ import {
   instrumentAnthropicEmbeddings,
   instrumentCohereEmbeddings,
 } from "./instrumentation/vectordb.js";
-import { instrumentOpenAI, instrumentAnthropic, instrumentGemini } from "./instrumentation/openai-chat.js";
+import { instrumentOpenAI, instrumentAnthropic, instrumentGemini, type ChatCaptureOptions } from "./instrumentation/openai-chat.js";
 import { instrumentLangChain } from "./instrumentation/langchain.js";
 import { createPinoDestination, createWinstonTransport } from "./instrumentation/logs.js";
 import { RemoteStore, type RemoteExporterSettings } from "./exporter.js";
@@ -50,9 +50,9 @@ export interface ObyflowVectorInstrumentation {
   chroma: <T extends Record<string, any>>(collection: T, collectionName?: string | null) => T;
   pgvector: <T extends { query: (...args: any[]) => any }>(client: T) => T;
   milvus: <T extends Record<string, any>>(client: T) => T;
-  anthropic: <T extends { messages: object }>(client: T) => T;
-  gemini: <T extends { models: object }>(client: T) => T;
-  openai: <T extends { chat: { completions: { create: (...args: any[]) => any } } }>(client: T) => T;
+  anthropic: <T extends { messages: object }>(client: T, capture?: ChatCaptureOptions) => T;
+  gemini: <T extends { models: object }>(client: T, capture?: ChatCaptureOptions) => T;
+  openai: <T extends { chat: { completions: { create: (...args: any[]) => any } } }>(client: T, capture?: ChatCaptureOptions) => T;
   openaiEmbeddings: <T extends { embeddings: { create: (...args: any[]) => any } }>(client: T) => T;
   anthropicEmbeddings: <T extends { embeddings: { create: (...args: any[]) => any } }>(client: T) => T;
   cohereEmbeddings: <T extends { embed: (...args: any[]) => any }>(client: T) => T;
@@ -114,6 +114,7 @@ export function start(options: ObyflowStartOptions): ObyflowHandle {
     store,
     deploymentId: options.deploymentId ?? null,
     resourceAttributes: options.resourceAttributes,
+    redaction,
   };
 
   function emit(
@@ -145,9 +146,9 @@ export function start(options: ObyflowStartOptions): ObyflowHandle {
     chroma: (collection, collectionName) => instrumentChroma(collection, vectorOptions, collectionName),
     pgvector: (client) => instrumentPgVector(client, vectorOptions),
     milvus: (client) => instrumentMilvus(client, vectorOptions),
-    anthropic: (client) => instrumentAnthropic(client, vectorOptions),
-    gemini: (client) => instrumentGemini(client, vectorOptions),
-    openai: (client) => instrumentOpenAI(client, vectorOptions),
+    anthropic: (client, capture) => instrumentAnthropic(client, vectorOptions, capture),
+    gemini: (client, capture) => instrumentGemini(client, vectorOptions, capture),
+    openai: (client, capture) => instrumentOpenAI(client, vectorOptions, capture),
     openaiEmbeddings: (client) => instrumentOpenAIEmbeddings(client, vectorOptions),
     anthropicEmbeddings: (client) => instrumentAnthropicEmbeddings(client, vectorOptions),
     cohereEmbeddings: (client) => instrumentCohereEmbeddings(client, vectorOptions),
