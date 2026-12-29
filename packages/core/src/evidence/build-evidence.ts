@@ -20,7 +20,7 @@ import {
   ChainStepDiagnosisOptions,
   ChainStepSignal,
 } from "./chain-diagnosis.js";
-import { buildEvidenceGraph, EvidenceGraph } from "./evidence-graph.js";
+import { buildEvidenceGraph, EvidenceGraph, redactMetricLabel } from "./evidence-graph.js";
 import { detectTelemetryGaps, TelemetryFailure, TelemetryHealthReport } from "../telemetry/health.js";
 import { detectWhatChanged, ChangeEvent } from "../change/what-changed.js";
 import { SimilarIncident } from "../incident/memory.js";
@@ -139,6 +139,7 @@ function scoreEvent(
   anomalies: AnomalyResult[],
   retrievalSignalsByEvent: Map<string, RetrievalSignal[]>,
   chainStepSignalsByEvent: Map<string, ChainStepSignal[]>,
+  redaction: RedactionConfig,
 ): { score: number; reason: string } {
   const chainStepSignals = chainStepSignalsByEvent.get(event.id);
   if (chainStepSignals && chainStepSignals.length > 0) {
@@ -173,7 +174,7 @@ function scoreEvent(
   if (anomalousMatch) {
     return {
       score: 70 + Math.min(20, Math.abs(anomalousMatch.z_score)),
-      reason: `contributes to anomalous ${anomalousMatch.metric} on ${anomalousMatch.service}`,
+      reason: `contributes to anomalous ${redactMetricLabel(anomalousMatch.metric, redaction)} on ${anomalousMatch.service}`,
     };
   }
 
@@ -241,9 +242,14 @@ export function buildEvidence(
   const maxItems = options.maxEvidenceItems ?? DEFAULT_MAX_EVIDENCE_ITEMS;
   const redactionConfig = options.redactionConfig ?? DEFAULT_REDACTION_CONFIG;
   const trace = redactEvidenceTrace(rawTrace, redactionConfig);
+  // Only chain diagnosis needs redacted historical events. Raw history is
+  // used for change detection, and the anomaly path never redacts it.
+  const historicalSteps = rawHistoricalEvents.filter((event) =>
+    event.type === "chain" || event.type === "tool_call" || event.type === "llm_call",
+  );
   const historicalEvents = redactionConfig.enabled
-    ? rawHistoricalEvents.map((event) => redactEvent(event, redactionConfig))
-    : rawHistoricalEvents;
+    ? historicalSteps.map((event) => redactEvent(event, redactionConfig))
+    : historicalSteps;
   const retrievalDiagnosis = diagnoseRetrievalLayer(
     trace,
     options.retrievalDiagnosisOptions,
@@ -260,14 +266,15 @@ export function buildEvidence(
     chainStepDiagnosis.signals,
   );
 
-  const scored = trace.events.map((event) => {
+  const scored = rawTrace.events.map((event, index) => {
     const { score, reason } = scoreEvent(
       event,
       anomalies,
       retrievalSignalsByEvent,
       chainStepSignalsByEvent,
+      redactionConfig,
     );
-    return { event, score, reason };
+    return { event: trace.events[index]!, score, reason };
   });
 
   scored.sort((a, b) => b.score - a.score);
@@ -289,9 +296,10 @@ export function buildEvidence(
   );
 
   const evidenceGraph = buildEvidenceGraph(
-    trace,
+    rawTrace,
     anomalies,
     new Set(evidence.map((item) => item.id)),
+    redactionConfig,
   );
 
   const telemetryHealth: TelemetryHealthReport = {
@@ -305,13 +313,15 @@ export function buildEvidence(
     gaps: detectTelemetryGaps(trace.events, trace.window),
   };
 
-  const whatChanged = detectWhatChanged(trace, historicalEvents, anomalies);
+  const whatChanged = detectWhatChanged(rawTrace, rawHistoricalEvents, anomalies, redactionConfig);
 
   return {
     trace_id: trace.trace_id,
     generated_at: new Date().toISOString(),
     summary: buildSummary(trace),
-    anomalies,
+    anomalies: redactionConfig.enabled
+      ? anomalies.map((anomaly) => ({ ...anomaly, metric: redactMetricLabel(anomaly.metric, redactionConfig) }))
+      : anomalies,
     evidence,
     redaction_applied: redactionConfig.enabled,
     retrieval_diagnosis: retrievalDiagnosis,
