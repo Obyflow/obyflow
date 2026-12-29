@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
 import { SqliteStore } from "@obyflow/core";
-import { instrumentPinecone, instrumentOpenAIEmbeddings } from "./vectordb.js";
+import { instrumentPinecone, instrumentQdrant, instrumentOpenAIEmbeddings } from "./vectordb.js";
 import { runWithTraceContext } from "../context.js";
 
 describe("node-sdk vectordb instrumentation", () => {
@@ -84,5 +84,29 @@ describe("node-sdk vectordb instrumentation", () => {
     expect(failures).toHaveLength(1);
     expect(failures[0].operation).toBe("vectordb.insert");
     expect(failures[0].reason).toBe("disk full");
+  });
+
+  it("stores a vector_op event with error severity when a qdrant search fails", async () => {
+    const store = new SqliteStore(":memory:");
+    const boom = new Error("connection refused");
+    const client = {
+      search: vi.fn().mockRejectedValue(boom),
+    };
+
+    instrumentQdrant(client, { service: "svc", store });
+
+    await runWithTraceContext({ traceId: "trace-err", requestId: "req-err" }, async () => {
+      await expect(client.search("docs", { vector: [1], limit: 1 })).rejects.toBe(boom);
+    });
+
+    const rows = store.getByTraceId("trace-err");
+    expect(rows).toHaveLength(1);
+    expect(rows[0].type).toBe("vector_op");
+    expect(rows[0].severity).toBe("error");
+    const attrs = JSON.parse(rows[0].attributes);
+    expect(attrs.db_provider).toBe("qdrant");
+    expect(attrs.operation).toBe("query");
+    expect(attrs.collection).toBe("docs");
+    expect(attrs.error_message).toBe("connection refused");
   });
 });

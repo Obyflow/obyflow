@@ -44,6 +44,7 @@ export const VectorOpAttributes = z.object({
   result_count: z.number().int().nonnegative().nullable().optional(),
   similarity_scores: z.array(z.number()).nullable().optional(),
   latency_ms: z.number().nonnegative().nullable().optional(),
+  error_message: z.string().nullable().optional(),
 });
 export type VectorOpAttributes = z.infer<typeof VectorOpAttributes>;
 

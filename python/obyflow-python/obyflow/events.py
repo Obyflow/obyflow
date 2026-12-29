@@ -43,6 +43,7 @@ class VectorOpAttributes(BaseModel):
     result_count: Optional[int] = Field(default=None, ge=0)
     similarity_scores: Optional[List[float]] = None
     latency_ms: Optional[float] = Field(default=None, ge=0)
+    error_message: Optional[str] = None
 
 
 class ChainAttributes(BaseModel):

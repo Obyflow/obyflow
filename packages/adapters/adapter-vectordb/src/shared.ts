@@ -1,11 +1,31 @@
 import { newSpanId } from "@obyflow/core";
 import { EmbeddingDetails, EmbeddingProvider, InstrumentationContext, VectorDbProvider, VectorOpDetails } from "./types.js";
 
+export function formatErrorMessage(err: unknown): string {
+  if (err instanceof Error) {
+    return err.message || err.name;
+  }
+  return String(err);
+}
+
 export function emitVectorOpEvent(
   ctx: InstrumentationContext,
   provider: VectorDbProvider,
   details: VectorOpDetails,
 ): void {
+  const attributes: Record<string, unknown> = {
+    operation: details.operation,
+    db_provider: provider,
+    collection: details.collection ?? null,
+    top_k: details.top_k ?? null,
+    filter: details.filter ?? null,
+    result_count: details.result_count ?? null,
+    similarity_scores: details.similarity_scores ?? null,
+    latency_ms: details.latency_ms ?? null,
+  };
+  if (details.error_message !== undefined) {
+    attributes.error_message = details.error_message;
+  }
   ctx.emit({
     type: "vector_op",
     trace_id: ctx.getTraceId ? ctx.getTraceId() : null,
@@ -17,18 +37,53 @@ export function emitVectorOpEvent(
     container: null,
     deployment_id: ctx.deploymentId ?? null,
     duration_ms: details.latency_ms ?? null,
-    severity: null,
-    attributes: {
-      operation: details.operation,
-      db_provider: provider,
-      collection: details.collection ?? null,
-      top_k: details.top_k ?? null,
-      filter: details.filter ?? null,
-      result_count: details.result_count ?? null,
-      similarity_scores: details.similarity_scores ?? null,
-      latency_ms: details.latency_ms ?? null,
-    },
+    severity: details.severity ?? null,
+    attributes,
   });
+}
+
+export async function traceVectorOp<T>(
+  ctx: InstrumentationContext,
+  provider: VectorDbProvider,
+  fn: () => Promise<T>,
+  buildBase: () => VectorOpDetails,
+  buildSuccess?: (result: T) => Partial<VectorOpDetails>,
+  shouldEmit?: () => boolean,
+): Promise<T> {
+  const startedAt = Date.now();
+  let result!: T;
+  let error: unknown;
+  let failed = false;
+  try {
+    result = await fn();
+    return result;
+  } catch (err) {
+    error = err;
+    failed = true;
+    throw err;
+  } finally {
+    if (!shouldEmit || shouldEmit()) {
+      const latencyMs = Date.now() - startedAt;
+      if (failed) {
+        try {
+          emitVectorOpEvent(ctx, provider, {
+            ...buildBase(),
+            latency_ms: latencyMs,
+            severity: "error",
+            error_message: formatErrorMessage(error),
+          });
+        } catch {
+          // Never mask the original application error if telemetry emission fails.
+        }
+      } else {
+        emitVectorOpEvent(ctx, provider, {
+          ...buildBase(),
+          ...(buildSuccess ? buildSuccess(result) : {}),
+          latency_ms: latencyMs,
+        });
+      }
+    }
+  }
 }
 
 export function emitEmbeddingEvent(

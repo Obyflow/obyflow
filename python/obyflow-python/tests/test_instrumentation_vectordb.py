@@ -9,9 +9,11 @@ from obyflow.context import TraceContext, reset_trace_context, set_trace_context
 from obyflow.instrumentation.vectordb import (
     VectorDbInstrumentationContext,
     instrument_chroma_collection,
+    instrument_milvus_client,
     instrument_openai_embeddings_client,
     instrument_pgvector_cursor,
     instrument_pinecone_index,
+    instrument_qdrant_client,
     instrument_weaviate_client,
 )
 
@@ -437,3 +439,228 @@ def test_pgvector_leaves_an_async_cursor_alone(pg):
     instrument, _ = pg
     raw = AsyncCursor()
     assert instrument(raw) is raw
+
+
+class _FailingClient:
+    def __init__(self, err: Exception):
+        self._err = err
+
+    def query(self, *args, **kwargs):
+        raise self._err
+
+    def search(self, *args, **kwargs):
+        raise self._err
+
+    def upsert(self, *args, **kwargs):
+        raise self._err
+
+    def add(self, *args, **kwargs):
+        raise self._err
+
+    def insert(self, *args, **kwargs):
+        raise self._err
+
+    def delete(self, *args, **kwargs):
+        raise self._err
+
+
+class _FailingPgCursor:
+    def __init__(self, err: Exception):
+        self._err = err
+        self.description = None
+
+    def execute(self, query, params=None):
+        raise self._err
+
+
+@pytest.mark.parametrize(
+    ("provider", "operation", "collection", "invoke"),
+    [
+        (
+            "pinecone",
+            "query",
+            "docs",
+            lambda ctx, err: instrument_pinecone_index(
+                _FailingClient(err), ctx, collection="docs"
+            ).query(top_k=3),
+        ),
+        (
+            "pinecone",
+            "upsert",
+            "docs",
+            lambda ctx, err: instrument_pinecone_index(
+                _FailingClient(err), ctx, collection="docs"
+            ).upsert(vectors=[{"id": "1"}]),
+        ),
+        (
+            "pinecone",
+            "delete",
+            "docs",
+            lambda ctx, err: instrument_pinecone_index(
+                _FailingClient(err), ctx, collection="docs"
+            ).delete(ids=["1"]),
+        ),
+        (
+            "qdrant",
+            "query",
+            "docs",
+            lambda ctx, err: instrument_qdrant_client(_FailingClient(err), ctx).search(
+                "docs", limit=5
+            ),
+        ),
+        (
+            "qdrant",
+            "upsert",
+            "docs",
+            lambda ctx, err: instrument_qdrant_client(_FailingClient(err), ctx).upsert(
+                "docs", points=[{"id": 1}]
+            ),
+        ),
+        (
+            "qdrant",
+            "delete",
+            "docs",
+            lambda ctx, err: instrument_qdrant_client(_FailingClient(err), ctx).delete(
+                "docs", points=[1]
+            ),
+        ),
+        (
+            "chroma",
+            "query",
+            "docs",
+            lambda ctx, err: instrument_chroma_collection(
+                _FailingClient(err), ctx, collection_name="docs"
+            ).query(n_results=3),
+        ),
+        (
+            "chroma",
+            "upsert",
+            "docs",
+            lambda ctx, err: instrument_chroma_collection(
+                _FailingClient(err), ctx, collection_name="docs"
+            ).add(ids=["1"]),
+        ),
+        (
+            "chroma",
+            "delete",
+            "docs",
+            lambda ctx, err: instrument_chroma_collection(
+                _FailingClient(err), ctx, collection_name="docs"
+            ).delete(ids=["1"]),
+        ),
+        (
+            "weaviate",
+            "query",
+            "Docs",
+            lambda ctx, err: instrument_weaviate_client(_FailingClient(err), ctx).query(
+                {"className": "Docs", "limit": 5}
+            ),
+        ),
+        (
+            "weaviate",
+            "upsert",
+            "Docs",
+            lambda ctx, err: instrument_weaviate_client(_FailingClient(err), ctx).upsert(
+                {"className": "Docs", "objects": [{"id": "1"}]}
+            ),
+        ),
+        (
+            "weaviate",
+            "delete",
+            "Docs",
+            lambda ctx, err: instrument_weaviate_client(_FailingClient(err), ctx).delete(
+                {"className": "Docs"}
+            ),
+        ),
+        (
+            "milvus",
+            "query",
+            "docs",
+            lambda ctx, err: instrument_milvus_client(_FailingClient(err), ctx).search(
+                collection_name="docs", limit=5
+            ),
+        ),
+        (
+            "milvus",
+            "upsert",
+            "docs",
+            lambda ctx, err: instrument_milvus_client(_FailingClient(err), ctx).insert(
+                collection_name="docs", data=[{"id": 1}]
+            ),
+        ),
+        (
+            "milvus",
+            "delete",
+            "docs",
+            lambda ctx, err: instrument_milvus_client(_FailingClient(err), ctx).delete(
+                collection_name="docs"
+            ),
+        ),
+        (
+            "pgvector",
+            "query",
+            "documents",
+            lambda ctx, err: instrument_pgvector_cursor(
+                _FailingPgCursor(err), ctx
+            ).execute("SELECT id, embedding <-> %s AS distance FROM documents", ([1, 2],)),
+        ),
+        (
+            "pgvector",
+            "upsert",
+            "documents",
+            lambda ctx, err: instrument_pgvector_cursor(
+                _FailingPgCursor(err), ctx
+            ).execute("INSERT INTO documents (embedding) VALUES (%s::vector)", ([1, 2],)),
+        ),
+        (
+            "pgvector",
+            "delete",
+            "documents",
+            lambda ctx, err: instrument_pgvector_cursor(
+                _FailingPgCursor(err), ctx
+            ).execute("DELETE FROM documents WHERE embedding <-> %s > 0.5", ([1, 2],)),
+        ),
+    ],
+)
+def test_failed_vector_operations_record_error_event(
+    tmp_path, provider, operation, collection, invoke
+):
+    store = SqliteStore(tmp_path / "obyflow.db")
+    ctx = VectorDbInstrumentationContext(service="svc", store=store)
+    boom = RuntimeError("connection refused")
+    token = set_trace_context(TraceContext(trace_id="trace-err", request_id="req-err"))
+    try:
+        with pytest.raises(RuntimeError) as exc_info:
+            invoke(ctx, boom)
+    finally:
+        reset_trace_context(token)
+
+    assert exc_info.value is boom
+    rows = store.get_by_trace_id("trace-err")
+    assert len(rows) == 1
+    event = rows[0]
+    assert event.type == "vector_op"
+    assert event.severity == "error"
+    assert event.duration_ms is not None and event.duration_ms >= 0
+    assert event.attributes["db_provider"] == provider
+    assert event.attributes["operation"] == operation
+    assert event.attributes["collection"] == collection
+    assert event.attributes["result_count"] is None
+    assert event.attributes["similarity_scores"] is None
+    assert event.attributes["error_message"] == "connection refused"
+
+
+def test_pgvector_non_vector_failure_does_not_record_event(tmp_path):
+    store = SqliteStore(tmp_path / "obyflow.db")
+    ctx = VectorDbInstrumentationContext(service="svc", store=store)
+    boom = RuntimeError("relation does not exist")
+    cursor = instrument_pgvector_cursor(_FailingPgCursor(boom), ctx)
+    token = set_trace_context(TraceContext(trace_id="trace-nonvec", request_id="req-nonvec"))
+    try:
+        with pytest.raises(RuntimeError) as exc_info:
+            cursor.execute("SELECT id FROM users")
+    finally:
+        reset_trace_context(token)
+
+    assert exc_info.value is boom
+    assert store.get_by_trace_id("trace-nonvec") == []

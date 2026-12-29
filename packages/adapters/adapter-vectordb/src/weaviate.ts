@@ -1,5 +1,5 @@
 import { InstrumentationContext, WeaviateClientLike } from "./types.js";
-import { emitVectorOpEvent, timeAsync } from "./shared.js";
+import { traceVectorOp } from "./shared.js";
 
 interface WeaviateQueryResult {
   data?: { Get?: Record<string, unknown[]> };
@@ -27,54 +27,65 @@ export function instrumentWeaviateClient<T extends WeaviateClientLike>(
 ): T {
   if (typeof client.query === "function") {
     const original = client.query.bind(client);
-    client.query = async (params: any) => {
-      const { result, latencyMs } = await timeAsync<WeaviateQueryResult>(() => original(params));
-      const items = result?.data?.Get
-        ? Object.values(result.data.Get).flat()
-        : result?.objects ?? [];
-      emitVectorOpEvent(ctx, "weaviate", {
-        operation: "query",
-        collection: params?.className ?? null,
-        top_k: params?.limit ?? null,
-        filter: params?.where ?? null,
-        result_count: Array.isArray(items) ? items.length : null,
-        similarity_scores: Array.isArray(items)
-          ? items
-              .map((item: unknown) => extractWeaviateSimilarityScore(item))
-              .filter((score): score is number => score !== null)
-          : null,
-        latency_ms: latencyMs,
-      });
-      return result;
-    };
+    client.query = async (params: any) =>
+      traceVectorOp<WeaviateQueryResult>(
+        ctx,
+        "weaviate",
+        () => original(params),
+        () => ({
+          operation: "query",
+          collection: params?.className ?? null,
+          top_k: params?.limit ?? null,
+          filter: params?.where ?? null,
+        }),
+        (result) => {
+          const items = result?.data?.Get
+            ? Object.values(result.data.Get).flat()
+            : result?.objects ?? [];
+          return {
+            result_count: Array.isArray(items) ? items.length : null,
+            similarity_scores: Array.isArray(items)
+              ? items
+                  .map((item: unknown) => extractWeaviateSimilarityScore(item))
+                  .filter((score): score is number => score !== null)
+              : null,
+          };
+        },
+      );
   }
 
   if (typeof client.upsert === "function") {
     const original = client.upsert.bind(client);
-    client.upsert = async (params: any) => {
-      const { result, latencyMs } = await timeAsync(() => original(params));
-      const objects = params?.objects ?? [];
-      emitVectorOpEvent(ctx, "weaviate", {
-        operation: "upsert",
-        collection: params?.className ?? null,
-        result_count: Array.isArray(objects) ? objects.length : null,
-        latency_ms: latencyMs,
-      });
-      return result;
-    };
+    client.upsert = async (params: any) =>
+      traceVectorOp(
+        ctx,
+        "weaviate",
+        () => original(params),
+        () => ({
+          operation: "upsert",
+          collection: params?.className ?? null,
+        }),
+        () => {
+          const objects = params?.objects ?? [];
+          return {
+            result_count: Array.isArray(objects) ? objects.length : null,
+          };
+        },
+      );
   }
 
   if (typeof client.delete === "function") {
     const original = client.delete.bind(client);
-    client.delete = async (params: any) => {
-      const { result, latencyMs } = await timeAsync(() => original(params));
-      emitVectorOpEvent(ctx, "weaviate", {
-        operation: "delete",
-        collection: params?.className ?? null,
-        latency_ms: latencyMs,
-      });
-      return result;
-    };
+    client.delete = async (params: any) =>
+      traceVectorOp(
+        ctx,
+        "weaviate",
+        () => original(params),
+        () => ({
+          operation: "delete",
+          collection: params?.className ?? null,
+        }),
+      );
   }
 
   return client;
