@@ -8,6 +8,9 @@ import { LLMConfigError } from "@obyflow/llm-core";
 import { createLLMAdapter } from "../llm/create-adapter.js";
 import { registerAskCommand } from "./ask.js";
 
+// With isolate: false, time-options.test.ts can load ask.js before this mock is registered.
+// Reset cached modules before imports so ask.js receives the mock regardless of test file order.
+vi.hoisted(() => vi.resetModules());
 vi.mock("../llm/create-adapter.js", () => ({ createLLMAdapter: vi.fn() }));
 
 describe("obyflow ask exit status", () => {
