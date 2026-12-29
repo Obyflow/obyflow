@@ -752,13 +752,21 @@ function parseStoredJson(raw: string, fallback: unknown): unknown {
   }
 }
 
+// attributes is typed as an object; valid-but-non-object JSON in a legacy
+// row ("null", "123", bare "NaN" sanitized to "null") must fall back to {}.
+function asAttributes(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
 export function rowToEvent(row: EventRow): Event {
   return {
     ...row,
     span_id: row.span_id ?? null,
     parent_span_id: row.parent_span_id ?? null,
     duration_ms: row.duration_ms,
-    attributes: parseStoredJson(row.attributes, {}),
+    attributes: asAttributes(parseStoredJson(row.attributes, {})),
     resource_attributes: row.resource_attributes
       ? parseStoredJson(row.resource_attributes, null)
       : null,

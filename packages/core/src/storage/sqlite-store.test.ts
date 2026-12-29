@@ -213,7 +213,10 @@ describe("SqliteStore", () => {
     VALUES ('evt_nan', 'log', 'trace_1', 's', '2026-01-01T00:00:00.000Z',
       '{"message":"m","score":NaN,"nested":{"limit":Infinity,"floor":-Infinity},"label":"NaN and Infinity stay text"}',
       '{"ratio":NaN}', 'error'),
-    ('evt_bad', 'log', 'trace_1', 's', '2026-01-01T00:00:01.000Z', 'not json', NULL, 'error');`);
+    ('evt_bad', 'log', 'trace_1', 's', '2026-01-01T00:00:01.000Z', 'not json', NULL, 'error'),
+    ('evt_null', 'log', 'trace_1', 's', '2026-01-01T00:00:02.000Z', 'null', NULL, 'error'),
+    ('evt_num', 'log', 'trace_1', 's', '2026-01-01T00:00:03.000Z', '123', NULL, 'error'),
+    ('evt_bare_nan', 'log', 'trace_1', 's', '2026-01-01T00:00:04.000Z', 'NaN', NULL, 'error');`);
     legacy.close();
 
     const legacyStore = new SqliteStore(dbPath, undefined, { readonly: true });
@@ -228,6 +231,10 @@ describe("SqliteStore", () => {
     expect(events[0].resource_attributes).toEqual({ ratio: null });
     // One malformed row does not crash the read.
     expect(events[1].attributes).toEqual({});
+    // Valid but non-object JSON also falls back to {}.
+    expect(events[2].attributes).toEqual({});
+    expect(events[3].attributes).toEqual({});
+    expect(events[4].attributes).toEqual({});
   });
 
   it("returns events for a trace ordered by timestamp ascending", () => {
