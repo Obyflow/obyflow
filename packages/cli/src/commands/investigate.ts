@@ -14,6 +14,7 @@ import type { LLMInvestigationResult } from "@obyflow/llm-core";
 import { createLLMAdapter } from "../llm/create-adapter.js";
 import { parseSince, parseTimeWindowOption } from "../render/time.js";
 import { renderInvestigationReport } from "../render/investigation.js";
+import { loadRedactionConfig } from "../render/redaction.js";
 import { openExistingStore } from "../open-store.js";
 import { resolveCliTraceId } from "./trace-id.js";
 
@@ -126,6 +127,8 @@ export function registerInvestigateCommand(program: Command): void {
             title: "Investigation",
             traceId,
             evidenceObject: result.evidence,
+            nearbyContext: result.trace.nearby_context,
+            redaction: loadRedactionConfig(options.cwd, options.config),
             confidence: result.confidence,
             llmResult,
             llmNote,

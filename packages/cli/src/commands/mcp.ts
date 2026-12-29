@@ -18,6 +18,7 @@ import { parseSince } from "../render/time.js";
 import { loadRedactionConfig } from "../render/redaction.js";
 
 const MAX_TRACE_EVENTS = 200;
+const MAX_NEARBY_EVENTS = 50;
 
 const sinceSchema = z.string().regex(/^\d+(m|h|d)$/, "Use formats like 15m, 2h, 1d");
 
@@ -70,7 +71,7 @@ export function createMcpServer(dbPath: string): McpServer {
     "investigate_trace",
     {
       description:
-        "Get the evidence for a root-cause investigation: the trace events, anomalies, changes, similar incidents and a confidence rating. Pass trace_id, or since to pick the trace with the most errors. Base conclusions only on this data and cite event ids.",
+        "Get the evidence for a root-cause investigation: the trace events, anomalies, changes, similar incidents and a confidence rating. nearby_context holds events of the same service that have no trace id, so they may be unrelated. Pass trace_id, or since to pick the trace with the most errors. Base conclusions only on this data and cite event ids.",
       inputSchema: {
         trace_id: z.string().optional(),
         since: sinceSchema.optional().describe("Used when trace_id is omitted"),
@@ -99,12 +100,19 @@ export function createMcpServer(dbPath: string): McpServer {
           redactEvent(event, redaction),
         );
 
+        const nearby = trace.nearby_context;
+        const nearbyContext = selectTraceEvents(nearby, MAX_NEARBY_EVENTS).map((event) =>
+          redactEvent(event, redaction),
+        );
+
         return textResult({
           trace_id: traceId,
           confidence,
           total_events: trace.events.length,
           omitted_events: allEvents.length - events.length,
           events,
+          nearby_context: nearbyContext,
+          omitted_nearby_events: nearby.length - nearbyContext.length,
           evidence,
         });
       }),

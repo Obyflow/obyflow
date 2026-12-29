@@ -342,6 +342,39 @@ export function detectMetricValueAnomaly(
   return toAnomalyResult(`metric:${metricName}`, service, result);
 }
 
+export type AnomalyEvent = Pick<
+  Event,
+  "type" | "service" | "duration_ms" | "severity" | "attributes"
+>;
+
+function eventValue(event: AnomalyEvent, metric: string): number | null {
+  if (metric === "duration_ms") return event.duration_ms;
+  if (event.type !== "metric" || metric !== `metric:${event.attributes?.["name"]}`) return null;
+  const value = event.attributes["value"];
+  return typeof value === "number" ? value : null;
+}
+
+/**
+ * Anomalies cover every request of a service. This tells whether one event is part of the
+ * anomaly: it failed, or its own value is out of the normal range on the same side.
+ */
+export function contributesToAnomaly(
+  event: AnomalyEvent,
+  anomaly: AnomalyResult,
+  zScoreThreshold: number = DEFAULT_Z_SCORE_THRESHOLD,
+): boolean {
+  if (!anomaly.is_anomalous || event.service !== anomaly.service) return false;
+  if (anomaly.metric === "error_rate") {
+    return event.severity === "error" || event.severity === "critical";
+  }
+  const value = eventValue(event, anomaly.metric);
+  if (value === null) return false;
+  const zScore = zScoreOf(value, anomaly.baseline);
+  return (
+    Math.abs(zScore) >= zScoreThreshold && Math.sign(zScore) === Math.sign(anomaly.z_score)
+  );
+}
+
 export function detectAnomalies(
   events: Event[],
   service: string,
