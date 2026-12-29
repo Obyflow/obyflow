@@ -359,6 +359,47 @@ describe("renderInvestigationReport", () => {
     expect(section).toContain("not part of this trace");
     expect(section).toContain("log-11");
     expect(section).toContain("2 more event(s)");
+    expect(section).toContain("cache refreshed");
     expect(report).toContain("(no evidence collected)");
+  });
+
+  it("shows a short redacted snippet for each nearby event that has one", () => {
+    const nearby = (id: string, overrides: Partial<Event>): Event => ({
+      id,
+      type: "log",
+      trace_id: null,
+      request_id: null,
+      service: "search-service",
+      host: null,
+      container: null,
+      deployment_id: null,
+      timestamp: new Date().toISOString(),
+      duration_ms: null,
+      attributes: {},
+      severity: null,
+      ...overrides,
+    });
+    const report = renderInvestigationReport({
+      title: "Investigation",
+      traceId: "t1",
+      evidenceObject: makeEvidenceObject(),
+      confidence: makeConfidence(),
+      llmResult: null,
+      llmNote: null,
+      nearbyContext: [
+        nearby("secret", { attributes: { message: "login failed password=hunter2 pin=4321" } }),
+        nearby("lines", { attributes: { message: "\u001b[31mfirst\u001b[39m\n  second" } }),
+        nearby("cut", { attributes: { message: `${"x".repeat(90)} token=abcdefghijklmnop` } }),
+        nearby("metric", { type: "metric", attributes: { name: "queue_depth", value: 7 } }),
+        nearby("empty", {}),
+      ],
+      redaction: { enabled: true, fields: ["password", "token", "pin"], applied_at: "evidence" },
+    });
+
+    expect(report).toContain("login failed password=[REDACTED] pin=[REDACTED]");
+    expect(report).toContain("first second");
+    expect(report).toContain("queue_depth = 7");
+    expect(report).toContain(`${"x".repeat(90)} token=[R…`);
+    for (const leaked of ["hunter2", "4321", "abc", "undefined"]) expect(report).not.toContain(leaked);
   });
 });

@@ -1,3 +1,4 @@
+import { stripVTControlCharacters } from "node:util";
 import chalk from "chalk";
 import type {
   Event,
@@ -11,8 +12,14 @@ import type {
   ChangeEvent,
   GitEnrichedChangeEvent,
   SimilarIncident,
+  RedactionConfig,
 } from "@obyflow/core";
-import { computeResolutionInsight, selectTraceEvents } from "@obyflow/core";
+import {
+  computeResolutionInsight,
+  redactAttributes,
+  selectTraceEvents,
+  DEFAULT_REDACTION_CONFIG,
+} from "@obyflow/core";
 import type { LLMInvestigationResult } from "@obyflow/llm-core";
 
 const confidenceColor: Record<string, (s: string) => string> = {
@@ -362,8 +369,23 @@ function renderSimilarHistoricalIncidents(incidents: SimilarIncident[]): string[
 }
 
 const MAX_NEARBY_EVENTS_SHOWN = 10;
+const MAX_NEARBY_MESSAGE_LENGTH = 100;
 
-function renderNearbyContext(events: Event[]): string[] {
+/** The event's message, or a metric's name and value, on one line. Redacted before it is cut. */
+function nearbySnippet(event: Event, redaction: RedactionConfig): string {
+  const { message, name, value } = event.attributes;
+  let text = typeof message === "string" ? message : "";
+  if (!text && event.type === "metric" && typeof name === "string") {
+    text = value === undefined ? name : `${name} = ${value}`;
+  }
+  const oneLine = stripVTControlCharacters(text).replace(/\s+/g, " ").trim();
+  const redacted = String(redactAttributes({ message: oneLine }, redaction)["message"]);
+  return redacted.length > MAX_NEARBY_MESSAGE_LENGTH
+    ? `${redacted.slice(0, MAX_NEARBY_MESSAGE_LENGTH - 1)}…`
+    : redacted;
+}
+
+function renderNearbyContext(events: Event[], redaction: RedactionConfig): string[] {
   if (events.length === 0) return [];
   const lines: string[] = [];
   lines.push("");
@@ -376,6 +398,8 @@ function renderNearbyContext(events: Event[]): string[] {
     lines.push(
       `  ${chalk.dim(shortId(event.id))}  ${chalk.bold(event.service)}  ${event.type}${sev}  ${chalk.dim(event.timestamp)}`,
     );
+    const snippet = nearbySnippet(event, redaction);
+    if (snippet) lines.push(`    ${snippet}`);
   }
   const remaining = events.length - MAX_NEARBY_EVENTS_SHOWN;
   if (remaining > 0) {
@@ -389,14 +413,24 @@ export interface InvestigationReportInput {
   traceId: string;
   evidenceObject: EvidenceObject;
   nearbyContext?: Event[];
+  /** Applied to `nearbyContext`, which is not redacted yet. */
+  redaction?: RedactionConfig;
   confidence: ConfidenceAssessment;
   llmResult: LLMInvestigationResult | null;
   llmNote: string | null;
 }
 
 export function renderInvestigationReport(input: InvestigationReportInput): string {
-  const { title, traceId, evidenceObject, nearbyContext = [], confidence, llmResult, llmNote } =
-    input;
+  const {
+    title,
+    traceId,
+    evidenceObject,
+    nearbyContext = [],
+    redaction = DEFAULT_REDACTION_CONFIG,
+    confidence,
+    llmResult,
+    llmNote,
+  } = input;
   const summary = evidenceObject.summary;
 
   const lines: string[] = [];
@@ -441,7 +475,7 @@ export function renderInvestigationReport(input: InvestigationReportInput): stri
     lines.push(...renderChainStepDiagnosis(evidenceObject.chain_step_diagnosis));
     lines.push(...renderEvidenceGraph(evidenceObject.evidence_graph));
     lines.push(...renderTelemetryHealth(evidenceObject.telemetry_health));
-    lines.push(...renderNearbyContext(nearbyContext));
+    lines.push(...renderNearbyContext(nearbyContext, redaction));
     lines.push("");
     lines.push(chalk.bold.cyan("Recommendation"));
     lines.push(llmResult.recommendation);
@@ -462,7 +496,7 @@ export function renderInvestigationReport(input: InvestigationReportInput): stri
     lines.push(...renderChainStepDiagnosis(evidenceObject.chain_step_diagnosis));
     lines.push(...renderEvidenceGraph(evidenceObject.evidence_graph));
     lines.push(...renderTelemetryHealth(evidenceObject.telemetry_health));
-    lines.push(...renderNearbyContext(nearbyContext));
+    lines.push(...renderNearbyContext(nearbyContext, redaction));
 
     if (llmNote) {
       lines.push("");

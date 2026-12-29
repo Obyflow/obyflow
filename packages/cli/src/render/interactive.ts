@@ -13,6 +13,7 @@ import type { LLMProvider } from "@obyflow/core";
 import { createLLMAdapter } from "../llm/create-adapter.js";
 import { parseSince } from "./time.js";
 import { renderInvestigationReport } from "./investigation.js";
+import { loadRedactionConfig } from "./redaction.js";
 
 const GRADIENT_FROM = [96, 165, 250];
 const GRADIENT_TO = [232, 121, 249];
@@ -206,6 +207,7 @@ async function handleQuestion(
           traceId,
           evidenceObject: result.evidence,
           nearbyContext: result.trace.nearby_context,
+          redaction: loadRedactionConfig(),
           confidence: result.confidence,
           llmResult,
           llmNote: null,

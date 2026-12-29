@@ -14,6 +14,7 @@ import type { LLMAdapter } from "@obyflow/llm-core";
 import { createLLMAdapter } from "../llm/create-adapter.js";
 import { parseSince, parseTimeWindowOption } from "../render/time.js";
 import { renderInvestigationReport } from "../render/investigation.js";
+import { loadRedactionConfig } from "../render/redaction.js";
 import { openExistingStore } from "../open-store.js";
 
 interface AskCommandOptions {
@@ -102,6 +103,7 @@ export function registerAskCommand(program: Command): void {
               traceId,
               evidenceObject: result.evidence,
               nearbyContext: result.trace.nearby_context,
+              redaction: loadRedactionConfig(options.cwd, options.config),
               confidence: result.confidence,
               llmResult,
               llmNote: null,
