@@ -1,11 +1,44 @@
 import http from "node:http";
 import https from "node:https";
 import { randomUUID } from "node:crypto";
+import type { Socket } from "node:net";
 import type { SqliteStore } from "@obyflow/core";
 import type { Event } from "@obyflow/core";
 import { extractInboundTraceHeaders, newSpanId, newTraceId } from "@obyflow/core";
 import { runWithTraceContext } from "../context.js";
 import { resolveResourceAttributes, ResourceAttributesInput } from "../resource-attributes.js";
+
+// Some Node versions omit "close" on responses queued behind another HTTP
+// request. One socket listener covers all pending responses without one listener
+// per pipelined request, which would otherwise trigger listener warnings.
+const pendingBySocket = new WeakMap<Socket, {
+  callbacks: Set<() => void>;
+  close: () => void;
+}>();
+
+function trackPendingResponse(socket: Socket, callback: () => void): () => void {
+  let pending = pendingBySocket.get(socket);
+  if (!pending) {
+    const callbacks = new Set<() => void>();
+    const close = () => {
+      pendingBySocket.delete(socket);
+      for (const onClose of callbacks) onClose();
+    };
+    pending = { callbacks, close };
+    pendingBySocket.set(socket, pending);
+    socket.once("close", close);
+  }
+
+  const entry = pending;
+  entry.callbacks.add(callback);
+  return () => {
+    entry.callbacks.delete(callback);
+    if (entry.callbacks.size === 0 && pendingBySocket.get(socket) === entry) {
+      pendingBySocket.delete(socket);
+      socket.removeListener("close", entry.close);
+    }
+  };
+}
 
 interface HttpInstrumentationOptions {
   service: string;
@@ -54,6 +87,7 @@ function wrapServerEmit(originalEmit: typeof http.Server.prototype.emit) {
     const record = (aborted: boolean) => {
       if (recorded) return;
       recorded = true;
+      untrackResponse();
       const currentOptions = activeOptions;
       if (!currentOptions) return;
 
@@ -94,6 +128,7 @@ function wrapServerEmit(originalEmit: typeof http.Server.prototype.emit) {
         });
       }
     };
+    const untrackResponse = trackPendingResponse(req.socket, () => record(!res.writableFinished));
     res.once("finish", () => record(false));
     res.once("close", () => record(!res.writableFinished));
 
