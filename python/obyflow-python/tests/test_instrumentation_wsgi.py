@@ -84,3 +84,57 @@ def test_wsgi_middleware_propagates_inbound_trace_id(tmp_path: Path):
         assert len(rows) == 1
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("consume", ["all", "partial", "none", "error"])
+def test_wsgi_middleware_closes_response_and_records_once(tmp_path: Path, consume):
+    """WSGI response cleanup runs even if the server stops consuming the body."""
+    from obyflow.context import get_active_trace_context
+
+    context_ids = []
+    close_calls = []
+
+    class Body:
+        def __iter__(self):
+            context_ids.append(get_active_trace_context().trace_id)
+            yield b"first"
+            if consume == "error":
+                raise RuntimeError("stream failed")
+            yield b"second"
+
+        def close(self):
+            context_ids.append(get_active_trace_context().trace_id)
+            close_calls.append(True)
+
+    def app(environ, start_response):
+        context_ids.append(get_active_trace_context().trace_id)
+        start_response("200 OK", [])
+        return Body()
+
+    store = SqliteStore(tmp_path / "obyflow.db")
+    try:
+        wrapped = ObyflowWSGIMiddleware(app, "checkout", store)
+        response = wrapped(
+            {"REQUEST_METHOD": "GET", "PATH_INFO": "/"},
+            lambda *args: None,
+        )
+
+        if consume == "all":
+            assert b"".join(response) == b"firstsecond"
+        elif consume == "partial":
+            assert next(iter(response)) == b"first"
+        elif consume == "error":
+            with pytest.raises(RuntimeError, match="stream failed"):
+                b"".join(response)
+
+        response.close()
+        response.close()
+
+        assert close_calls == [True]
+        rows = store.get_by_service("checkout")
+        assert len(rows) == 1
+        assert set(context_ids) == {rows[0].trace_id}
+        assert rows[0].attributes["status_code"] == (500 if consume == "error" else 200)
+        assert get_active_trace_context() is None
+    finally:
+        store.close()
