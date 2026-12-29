@@ -69,6 +69,10 @@ The read commands (`traces`, `logs`, `metrics`, `errors`, `usage`, `export`) acc
 
 The prune command removes events and telemetry failure records strictly older than the specified cutoff. Use `--dry-run` to show the counts without deleting anything; `--yes` confirms deletion. Incident history is retained so Obyflow can find similar past incidents.
 
+## Collector health checks
+
+`npx obyflow receive --db obyflow.db` accepts `GET /healthz` for liveness probes (for example, `curl http://127.0.0.1:4318/healthz`). It returns HTTP 200 and `{"status":"ok"}` without a bearer token, even when the ingestion queue is full. Ingestion routes still require authentication when a token is configured. This checks that the HTTP server responds, not database or ingestion readiness.
+
 ## Use with a coding agent (MCP)
 
 Let your coding agent investigate with its own model. No LLM provider, API key or model needs to be configured in Obyflow. Add this to your agent's MCP config, using an absolute database path:

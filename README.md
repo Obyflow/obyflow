@@ -185,6 +185,8 @@ logging.getLogger().addHandler(handle.instrument.log_handler())
 
 `obyflow receive` accepts OTLP/HTTP JSON on `/v1/traces` and `/v1/logs`, with optional gzip, up to 4 MB per request. Protobuf and gRPC are not supported.
 
+`GET /healthz` returns HTTP 200 with `{"status":"ok"}` without authentication, even when the ingestion queue is full. Use it as a liveness probe, not a storage readiness check.
+
 | OTLP | Obyflow |
 |---|---|
 | `service.name`, `deployment.id`, `host.name`, `container.id` | `service`, `deployment_id`, `host`, `container` |

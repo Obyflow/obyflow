@@ -149,6 +149,12 @@ export function createCollectorServer(options: CollectorOptions): http.Server {
   }
 
   return http.createServer((req, res) => {
+    // Liveness probes need neither ingestion credentials nor a queue slot.
+    if (req.method === "GET" && req.url?.split("?")[0] === "/healthz") {
+      req.resume();
+      send(res, 200, { status: "ok" });
+      return;
+    }
     if (pending >= maxPending) {
       req.resume();
       send(res, 503, { message: "Collector queue is full" });

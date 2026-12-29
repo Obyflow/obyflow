@@ -143,6 +143,32 @@ describe("collector", () => {
     expect((await post("/v1/metrics", {})).status).toBe(404);
   });
 
+  it.each([undefined, "secret"])("serves a minimal health response without authentication (token: %s)", async (token) => {
+    await listen(token);
+    const response = await fetch(`${base}/healthz`);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("application/json");
+    expect(await response.json()).toEqual({ status: "ok" });
+    expect(store.getByTraceId(TRACE)).toHaveLength(0);
+  });
+
+  it("serves health probes even when the collector queue is full", async () => {
+    await listen("secret", 0);
+    const response = await fetch(`${base}/healthz`);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ status: "ok" });
+    expect((await post("/v1/traces", {}, { authorization: "Bearer secret" })).status).toBe(503);
+  });
+
+  it("keeps authentication and existing route handling for non-health requests", async () => {
+    await listen("secret");
+    expect((await post("/v1/traces", {})).status).toBe(401);
+    expect((await post("/v1/logs", {})).status).toBe(401);
+    expect((await post("/healthz", {})).status).toBe(401);
+    expect((await post("/healthz", {}, { authorization: "Bearer secret" })).status).toBe(404);
+    expect((await fetch(`${base}/healthz/`)).status).toBe(401);
+  });
+
   it("requires the bearer token when one is set", async () => {
     await listen("secret");
     expect((await post("/v1/traces", {})).status).toBe(401);
