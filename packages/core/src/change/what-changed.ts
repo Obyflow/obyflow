@@ -1,6 +1,7 @@
 import { Event } from "../event-model/event.schema.js";
 import { CorrelatedTrace } from "../correlation/correlate.js";
 import { AnomalyResult } from "../anomaly/baseline.js";
+import { RedactionConfig, redactAttributes } from "../evidence/redact.js";
 
 export type ChangeType = "deployment" | "commit" | "config" | "feature_flag" | "model_version" | "dependency";
 
@@ -104,7 +105,7 @@ function lastAttrValueBefore(
   service: string,
   key: string,
   beforeMs: number,
-): string | null {
+): { event: Event; value: string } | null {
   let latest: Event | null = null;
   let latestMs = -Infinity;
   let latestValue: string | null = null;
@@ -120,14 +121,14 @@ function lastAttrValueBefore(
       latestValue = value;
     }
   }
-  return latest ? latestValue : null;
+  return latest && latestValue !== null ? { event: latest, value: latestValue } : null;
 }
 
 function firstAttrValueInWindow(
   events: Event[],
   service: string,
   key: string,
-): { value: string; timestamp: string } | null {
+): { event: Event; value: string; timestamp: string } | null {
   let earliest: Event | null = null;
   let earliestMs = Infinity;
   let earliestValue: string | null = null;
@@ -143,7 +144,7 @@ function firstAttrValueInWindow(
     }
   }
   if (!earliest || earliestValue === null) return null;
-  return { value: earliestValue, timestamp: earliest.timestamp };
+  return { event: earliest, value: earliestValue, timestamp: earliest.timestamp };
 }
 
 function scoreChange(
@@ -163,10 +164,24 @@ function scoreChange(
   return { score, relatedAnomalies, msBeforeIncidentWindow };
 }
 
+// Keep the original attribute key and structure until redaction is complete.
+// Redacting a serialized object without this context can miss sensitive child keys.
+function displayAttrValue(event: Event, key: string, config?: RedactionConfig): string | null {
+  const value = event.resource_attributes?.[key];
+  return normalizeAttrValue(config?.enabled ? redactAttributes({ [key]: value }, config)[key] : value);
+}
+
+function displayDeployment(value: string | null, config?: RedactionConfig): string | null {
+  return config?.enabled
+    ? redactAttributes({ deployment_id: value }, config).deployment_id as string | null
+    : value;
+}
+
 export function detectWhatChanged(
   trace: CorrelatedTrace,
   historicalEvents: Event[],
   anomalies: AnomalyResult[],
+  redaction?: RedactionConfig,
 ): ChangeEvent[] {
   const windowStartMs = new Date(trace.window.start).getTime();
   const changes: ChangeEvent[] = [];
@@ -183,27 +198,30 @@ export function detectWhatChanged(
         windowStartMs,
         anomalies,
       );
+      const previousDisplay = displayDeployment(previous, redaction);
+      const currentDisplay = displayDeployment(current.deployment_id, redaction) ?? "[REDACTED]";
       const reason = previous
-        ? `${service} redeployed (${previous} -> ${current.deployment_id}) shortly before the incident window`
-        : `${service} started emitting telemetry under a new deployment (${current.deployment_id}) with no prior deployment on record`;
+        ? `${service} redeployed (${previousDisplay} -> ${currentDisplay}) shortly before the incident window`
+        : `${service} started emitting telemetry under a new deployment (${currentDisplay}) with no prior deployment on record`;
       changes.push({
         type: "deployment",
         service,
-        from_deployment_id: previous,
-        to_deployment_id: current.deployment_id,
-        from_value: previous,
-        to_value: current.deployment_id,
+        from_deployment_id: previousDisplay,
+        to_deployment_id: currentDisplay,
+        from_value: previousDisplay,
+        to_value: currentDisplay,
         detected_at: current.timestamp,
         ms_before_incident_window: msBeforeIncidentWindow,
         correlated_anomaly_count: relatedAnomalies.length,
         relevance_score: score,
-        reason,
+        reason: redaction?.enabled ? redactAttributes({ reason }, redaction).reason as string : reason,
       });
     }
 
     for (const spec of ATTRIBUTE_CHANGE_SPECS) {
       const combinedHistory = [...historicalEvents, ...trace.events];
-      const previousValue = lastAttrValueBefore(combinedHistory, service, spec.key, windowStartMs);
+      const previousEntry = lastAttrValueBefore(combinedHistory, service, spec.key, windowStartMs);
+      const previousValue = previousEntry?.value ?? null;
       const currentEntry = firstAttrValueInWindow(trace.events, service, spec.key);
       if (!currentEntry) continue;
       if (currentEntry.value === previousValue) continue;
@@ -216,22 +234,24 @@ export function detectWhatChanged(
         windowStartMs,
         anomalies,
       );
+      const previousDisplay = previousEntry ? displayAttrValue(previousEntry.event, spec.key, redaction) : null;
+      const currentDisplay = displayAttrValue(currentEntry.event, spec.key, redaction) ?? "[REDACTED]";
       const reason = previousValue
-        ? `${service} ${spec.label} changed (${previousValue} -> ${currentEntry.value}) shortly before the incident window`
-        : `${service} started emitting telemetry with a new ${spec.label} (${currentEntry.value}) with no prior value on record`;
+        ? `${service} ${spec.label} changed (${previousDisplay} -> ${currentDisplay}) shortly before the incident window`
+        : `${service} started emitting telemetry with a new ${spec.label} (${currentDisplay}) with no prior value on record`;
 
       changes.push({
         type: spec.type,
         service,
         from_deployment_id: null,
-        to_deployment_id: currentEntry.value,
-        from_value: previousValue,
-        to_value: currentEntry.value,
+        to_deployment_id: currentDisplay,
+        from_value: previousDisplay,
+        to_value: currentDisplay,
         detected_at: currentEntry.timestamp,
         ms_before_incident_window: msBeforeIncidentWindow,
         correlated_anomaly_count: relatedAnomalies.length,
         relevance_score: score,
-        reason,
+        reason: redaction?.enabled ? redactAttributes({ reason }, redaction).reason as string : reason,
       });
     }
   }
