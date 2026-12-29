@@ -138,3 +138,54 @@ def test_wsgi_middleware_closes_response_and_records_once(tmp_path: Path, consum
         assert get_active_trace_context() is None
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("failure_stage", ["iter", "next", "close"])
+def test_wsgi_middleware_preserves_primary_error(tmp_path: Path, failure_stage):
+    from obyflow.context import get_active_trace_context
+
+    stream_error = RuntimeError("stream failed")
+    cleanup_error = OSError("cleanup failed")
+    close_calls = []
+
+    class Body:
+        def __iter__(self):
+            if failure_stage == "iter":
+                raise stream_error
+            return self.chunks()
+
+        def chunks(self):
+            yield b"first"
+            if failure_stage == "next":
+                raise stream_error
+
+        def close(self):
+            close_calls.append(get_active_trace_context().trace_id)
+            raise cleanup_error
+
+    def app(environ, start_response):
+        start_response("200 OK", [])
+        return Body()
+
+    store = SqliteStore(tmp_path / "obyflow.db")
+    try:
+        wrapped = ObyflowWSGIMiddleware(app, "checkout", store)
+        response = wrapped(
+            {"REQUEST_METHOD": "GET", "PATH_INFO": "/"},
+            lambda *args: None,
+        )
+        expected = cleanup_error if failure_stage == "close" else stream_error
+        with pytest.raises(type(expected), match=str(expected)) as exc_info:
+            b"".join(response)
+        assert exc_info.value is expected
+
+        response.close()
+        response.close()
+        rows = store.get_by_service("checkout")
+        assert len(rows) == 1
+        assert close_calls == [rows[0].trace_id]
+        assert rows[0].attributes["status_code"] == 500
+        assert rows[0].severity == "error"
+        assert get_active_trace_context() is None
+    finally:
+        store.close()

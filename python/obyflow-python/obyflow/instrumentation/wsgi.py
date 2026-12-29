@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import time
 import uuid
+from contextlib import suppress
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -56,7 +57,9 @@ class _ResponseIterable:
             raise
         except Exception:
             self._on_error()
-            self.close()
+            # Cleanup must not replace the original streaming exception.
+            with suppress(Exception):
+                self.close()
             raise
 
     def close(self):
