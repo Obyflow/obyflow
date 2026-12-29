@@ -15,6 +15,8 @@ describe("node-sdk outbound http instrumentation", () => {
     server = http.createServer((req, res) => {
       res.setHeader("x-received-trace-id", req.headers["x-obyflow-trace-id"] ?? "");
       res.setHeader("x-received-parent-span-id", req.headers["x-obyflow-parent-span-id"] ?? "");
+      res.setHeader("x-received-traceparent", req.headers.traceparent ?? "");
+      res.setHeader("x-received-test", req.headers["x-test"] ?? "");
       res.statusCode = 200;
       res.end("ok");
     });
@@ -26,6 +28,7 @@ describe("node-sdk outbound http instrumentation", () => {
 
   afterEach(async () => {
     _resetOutboundHttpInstrumentationForTests();
+    server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   });
 
@@ -59,6 +62,36 @@ describe("node-sdk outbound http instrumentation", () => {
     expect(rows[0].parent_span_id).toBe("span-root");
     const attrs = JSON.parse(rows[0].attributes as unknown as string);
     expect(attrs.direction).toBe("outbound");
+  });
+
+  it.each([
+    { label: "Expect: 100-continue", headers: { Expect: "100-continue", "X-Obyflow-Trace-Id": "stale" } },
+    { label: "raw header array", headers: ["Host", "localhost", "X-Test", "one", "X-Test", "two", "X-Obyflow-Trace-Id", "stale"] },
+  ])("injects headers before Node sends them ($label)", async ({ headers }) => {
+    const store = new SqliteStore(":memory:");
+    instrumentOutboundHttp({ service: "svc", store });
+    const originalHeaders = JSON.stringify(headers);
+    const traceId = "a".repeat(32);
+
+    const received = await runWithTraceContext(
+      { traceId, requestId: "req-outbound", spanId: "b".repeat(16) },
+      () => new Promise<http.IncomingHttpHeaders>((resolve, reject) => {
+        const req = http.request(baseUrl, { headers }, (res) => {
+          res.resume();
+          res.on("end", () => resolve(res.headers));
+        });
+        req.on("error", reject);
+        req.end();
+      }),
+    );
+
+    expect(received["x-received-trace-id"]).toBe(traceId);
+    expect(received["x-received-parent-span-id"]).toMatch(/^[0-9a-f]{16}$/);
+    expect(received["x-received-traceparent"]).toBe(
+      `00-${traceId}-${received["x-received-parent-span-id"]}-01`,
+    );
+    if (Array.isArray(headers)) expect(received["x-received-test"]).toBe("one, two");
+    expect(JSON.stringify(headers)).toBe(originalHeaders);
   });
 
   it("does not inject headers or throw when no trace context is active", async () => {
