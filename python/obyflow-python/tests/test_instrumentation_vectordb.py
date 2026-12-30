@@ -433,11 +433,45 @@ def test_pgvector_statement_without_rows_is_sent_at_once(pg):
     assert event["result_count"] is None
 
 
-def test_pgvector_ignores_other_statements(pg):
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT id FROM users",
+        "UPDATE vector_jobs SET status = 'done' WHERE id = 1",
+        "SELECT id, vector_id, feature_vector FROM jobs WHERE vector_status = 'ready'",
+        "INSERT INTO audit_log (message) VALUES ('vector index rebuilt')",
+        "CREATE TEMP TABLE vector_jobs (id int, embedding vector(3))",
+    ],
+)
+def test_pgvector_ignores_other_statements(pg, sql):
     instrument, events = pg
     cursor = instrument(FakePgVectorCursor([(1,)], ("id",)))
-    assert cursor.execute("SELECT id FROM users").fetchall() == [(1,)]
+    assert cursor.execute(sql).fetchall() == [(1,)]
     assert events() == []
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected_op"),
+    [
+        ("UPDATE documents SET embedding = %s::vector WHERE id = 1", "upsert"),
+        ("INSERT INTO documents (embedding) VALUES (%s::public.vector)", "upsert"),
+        ('INSERT INTO documents (embedding) VALUES (%s::"vector")', "upsert"),
+        ("INSERT INTO documents (embedding) VALUES (CAST(%s AS vector(3)))", "upsert"),
+        ("INSERT INTO documents (embedding) VALUES (CAST(concat('[', %s, ']') AS public.vector))", "upsert"),
+        ("DELETE FROM documents WHERE embedding <-> %s > 0.5", "delete"),
+        ("SELECT id, embedding <+> %s AS distance FROM documents", "query"),
+        ("SELECT id, cosine_distance(embedding, %s) AS distance FROM documents", "query"),
+        ("SELECT id, l2_distance(embedding, %s) AS distance FROM documents", "query"),
+        ("SELECT id, inner_product(embedding, %s) AS distance FROM documents", "query"),
+    ],
+)
+def test_pgvector_classifies_real_vector_statements(pg, sql, expected_op):
+    instrument, events = pg
+    cursor = instrument(FakePgVectorCursor([]))
+    cursor.execute(sql, ([1, 2, 3],))
+    [event] = events()
+    assert event["operation"] == expected_op
+    assert event["collection"] == "documents"
 
 
 class ComposedQuery:
