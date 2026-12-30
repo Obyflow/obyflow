@@ -367,8 +367,10 @@ def instrument_chroma_collection(
 
 
 _PGVECTOR_OPERATOR_PATTERN = re.compile(
-    r"<->|<=>|<#>|<\+>|<~>|<%>|::\s*(?:vector|halfvec|sparsevec)\b"
-    r"|\bCAST\s*\([^)]*\bAS\s+(?:vector|halfvec|sparsevec)\b",
+    r"<->|<=>|<#>|<\+>|<~>|<%>|"
+    r'::\s*(?:"?\w+"?\s*\.\s*)?"?(?:vector|halfvec|sparsevec)\b|'
+    r'\bCAST\s*\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*?\bAS\s+(?:"?\w+"?\s*\.\s*)?"?(?:vector|halfvec|sparsevec)\b|'
+    r"\b(?:l2_distance|l1_distance|cosine_distance|inner_product|hamming_distance|jaccard_distance)\s*\(",
     re.IGNORECASE,
 )
 _TABLE_NAME_PATTERN = re.compile(

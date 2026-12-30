@@ -6,7 +6,7 @@ interface PgVectorResult {
 import { emitVectorOpEvent, extractNumericField, timeAsync } from "./shared.js";
 
 const PGVECTOR_QUERY_PATTERN =
-  /<->|<=>|<#>|<\+>|<~>|<%>|::\s*(?:vector|halfvec|sparsevec)\b|\bCAST\s*\([^)]*\bAS\s+(?:vector|halfvec|sparsevec)\b/i;
+  /<->|<=>|<#>|<\+>|<~>|<%>|::\s*(?:"?\w+"?\s*\.\s*)?"?(?:vector|halfvec|sparsevec)\b|\bCAST\s*\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*?\bAS\s+(?:"?\w+"?\s*\.\s*)?"?(?:vector|halfvec|sparsevec)\b|\b(?:l2_distance|l1_distance|cosine_distance|inner_product|hamming_distance|jaccard_distance)\s*\(/i;
 
 function isPgVectorQuery(sql: string): boolean {
   return PGVECTOR_QUERY_PATTERN.test(sql);

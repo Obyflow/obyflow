@@ -414,9 +414,15 @@ def test_pgvector_ignores_other_statements(pg, sql):
     ("sql", "expected_op"),
     [
         ("UPDATE documents SET embedding = %s::vector WHERE id = 1", "upsert"),
+        ("INSERT INTO documents (embedding) VALUES (%s::public.vector)", "upsert"),
+        ('INSERT INTO documents (embedding) VALUES (%s::"vector")', "upsert"),
         ("INSERT INTO documents (embedding) VALUES (CAST(%s AS vector(3)))", "upsert"),
+        ("INSERT INTO documents (embedding) VALUES (CAST(concat('[', %s, ']') AS public.vector))", "upsert"),
         ("DELETE FROM documents WHERE embedding <-> %s > 0.5", "delete"),
         ("SELECT id, embedding <+> %s AS distance FROM documents", "query"),
+        ("SELECT id, cosine_distance(embedding, %s) AS distance FROM documents", "query"),
+        ("SELECT id, l2_distance(embedding, %s) AS distance FROM documents", "query"),
+        ("SELECT id, inner_product(embedding, %s) AS distance FROM documents", "query"),
     ],
 )
 def test_pgvector_classifies_real_vector_statements(pg, sql, expected_op):

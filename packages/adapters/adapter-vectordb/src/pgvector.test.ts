@@ -108,9 +108,15 @@ describe("instrumentPgVectorClient", () => {
 
   it.each([
     ["INSERT with ::vector cast", "INSERT INTO documents (embedding) VALUES ($1::vector)", "upsert"],
+    ["INSERT with schema-qualified ::public.vector cast", "INSERT INTO documents (embedding) VALUES ($1::public.vector)", "upsert"],
+    ['INSERT with quoted ::"vector" cast', 'INSERT INTO documents (embedding) VALUES ($1::"vector")', "upsert"],
     ["INSERT with CAST AS vector", "INSERT INTO documents (embedding) VALUES (CAST($1 AS vector(3)))", "upsert"],
+    ["INSERT with nested call inside CAST", "INSERT INTO documents (embedding) VALUES (CAST(concat('[', $1, ']') AS public.vector))", "upsert"],
     ["DELETE with distance operator", "DELETE FROM documents WHERE embedding <-> $1 > 0.5", "delete"],
     ["SELECT with L1 distance operator", "SELECT id, embedding <+> $1 AS distance FROM documents", "query"],
+    ["SELECT with cosine_distance()", "SELECT id, cosine_distance(embedding, $1) AS distance FROM documents", "query"],
+    ["SELECT with l2_distance()", "SELECT id, l2_distance(embedding, $1) AS distance FROM documents", "query"],
+    ["SELECT with inner_product()", "SELECT id, inner_product(embedding, $1) AS distance FROM documents", "query"],
   ])("records real pgvector statement (%s)", async (_label, sql, expectedOp) => {
     const emit = vi.fn();
     const client = instrumentPgVectorClient(
