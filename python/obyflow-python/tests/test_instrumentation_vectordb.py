@@ -13,6 +13,7 @@ from obyflow.instrumentation.vectordb import (
     instrument_openai_embeddings_client,
     instrument_pgvector_cursor,
     instrument_pinecone_index,
+    instrument_qdrant_client,
     instrument_weaviate_client,
 )
 
@@ -511,3 +512,112 @@ def test_pgvector_leaves_an_async_cursor_alone(pg):
     instrument, _ = pg
     raw = AsyncCursor()
     assert instrument(raw) is raw
+
+
+class FakeScoredPoint:
+    def __init__(self, point_id: int, score: float):
+        self.id = point_id
+        self.score = score
+
+
+class FakeLegacyQdrantClient:
+    def search(self, collection_name: str, **kwargs):
+        return [FakeScoredPoint(1, 0.91), FakeScoredPoint(2, 0.42)]
+
+
+def test_instrument_qdrant_client_legacy_search_still_works(tmp_path):
+    store = SqliteStore(tmp_path / "obyflow.db")
+    ctx = VectorDbInstrumentationContext(service="svc", store=store)
+    client = instrument_qdrant_client(FakeLegacyQdrantClient(), ctx)
+
+    token = set_trace_context(TraceContext(trace_id="trace-qdrant-legacy", request_id="req-qdrant-legacy"))
+    try:
+        hits = client.search(
+            "docs",
+            query_vector=[1.0, 0.0, 0.0, 0.0],
+            limit=2,
+            query_filter={"must": [{"key": "tag", "match": {"value": "guide"}}]},
+        )
+    finally:
+        reset_trace_context(token)
+
+    assert len(hits) == 2
+    rows = store.get_by_trace_id("trace-qdrant-legacy")
+    assert len(rows) == 1
+    assert rows[0].type == "vector_op"
+    assert rows[0].attributes["db_provider"] == "qdrant"
+    assert rows[0].attributes["operation"] == "query"
+    assert rows[0].attributes["collection"] == "docs"
+    assert rows[0].attributes["top_k"] == 2
+    assert rows[0].attributes["filter"] == {
+        "must": [{"key": "tag", "match": {"value": "guide"}}]
+    }
+    assert rows[0].attributes["result_count"] == 2
+    assert rows[0].attributes["similarity_scores"] == [0.91, 0.42]
+
+
+def test_instrument_qdrant_client_query_points_real_memory_client(tmp_path):
+    qdrant_client = pytest.importorskip("qdrant_client")
+    QdrantClient = qdrant_client.QdrantClient
+    models = qdrant_client.models
+
+    client = QdrantClient(":memory:")
+    client.create_collection(
+        "docs",
+        vectors_config=models.VectorParams(size=4, distance=models.Distance.COSINE),
+    )
+
+    store = SqliteStore(tmp_path / "obyflow.db")
+    ctx = VectorDbInstrumentationContext(service="svc", store=store)
+    instrument_qdrant_client(client, ctx)
+
+    token = set_trace_context(TraceContext(trace_id="trace-qdrant-real", request_id="req-qdrant-real"))
+    try:
+        client.upsert(
+            "docs",
+            points=[
+                models.PointStruct(id=1, vector=[1.0, 0.0, 0.0, 0.0], payload={"tag": "a"}),
+                models.PointStruct(id=2, vector=[0.0, 1.0, 0.0, 0.0], payload={"tag": "b"}),
+            ],
+        )
+        query_filter = models.Filter(
+            must=[models.FieldCondition(key="tag", match=models.MatchValue(value="a"))]
+        )
+        response = client.query_points(
+            "docs",
+            query=[1.0, 0.0, 0.0, 0.0],
+            query_filter=query_filter,
+            limit=2,
+        )
+        empty_response = client.query_points(
+            "docs",
+            query=[1.0, 0.0, 0.0, 0.0],
+            query_filter=models.Filter(
+                must=[models.FieldCondition(key="tag", match=models.MatchValue(value="missing"))]
+            ),
+            limit=2,
+        )
+    finally:
+        reset_trace_context(token)
+
+    assert len(response.points) == 1
+    assert len(empty_response.points) == 0
+
+    rows = store.get_by_trace_id("trace-qdrant-real")
+    assert [r.attributes["operation"] for r in rows] == ["upsert", "query", "query"]
+
+    query_event = rows[1].attributes
+    assert query_event["db_provider"] == "qdrant"
+    assert query_event["collection"] == "docs"
+    assert query_event["top_k"] == 2
+    assert isinstance(query_event["filter"], dict)
+    assert query_event["filter"]["must"][0]["key"] == "tag"
+    assert query_event["result_count"] == 1
+    assert len(query_event["similarity_scores"]) == 1
+    assert query_event["similarity_scores"][0] == pytest.approx(1.0)
+
+    empty_event = rows[2].attributes
+    assert empty_event["collection"] == "docs"
+    assert empty_event["top_k"] == 2
+    assert empty_event["result_count"] == 0
+    assert empty_event["similarity_scores"] is None

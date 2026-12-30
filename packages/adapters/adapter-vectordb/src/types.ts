@@ -54,6 +54,7 @@ export interface PineconeIndexLike {
 }
 
 export interface QdrantClientLike {
+  query?: AsyncMethod;
   search?: AsyncMethod;
   upsert?: AsyncMethod;
   delete?: AsyncMethod;
