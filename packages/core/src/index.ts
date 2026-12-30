@@ -25,8 +25,13 @@ export {
   EventValidationError,
 } from "./event-model/validators.js";
 
-export { SqliteStore, rowToEvent } from "./storage/sqlite-store.js";
-export type { IncidentResolutionStatus, SqliteStoreOptions } from "./storage/sqlite-store.js";
+export { SqliteStore, rowToEvent, MIN_TRACE_ID_PREFIX_LENGTH } from "./storage/sqlite-store.js";
+export type {
+  IncidentResolutionStatus,
+  SqliteStoreOptions,
+  TraceIdResolution,
+  ResolveTraceIdOptions,
+} from "./storage/sqlite-store.js";
 export type {
   EventRow,
   ServiceSummary,

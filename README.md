@@ -129,7 +129,7 @@ These tools only read the database, so an investigation made over MCP is not add
 
 Data returned by these tools is sent to your agent's model. See the [security policy](./SECURITY.md).
 
-`investigate_trace` returns up to 200 events, choosing errors and slow spans first, and reports how many were left out. If the database is on another machine, run the server there over SSH with key login:
+`investigate_trace` returns up to 200 events, choosing errors and slow spans first, and reports how many were left out. In Node, events of the same service that have no trace id are listed apart from the trace, in `nearby_context` (up to 50). If the database is on another machine, run the server there over SSH with key login:
 
 ```json
 { "command": "ssh", "args": ["user@host", "obyflow", "mcp", "--db", "/path/to/obyflow.db"] }
@@ -191,7 +191,12 @@ text are excluded by default. For streaming usage, request
 their events can be recorded. When the same client is used by LangChain, configure its handler with
 `obyflow.instrument.langchain({ excludeLlmProviders: ["openai"] })` to avoid
 recording OpenAI calls twice. This excludes all OpenAI calls from that handler,
-so use it only when the OpenAI client is wrapped.
+so use it only when the OpenAI client is wrapped. The Node wrapper also supports
+`parse()`, `stream()`, `runTools()`, `withOptions()` and `withResponse()`.
+`asResponse()` returns the raw response without consuming its body. For raw
+non-streaming JSON responses, usage is read from a clone asynchronously. Raw
+streaming responses record HTTP completion with unavailable token usage and TTFT;
+use the SDK stream interface for stream lifecycle and token telemetry.
 
 ### Anthropic and Gemini
 
@@ -205,9 +210,11 @@ const gemini = obyflow.instrument.gemini(new GoogleGenAI({ apiKey: process.env.G
 // Streaming uses messages.create({ ..., stream: true }) or models.generateContentStream(...).
 ```
 
-Consume streams fully or stop iteration to record completion or abortion. Usage and
-time to first token are recorded when supplied by the provider. These wrappers exclude prompt and response text by default. Exclude `anthropic` or `gemini` from
-LangChain instrumentation when the same calls are already wrapped.
+Consume streams fully or stop iteration to record completion or abortion. Usage and time to first token are recorded for streams when available (TTFT is
+null for non-streaming calls). These wrappers exclude prompt and response text
+by default. To avoid duplicate LangChain events for wrapped clients, explicitly
+configure `excludeLlmProviders`; the handler excludes all calls for each
+specified provider and recognizes the `google_genai` alias for Gemini.
 
 ### Optional text capture
 
@@ -219,9 +226,16 @@ const client = obyflow.instrument.openai(new OpenAI(), { captureContent: true })
 
 Captured text is processed by the configured redactor before storage, even when
 storage redaction is disabled. Redaction detects configured patterns and cannot
-guarantee removal of arbitrary secrets. Only text-bearing message/content fields
-are collected. Text over 65,536 characters per direction is omitted. Review your
+guarantee removal of arbitrary secrets. Capture includes conversational user and
+assistant/model text across all three providers, excluding system/developer
+instructions, tool arguments and results, retrieval blocks, and reasoning content.
+Each response choice or candidate is redacted independently. The redactor recognizes
+Luhn-valid formatted card numbers and formatted SSNs, including within text. This is not comprehensive detection of all personal data;
+do not enable capture for sensitive traffic without reviewing the risk. Text over
+65,536 characters per direction is omitted. Review your
 redaction configuration and data handling requirements before enabling capture.
+Wrapping an already-instrumented client returns it unchanged, retaining its original
+capture settings.
 
 ### Application logs
 
@@ -237,6 +251,8 @@ logging.getLogger().addHandler(handle.instrument.log_handler())
 ### Sending OTLP from other apps
 
 `obyflow receive` accepts OTLP/HTTP JSON on `/v1/traces` and `/v1/logs`, with optional gzip, up to 4 MB per request. Protobuf and gRPC are not supported.
+
+`GET /healthz` returns HTTP 200 with `{"status":"ok"}` without authentication, even when the ingestion queue is full. Use it as a liveness probe, not a storage readiness check.
 
 | OTLP | Obyflow |
 |---|---|

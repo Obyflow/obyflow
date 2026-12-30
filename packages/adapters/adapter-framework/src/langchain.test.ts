@@ -252,7 +252,7 @@ describe("createLangChainCallbackHandler — LLM calls", () => {
     expect(event.attributes.provider).toBe("anthropic");
   });
 
-  it("emits an llm_call event with status=error on handleLLMError", async () => {
+  it("emits an llm_call event with status=error and error_message on handleLLMError", async () => {
     const { ctx, emit } = makeCtx();
     const handler = createLangChainCallbackHandler(ctx);
 
@@ -263,7 +263,8 @@ describe("createLangChainCallbackHandler — LLM calls", () => {
 
     const event = emit.mock.calls[0][0];
     expect(event.attributes.status).toBe("error");
-    expect(event.attributes.stop_reason).toContain("rate limited");
+    expect(event.attributes.error_message).toContain("rate limited");
+    expect(event.attributes.stop_reason).toBeNull();
     expect(event.severity).toBe("error");
   });
 });

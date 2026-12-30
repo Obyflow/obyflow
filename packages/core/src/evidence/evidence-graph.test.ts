@@ -31,6 +31,7 @@ function makeTrace(events: Event[]): CorrelatedTrace {
     deployment_ids: [],
     window: { start: events[0]?.timestamp ?? "", end: events[0]?.timestamp ?? "" },
     events,
+    nearby_context: [],
     logs: events.filter((e) => e.type === "log"),
     metrics: events.filter((e) => e.type === "metric"),
     errors: events.filter((e) => e.severity === "error" || e.severity === "critical"),

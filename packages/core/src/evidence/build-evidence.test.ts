@@ -28,6 +28,7 @@ function makeTrace(events: Event[]): CorrelatedTrace {
     deployment_ids: [],
     window: { start: events[0]?.timestamp ?? "", end: events[0]?.timestamp ?? "" },
     events,
+    nearby_context: [],
     logs: events.filter((e) => e.type === "log"),
     metrics: events.filter((e) => e.type === "metric"),
     errors: events.filter(
@@ -225,5 +226,65 @@ describe("buildEvidence", () => {
       retrievalDiagnosisOptions: { embeddingLatencyMs: 100 },
     });
     expect(withCustomThreshold.retrieval_diagnosis.detected).toBe(true);
+  });
+
+  it("redacts secrets in chain_step_diagnosis signal details when redaction runs at evidence time", () => {
+    const secretToken = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.secretpayload";
+    const events = [
+      makeEvent({
+        type: "llm_call",
+        service: "agent-service",
+        severity: "error",
+        attributes: {
+          model: "claude-sonnet-5",
+          provider: "anthropic",
+          status: "error",
+          error_message: `Upstream 401 for Authorization: Bearer ${secretToken} api_key=sk-secret-99999`,
+        },
+      }),
+    ];
+    const trace = makeTrace(events);
+    const result = buildEvidence(trace, [], {
+      redactionConfig: {
+        enabled: true,
+        fields: ["password", "token", "authorization", "creditcard", "ssn", "apikey"],
+        applied_at: "evidence",
+      },
+    });
+    const detailMessage = result.chain_step_diagnosis.signals[0]?.detail["message"];
+    expect(typeof detailMessage).toBe("string");
+    expect(detailMessage).toContain("[REDACTED]");
+    expect(detailMessage).not.toContain(secretToken);
+    expect(detailMessage).not.toContain("sk-secret-99999");
+  });
+
+  it("caps chain_step_diagnosis detail.message after redacting oversized LLM errors", () => {
+    const secret = "sk-live-secret-value-123456789";
+    const events = [
+      makeEvent({
+        type: "llm_call",
+        service: "agent-service",
+        severity: "error",
+        attributes: {
+          model: "claude-sonnet-5",
+          provider: "anthropic",
+          status: "error",
+          error_message: `Upstream error api_key=${secret} ${"z".repeat(20_000)}`,
+        },
+      }),
+    ];
+    const trace = makeTrace(events);
+    const result = buildEvidence(trace, [], {
+      redactionConfig: {
+        enabled: true,
+        fields: ["password", "token", "authorization", "creditcard", "ssn", "apikey"],
+        applied_at: "evidence",
+      },
+    });
+    const detailMessage = result.chain_step_diagnosis.signals[0]?.detail["message"] as string;
+    expect(detailMessage.length).toBeLessThanOrEqual(500);
+    expect(detailMessage.endsWith("…")).toBe(true);
+    expect(detailMessage).toContain("[REDACTED]");
+    expect(detailMessage).not.toContain(secret);
   });
 });

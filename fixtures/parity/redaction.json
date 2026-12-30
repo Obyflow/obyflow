@@ -98,6 +98,25 @@
     {"name": "a backslash at the end of an escaped value does not hide its closing quote", "attributes": {"input_preview": "{\"body\":\"{\\\"password_hint\\\":\\\"abc\\\\\\\\\\\",\\\"user\\\":\\\"bob\\\"}\"}"}, "expected": {"input_preview": "{\"body\":\"{\\\"password_hint\\\":\\\"[REDACTED]\\\",\\\"user\\\":\\\"bob\\\"}\"}"}},
     {"name": "a quote after a backslash in an escaped value belongs to the value", "attributes": {"input_preview": "{\"body\":\"{\\\"password_hint\\\":\\\"a\\\\\\\\\\\\\\\"b\\\",\\\"user\\\":\\\"bob\\\"}\"}"}, "expected": {"input_preview": "{\"body\":\"{\\\"password_hint\\\":\\\"[REDACTED]\\\",\\\"user\\\":\\\"bob\\\"}\"}"}},
     {"name": "escaped quotes and backslashes in twice embedded json belong to the value", "attributes": {"input_preview": "{\"outer\":\"{\\\"body\\\":\\\"{\\\\\\\"password_hint\\\\\\\":\\\\\\\"say \\\\\\\\\\\\\\\"hi\\\\\\\\\\\\\\\" abc\\\\\\\\\\\\\\\\\\\\\\\",\\\\\\\"user\\\\\\\":\\\\\\\"bob\\\\\\\"}\\\"}\"}"}, "expected": {"input_preview": "{\"outer\":\"{\\\"body\\\":\\\"{\\\\\\\"password_hint\\\\\\\":\\\\\\\"[REDACTED]\\\\\\\",\\\\\\\"user\\\\\\\":\\\\\\\"bob\\\\\\\"}\\\"}\"}"}},
-    {"name": "a line break in an escaped value belongs to the value", "attributes": {"input_preview": "{\"body\":\"{\\\"password_hint\\\":\\\"a\\\\nb\\\",\\\"user\\\":\\\"bob\\\"}\"}"}, "expected": {"input_preview": "{\"body\":\"{\\\"password_hint\\\":\\\"[REDACTED]\\\",\\\"user\\\":\\\"bob\\\"}\"}"}}
+    {"name": "a line break in an escaped value belongs to the value", "attributes": {"input_preview": "{\"body\":\"{\\\"password_hint\\\":\\\"a\\\\nb\\\",\\\"user\\\":\\\"bob\\\"}\"}"}, "expected": {"input_preview": "{\"body\":\"{\\\"password_hint\\\":\\\"[REDACTED]\\\",\\\"user\\\":\\\"bob\\\"}\"}"}},
+    {"name": "embedded card before adjacent numeric text", "attributes": {"prompt_text":"Payment 4242 4242 4242 4242 123 is next"}, "expected":{"prompt_text":"Payment [REDACTED] 123 is next"}},
+    {"name": "embedded card after adjacent numeric text", "attributes": {"prompt_text":"Order 123 4242 4242 4242 4242 received"}, "expected":{"prompt_text":"Order 123 [REDACTED] received"}},
+    {"name": "formatted SSN next to punctuation hyphen", "attributes": {"prompt_text":"SSN 123-45-6789- next"}, "expected":{"prompt_text":"SSN [REDACTED]- next"}},
+    {"name": "fullwidth card and SSN digits", "attributes": {"prompt_text":"Payment ４２４２ ４２４２ ４２４２ ４２４２; ID １２３-４５-６７８９"}, "expected":{"prompt_text":"Payment [REDACTED]; ID [REDACTED]"}},
+    {"name": "adjacent formatted card values", "attributes": {"prompt_text":"Cards 4242 4242 4242 4242 4242 4242 4242 4242 recorded"}, "expected":{"prompt_text":"Cards [REDACTED] recorded"}},
+    {"name": "formatted card with repeated and nonbreaking spaces", "attributes": {"prompt_text":"Payment 4242  4242 4242 4242 done"}, "expected":{"prompt_text":"Payment [REDACTED] done"}},
+    {"name": "Arabic-Indic formatted card", "attributes": {"prompt_text":"Payment ٤٢٤٢ ٤٢٤٢ ٤٢٤٢ ٤٢٤٢ done"}, "expected":{"prompt_text":"Payment [REDACTED] done"}},
+    {"name": "credential masking password=4242424242424242-secret", "attributes": {"prompt_text": "password=4242424242424242-secret"}, "expected": {"prompt_text": "password=[REDACTED]"}},
+    {"name": "credential masking token=123-45-6789-extra", "attributes": {"prompt_text": "token=123-45-6789-extra"}, "expected": {"prompt_text": "token=[REDACTED]"}},
+    {"name": "credential masking hi", "attributes": {"prompt_text": "hi Bearer 4242424242424242-abcxyz"}, "expected": {"prompt_text": "hi [REDACTED]"}},
+    {"name": "credential masking password=4242", "attributes": {"prompt_text": "password=4242 4242 4242 4242"}, "expected": {"prompt_text": "password=[REDACTED]"}},
+    {"name": "SSN in password name", "attributes": {"prompt_text": "acct-123-45-6789-password=CANARY"}, "expected": {"prompt_text": "acct-[REDACTED]-password=[REDACTED]"}},
+    {"name": "card in token name", "attributes": {"prompt_text": "user4111111111111111_token=CANARY"}, "expected": {"prompt_text": "user[REDACTED]_token=[REDACTED]"}},
+    {"name": "nested numeric credential key", "attributes": {"prompt_text": "{\"outer\":{\"acct-123-45-6789-password\":\"CANARY\",\"safe\":\"ok\"}}"}, "expected": {"prompt_text": "{\"outer\":{\"acct-[REDACTED]-password\":\"[REDACTED]\",\"safe\":\"ok\"}}"}},
+    {"name": "escaped numeric content in secret list", "attributes": {"prompt_text": "password=[\\123-45-6789, CANARY]"}, "expected": {"prompt_text": "password=[REDACTED]"}},
+    {"name": "partial overlap with formatted card", "attributes": {"prompt_text": "token=prefix4242 4242 4242 4242 ok"}, "expected": {"prompt_text": "token=[REDACTED] ok"}},
+    {"name": "numeric identifiers inside sensitive JSON", "attributes": {"prompt_text": "{\"token_hint\":{\"acct-123-45-6789-password\":\"CANARY\",\"safe\":1234567890123452}}"}, "expected": {"prompt_text": "{\"token_hint\":[REDACTED]}"}},
+    {"name": "adjacent masked credential", "attributes": {"prompt_text": "password=[REDACTED]?token=\"CANARY\""}, "expected": {"prompt_text": "password=[REDACTED]?token=\"[REDACTED]\""}},
+    {"name": "quoted bearer field", "attributes": {"prompt_text": "\"authorization\": Bearer abcdefghijk"}, "expected": {"prompt_text": "\"authorization\": [REDACTED]"}}
   ]
 }

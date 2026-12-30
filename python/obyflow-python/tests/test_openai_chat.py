@@ -1,10 +1,13 @@
 import asyncio
+import json
 from types import SimpleNamespace as NS
 
 import pytest
 
 from obyflow import TraceContext, start, with_trace_context
-from obyflow.instrumentation.outbound_http import _reset_outbound_http_instrumentation_for_tests
+from obyflow.instrumentation.outbound_http import (
+    _reset_outbound_http_instrumentation_for_tests,
+)
 
 
 @pytest.fixture
@@ -81,9 +84,10 @@ def test_httpx2_trace_headers(handle):
     def respond(request):
         seen.append(request.headers)
         return httpx2.Response(200, json={"ok": True})
-    with with_trace_context(TraceContext("trace", "request", "parent")):
-        with httpx2.Client(transport=httpx2.MockTransport(respond)) as http:
-            assert http.get("https://example.test/").status_code == 200
+    with with_trace_context(TraceContext("trace", "request", "parent")), httpx2.Client(
+        transport=httpx2.MockTransport(respond)
+    ) as http:
+        assert http.get("https://example.test/").status_code == 200
     assert seen[0]["x-obyflow-trace-id"] == "trace"
     assert seen[0]["x-obyflow-parent-span-id"]
     assert any(e.type == "trace" for e in handle.store.get_by_trace_id("trace"))
@@ -165,11 +169,12 @@ def test_httpx2_async_trace_headers(handle):
 def test_anthropic_stream(handle):
     def stream():
         yield NS(type="message_start", message=NS(model="claude-test", usage=NS(input_tokens=12)))
-        yield NS(type="content_block_delta", delta=NS(text="private"))
+        yield NS(type="content_block_start", index=0, content_block=NS(type="text", text=""))
+        yield NS(type="content_block_delta", index=0, delta=NS(type="text_delta", text="private"))
         yield NS(type="message_delta", delta=NS(stop_reason="end_turn"), usage=NS(output_tokens=5))
     wrapped = handle.instrument.anthropic(NS(messages=NS(create=lambda **_: stream())))
     with with_trace_context(TraceContext("trace", "request")):
-        assert len(list(wrapped.messages.create(model="claude-test", stream=True))) == 3
+        assert len(list(wrapped.messages.create(model="claude-test", stream=True))) == 4
     attrs = events(handle)[0].attributes
     assert attrs["provider"] == "anthropic"
     assert attrs["prompt_tokens"] == 12
@@ -181,10 +186,10 @@ def test_anthropic_stream(handle):
 
 def test_gemini_sync_and_async_stream(handle):
     def stream(**_):
-        yield NS(candidates=[NS(content=NS(text="private"))], usage_metadata=NS(prompt_token_count=9))
+        yield NS(candidates=[NS(content=NS(parts=[NS(text="private")]))], usage_metadata=NS(prompt_token_count=9))
         yield NS(candidates=[NS(finish_reason="STOP")], usage_metadata=NS(candidates_token_count=4))
     async def async_stream(**_):
-        yield NS(candidates=[NS(content=NS(text="private"))], usage_metadata=NS(prompt_token_count=7))
+        yield NS(candidates=[NS(content=NS(parts=[NS(text="private")]))], usage_metadata=NS(prompt_token_count=7))
     async def generate(**_):
         return NS(model_version="gemini-test", usage_metadata=NS(prompt_token_count=3, candidates_token_count=2))
     sdk = NS(models=NS(generate_content_stream=stream), aio=NS(models=NS(
@@ -215,8 +220,8 @@ def test_opt_in_redacts_joined_stream(handle):
     plain = handle.instrument.openai(sdk)
     captured = handle.instrument.openai(sdk, capture_content=True)
     with with_trace_context(TraceContext("trace", "request")):
-        list(plain.chat.completions.create(messages=[{"content": "private"}], stream=True))
-        list(captured.chat.completions.create(messages=[{"content": "password=secret456"}], stream=True))
+        list(plain.chat.completions.create(messages=[{"role": "user", "content": "private"}], stream=True))
+        list(captured.chat.completions.create(messages=[{"role": "user", "content": "password=secret456"}], stream=True))
     rows = events(handle)
     assert "prompt_text" not in rows[0].attributes
     attrs = rows[1].attributes
@@ -236,9 +241,8 @@ def test_context_and_nonstream_ttft(handle):
         def __exit__(self, *args):
             self.closed = True
     client = Client()
-    with with_trace_context(TraceContext("trace", "request")):
-        with handle.instrument.anthropic(client) as wrapped:
-            wrapped.messages.create(model="claude")
+    with with_trace_context(TraceContext("trace", "request")), handle.instrument.anthropic(client) as wrapped:
+        wrapped.messages.create(model="claude")
     assert client.closed
     assert events(handle)[0].attributes["time_to_first_token_ms"] is None
 
@@ -256,3 +260,418 @@ def test_gemini_langchain_alias(handle):
         handler.on_chat_model_start({}, [[]], run_id="run", metadata={"ls_provider": "google_genai"})
         handler.on_llm_end({}, run_id="run")
     assert not events(handle)
+
+
+def test_real_openai_context_managers(handle):
+    openai = pytest.importorskip("openai")
+    httpx2 = pytest.importorskip("httpx2")
+    def respond(request):
+        return httpx2.Response(200, json={
+            "id": "c1", "object": "chat.completion", "created": 0, "model": "gpt-test",
+            "choices": [{"index": 0, "finish_reason": "stop",
+                         "message": {"role": "assistant", "content": "hello"}}],
+            "usage": {"prompt_tokens": 1200, "completion_tokens": 300, "total_tokens": 1500},
+        })
+    sync_http = httpx2.Client(transport=httpx2.MockTransport(respond))
+    with with_trace_context(TraceContext("trace", "request")):
+        sdk = openai.OpenAI(api_key="test", http_client=sync_http)
+        with handle.instrument.openai(sdk) as wrapped:
+            assert wrapped is not sdk
+            wrapped.chat.completions.create(model="gpt-test", messages=[{"role": "user", "content": "hi"}])
+    assert sdk.is_closed()
+    async def run():
+        async_http = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+        sdk = openai.AsyncOpenAI(api_key="test", http_client=async_http)
+        with with_trace_context(TraceContext("trace", "request")):
+            async with handle.instrument.openai(sdk) as wrapped:
+                assert wrapped is not sdk
+                await wrapped.chat.completions.create(model="gpt-test", messages=[{"role": "user", "content": "hi"}])
+        assert sdk.is_closed()
+    asyncio.run(run())
+    assert len(events(handle)) == 2
+    assert all(e.attributes["prompt_tokens"] == 1200 for e in events(handle))
+
+
+def test_consistent_text_capture(handle):
+    card = "4242" * 4
+    ssn = "123-45-6789"
+    text = f"hello {card} and {ssn} password={card}-privateSuffix"
+    text += " acct-123-45-6789-password=CANARY user4111111111111111_token=CANARY"
+    openai = handle.instrument.openai(client(lambda **_: NS(
+        choices=[NS(message=NS(role="assistant", content=text))])), capture_content=True)
+    anthropic = handle.instrument.anthropic(NS(messages=NS(create=lambda **_: NS(
+        content=[NS(type="text", text=text)]))), capture_content=True)
+    gemini = handle.instrument.gemini(NS(models=NS(generate_content=lambda **_: NS(
+        candidates=[NS(content=NS(role="model", parts=[NS(text=text), NS(thought=True, text="hidden-thought")]))]))),
+        capture_content=True)
+    with with_trace_context(TraceContext("trace", "request")):
+        openai.chat.completions.create(messages=[{"role": "system", "content": "hidden-system"},
+            {"role": "tool", "content": "hidden-tool"}, {"role": "user", "content": text}])
+        anthropic.messages.create(system="hidden-system", messages=[{"role": "user", "content": [
+            {"type": "tool_result", "content": "hidden-tool"}, {"type": "text", "text": text}]}])
+        gemini.models.generate_content(config={"system_instruction": "hidden-system"}, contents=[
+            {"role": "user", "parts": [{"function_response": {"response": {"text": "hidden-tool"}}}, {"text": text}]}])
+    assert len(events(handle)) == 3
+    for event in events(handle):
+        attrs = event.attributes
+        assert "hello [REDACTED] and [REDACTED]" in attrs["prompt_text"]
+        assert "hello [REDACTED] and [REDACTED]" in attrs["response_text"]
+        assert attrs["time_to_first_token_ms"] is None
+        for secret in (card, ssn, "privateSuffix", "CANARY", "hidden-system", "hidden-tool", "hidden-thought"):
+            assert secret not in str(attrs)
+
+
+def test_redacts_sensitive_numbers_across_stream_chunks(handle):
+    def stream(**_):
+        for text in ("payment ", "4242 4242 ", "4242 4242", " SSN ", "123-45-", "6789"):
+            yield NS(choices=[NS(delta=NS(content=text))])
+    sdk = handle.instrument.openai(client(stream), capture_content=True)
+    with with_trace_context(TraceContext("trace", "request")):
+        list(sdk.chat.completions.create(stream=True))
+    assert events(handle)[0].attributes["response_text"] == "payment [REDACTED] SSN [REDACTED]"
+
+
+def test_gemini_langchain_deduplicates_wrapped_calls(handle):
+    pytest.importorskip("langchain_core")
+    handler = handle.instrument.langchain(exclude_llm_providers=["gemini"])
+    sdk = handle.instrument.gemini(NS(models=NS(generate_content=lambda **_: NS(
+        usage_metadata=NS(prompt_token_count=1200, candidates_token_count=300)))))
+    with with_trace_context(TraceContext("trace", "request")):
+        handler.on_chat_model_start({}, [[]], run_id="run", metadata={"ls_provider": "google_genai"})
+        sdk.models.generate_content(model="gemini-test")
+        handler.on_llm_end({}, run_id="run")
+    assert len(events(handle)) == 1
+    assert events(handle)[0].attributes["prompt_tokens"] == 1200
+    assert events(handle)[0].attributes["completion_tokens"] == 300
+
+
+def test_empty_gemini_parts_do_not_set_ttft(handle):
+    def stream(**_):
+        yield NS(candidates=[NS(content=NS(parts=[NS(text="")]))])
+        yield NS(candidates=[NS(finish_reason="STOP")], usage_metadata=NS(candidates_token_count=0))
+
+    sdk = handle.instrument.gemini(NS(models=NS(generate_content_stream=stream)))
+    with with_trace_context(TraceContext("trace", "request")):
+        list(sdk.models.generate_content_stream())
+    assert events(handle)[0].attributes["time_to_first_token_ms"] is None
+
+
+def test_interleaved_stream_choices_are_redacted_independently(handle):
+    def stream(**_):
+        yield NS(choices=[
+            NS(index=0, delta=NS(content="card 4242 4242 ")),
+            NS(index=1, delta=NS(content="id 123-45-")),
+        ])
+        yield NS(choices=[
+            NS(index=1, delta=NS(content="6789")),
+            NS(index=0, delta=NS(content="4242 4242")),
+        ])
+
+    sdk = handle.instrument.openai(client(stream), capture_content=True)
+    with with_trace_context(TraceContext("trace", "request")):
+        list(sdk.chat.completions.create(stream=True))
+    assert events(handle)[0].attributes["response_text"] == "card [REDACTED]\nid [REDACTED]"
+
+
+def test_anthropic_search_and_unknown_content_are_excluded(handle):
+    sdk = handle.instrument.anthropic(NS(messages=NS(create=lambda **_: NS(content=[
+        NS(type="search_result", content=[NS(type="text", text="retrieved-secret")]),
+        NS(type="unknown_future_type", text="future-secret"),
+        NS(type="thinking", thinking="thinking-secret"),
+        NS(type="text", text="reply"),
+    ]))), capture_content=True)
+    with with_trace_context(TraceContext("trace", "request")):
+        sdk.messages.create(messages=[{"role": "user", "content": [
+            {"type": "search_result", "content": [{"type": "text", "text": "retrieved-secret"}]},
+            {"type": "unknown_future_type", "text": "future-secret"},
+            {"type": "text", "text": "question"},
+        ]}])
+    attrs = events(handle)[0].attributes
+    assert attrs["prompt_text"] == "question"
+    assert attrs["response_text"] == "reply"
+
+
+def test_gemini_parts_are_joined_without_breaking_redaction(handle):
+    parts = [
+        NS(text="card 4242 4242 "),
+        NS(text="thought-secret", thought=True),
+        NS(text="4242 4242"),
+        NS(text="tool-secret", function_response={"response": {}}),
+    ]
+    sdk = handle.instrument.gemini(NS(models=NS(generate_content=lambda **_: NS(
+        candidates=[NS(index=0, content=NS(role="model", parts=parts))]))), capture_content=True)
+    with with_trace_context(TraceContext("trace", "request")):
+        sdk.models.generate_content(contents=NS(role="user", parts=parts))
+    attrs = events(handle)[0].attributes
+    assert attrs["prompt_text"] == "card [REDACTED]"
+    assert attrs["response_text"] == "card [REDACTED]"
+
+
+def test_gemini_stream_candidates_are_redacted_independently(handle):
+    def stream(**_):
+        yield NS(candidates=[
+            NS(index=0, content=NS(parts=[NS(text="card 4242 4242 ")])),
+            NS(index=1, content=NS(parts=[NS(text="id 123-45-")])),
+        ])
+        yield NS(candidates=[
+            NS(index=1, content=NS(parts=[NS(text="6789")])),
+            NS(index=0, content=NS(parts=[NS(text="4242 4242")])),
+        ])
+    sdk = handle.instrument.gemini(NS(models=NS(generate_content_stream=stream)), capture_content=True)
+    with with_trace_context(TraceContext("trace", "request")):
+        list(sdk.models.generate_content_stream())
+    assert events(handle)[0].attributes["response_text"] == "card [REDACTED]\nid [REDACTED]"
+
+
+def test_real_openai_deferred_await_uses_execution_context(handle):
+    openai = pytest.importorskip("openai")
+    httpx2 = pytest.importorskip("httpx2")
+    seen = []
+    def respond(request):
+        seen.append(request.headers.get("x-obyflow-trace-id"))
+        return httpx2.Response(200, json={
+            "id": "c1", "object": "chat.completion", "created": 0, "model": "gpt-test",
+            "choices": [{"index": 0, "finish_reason": "stop",
+                         "message": {"role": "assistant", "content": "hi"}}],
+        })
+
+    async def run():
+        transport = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+        async with openai.AsyncOpenAI(api_key="test", http_client=transport) as native:
+            sdk = handle.instrument.openai(native)
+            pending = sdk.chat.completions.create(model="gpt-test", messages=[{"role": "user", "content": "hi"}])
+            with with_trace_context(TraceContext("trace", "request", "parent")):
+                await pending
+    asyncio.run(run())
+    assert seen == ["trace"]
+    assert len(events(handle)) == 1
+    assert events(handle)[0].parent_span_id == "parent"
+
+
+def test_legacy_function_call_delta_sets_ttft(handle):
+    def stream(**_):
+        yield NS(choices=[NS(delta=NS(function_call=NS(name="lookup", arguments="{}")))])
+        yield NS(choices=[NS(finish_reason="function_call")])
+    sdk = handle.instrument.openai(client(stream))
+    with with_trace_context(TraceContext("trace", "request")):
+        list(sdk.chat.completions.create(stream=True))
+    assert events(handle)[0].attributes["time_to_first_token_ms"] is not None
+
+
+def test_repeated_wrapping_is_idempotent(handle):
+    sdk = handle.instrument.openai(client(lambda **_: NS(choices=[])))
+    wrapped_again = handle.instrument.openai(sdk)
+    with with_trace_context(TraceContext("trace", "request")):
+        wrapped_again.chat.completions.create()
+    assert wrapped_again is sdk
+    assert len(events(handle)) == 1
+
+
+def test_capture_redacts_with_storage_redaction_disabled(tmp_path):
+    from obyflow.redaction import RedactionConfig
+
+    handle = start(service="test", db_path=tmp_path / "off.db", redaction=RedactionConfig(enabled=False))
+    try:
+        sdk = handle.instrument.openai(client(lambda **_: NS(choices=[
+            NS(message=NS(role="assistant", content="password=private-response"))
+        ])), capture_content=True)
+        with with_trace_context(TraceContext("trace", "request")):
+            sdk.chat.completions.create(messages=[{"role": "user", "content": "password=private-prompt"}])
+        attrs = events(handle)[0].attributes
+        assert attrs["prompt_text"] == "password=[REDACTED]"
+        assert attrs["response_text"] == "password=[REDACTED]"
+    finally:
+        handle.stop()
+        _reset_outbound_http_instrumentation_for_tests()
+
+
+def test_real_openai_native_stream_and_parse_helpers(handle):
+    openai = pytest.importorskip("openai")
+    httpx2 = pytest.importorskip("httpx2")
+    def respond(request):
+        if json.loads(request.content).get("stream"):
+            base = {"id": "c1", "object": "chat.completion.chunk", "created": 0, "model": "gpt-test"}
+            chunks = [
+                dict(base, choices=[{"index": 0, "delta": {"role": "assistant", "content": "hi"}}]),
+                dict(base, choices=[{"index": 0, "delta": {}, "finish_reason": "stop"}]),
+                dict(base, choices=[], usage={"prompt_tokens": 1200, "completion_tokens": 300, "total_tokens": 1500}),
+            ]
+            return httpx2.Response(200, text="".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks)
+                                   + "data: [DONE]\n\n", headers={"content-type": "text/event-stream"})
+        return httpx2.Response(200, json={
+            "id": "c1", "object": "chat.completion", "created": 0, "model": "gpt-test",
+            "choices": [{"index": 0, "finish_reason": "stop",
+                         "message": {"role": "assistant", "content": "hi"}}],
+            "usage": {"prompt_tokens": 1200, "completion_tokens": 300, "total_tokens": 1500},
+        })
+
+    params = {"model": "gpt-test", "messages": [{"role": "user", "content": "hi"}]}
+    transport = httpx2.Client(transport=httpx2.MockTransport(respond))
+    with openai.OpenAI(api_key="test", http_client=transport) as native:
+        sdk = handle.instrument.openai(native)
+        with with_trace_context(TraceContext("trace", "request")):
+            assert sdk.chat.completions.parse(**params).choices[0].message.content == "hi"
+            with sdk.chat.completions.stream(**params) as stream:
+                assert stream.get_final_completion().choices[0].message.content == "hi"
+            with sdk.chat.completions.stream(**params) as stream:
+                next(iter(stream))
+
+    async def run():
+        transport = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+        async with openai.AsyncOpenAI(api_key="test", http_client=transport) as native:
+            sdk = handle.instrument.openai(native)
+            with with_trace_context(TraceContext("trace", "request")):
+                assert (await sdk.chat.completions.parse(**params)).choices[0].message.content == "hi"
+                async with sdk.chat.completions.stream(**params) as stream:
+                    assert (await stream.get_final_completion()).choices[0].message.content == "hi"
+    asyncio.run(run())
+    attrs = [event.attributes for event in events(handle)]
+    assert [attr["status"] for attr in attrs] == ["success", "success", "aborted", "success", "success"]
+    for attr in attrs[:2] + attrs[3:]:
+        assert attr["prompt_tokens"] == 1200
+        assert attr["completion_tokens"] == 300
+
+
+def test_real_openai_derived_client_preserves_instrumentation(handle):
+    openai = pytest.importorskip("openai")
+    httpx2 = pytest.importorskip("httpx2")
+    transport = httpx2.Client(transport=httpx2.MockTransport(lambda _: httpx2.Response(200, json={
+        "id": "c1", "object": "chat.completion", "created": 0, "model": "gpt-test",
+        "choices": [{"index": 0, "finish_reason": "stop",
+                     "message": {"role": "assistant", "content": "hi"}}],
+        "usage": {"prompt_tokens": 1200, "completion_tokens": 300, "total_tokens": 1500},
+    })))
+    with openai.OpenAI(api_key="test", http_client=transport) as native:
+        sdk = handle.instrument.openai(native)
+        derived = sdk.with_options(max_retries=0)
+        with with_trace_context(TraceContext("trace", "request")):
+            derived.chat.completions.create(model="gpt-test", messages=[{"role": "user", "content": "hi"}])
+    assert len(events(handle)) == 1
+    assert events(handle)[0].attributes["prompt_tokens"] == 1200
+
+
+def test_gemini_single_candidate_without_index_is_captured(handle):
+    def stream(**_):
+        yield NS(candidates=[NS(index=None, content=NS(parts=[NS(text="hello")]))])
+        yield NS(candidates=[NS(index=None, content=NS(parts=[NS(text=" world")]))])
+    sdk = handle.instrument.gemini(NS(models=NS(generate_content_stream=stream)), capture_content=True)
+    with with_trace_context(TraceContext("trace", "request")):
+        list(sdk.models.generate_content_stream())
+    assert events(handle)[0].attributes["response_text"] == "hello world"
+
+
+def test_unknown_anthropic_top_level_message_is_excluded(handle):
+    sdk = handle.instrument.anthropic(NS(messages=NS(create=lambda **_: NS(content=[
+        NS(type="text", text="hello"),
+    ]))), capture_content=True)
+    with with_trace_context(TraceContext("trace", "request")):
+        sdk.messages.create(messages=[
+            {"type": "search_result", "content": [{"type": "text", "text": "retrieved-secret"}]},
+            {"role": "user", "content": "question"},
+        ])
+    assert events(handle)[0].attributes["prompt_text"] == "question"
+
+
+def test_openai_only_typed_prompt_parts_and_refusals_are_captured(handle):
+    sdk = handle.instrument.openai(client(lambda **_: NS(choices=[
+        NS(index=0, message=NS(role="assistant", content="answer", refusal=" refusal")),
+        NS(index=1, message=NS(role="tool", content="tool-secret")),
+    ])), capture_content=True)
+    with with_trace_context(TraceContext("trace", "request")):
+        sdk.chat.completions.create(messages=[
+            {"role": "user", "content": [
+                {"text": "untyped-secret"}, "raw-part-secret",
+                {"type": "text", "text": "question"},
+            ]},
+            {"role": "model", "content": "wrong-role-secret"},
+        ])
+    attrs = events(handle)[0].attributes
+    assert attrs["prompt_text"] == "question"
+    assert attrs["response_text"] == "answer refusal"
+
+
+def test_gemini_unknown_union_payload_is_not_captured(handle):
+    parts = [
+        NS(text="future-secret", new_block={"data": "private"}),
+        NS(text="safe", future_field=None),
+    ]
+    sdk = handle.instrument.gemini(NS(models=NS(generate_content=lambda **_: NS(
+        candidates=[NS(content=NS(role="model", parts=parts))]))), capture_content=True)
+    with with_trace_context(TraceContext("trace", "request")):
+        sdk.models.generate_content(contents=NS(role="user", parts=parts))
+    attrs = events(handle)[0].attributes
+    assert attrs["prompt_text"] == "safe"
+    assert attrs["response_text"] == "safe"
+
+
+def test_anthropic_tool_start_sets_ttft(handle):
+    def stream(**_):
+        yield NS(type="content_block_start", content_block=NS(type="tool_use", name="lookup"))
+        yield NS(type="message_delta", delta=NS(stop_reason="tool_use"))
+    sdk = handle.instrument.anthropic(NS(messages=NS(create=stream)))
+    with with_trace_context(TraceContext("trace", "request")):
+        list(sdk.messages.create(stream=True))
+    assert events(handle)[0].attributes["time_to_first_token_ms"] is not None
+
+
+@pytest.mark.parametrize("provider", ["openai", "gemini"])
+@pytest.mark.parametrize("indices", [
+    [[None, None]], [[0, -1]], [[0, 0]], [[1], [None]], [[None], [1]], [["invalid"]],
+])
+def test_ambiguous_response_indices_omit_capture(handle, provider, indices):
+    def stream(**_):
+        for chunk in indices:
+            if provider == "openai":
+                yield NS(choices=[NS(index=index, delta=NS(content="private")) for index in chunk])
+            else:
+                yield NS(candidates=[
+                    NS(index=index, content=NS(parts=[NS(text="private")])) for index in chunk
+                ])
+    with with_trace_context(TraceContext("trace", "request")):
+        if provider == "openai":
+            sdk = handle.instrument.openai(client(stream), capture_content=True)
+            list(sdk.chat.completions.create(stream=True))
+        else:
+            sdk = handle.instrument.gemini(NS(models=NS(generate_content_stream=stream)), capture_content=True)
+            list(sdk.models.generate_content_stream())
+    assert "response_text" not in events(handle)[0].attributes
+
+
+def test_anthropic_only_active_text_blocks_are_captured(handle):
+    def stream(**_):
+        yield NS(type="content_block_delta", index=0, delta=NS(type="text_delta", text="unknown-secret"))
+        yield NS(type="content_block_start", index=1, content_block=NS(type="search_result", text="search-secret"))
+        yield NS(type="content_block_delta", index=1, delta=NS(type="text_delta", text="search-delta"))
+        yield NS(type="content_block_start", index=2, content_block=NS(type="text", text="hello"))
+        yield NS(type="content_block_delta", index=2, delta=NS(type="text_delta", text=" world"))
+        yield NS(type="content_block_stop", index=2)
+        yield NS(type="content_block_delta", index=2, delta=NS(type="text_delta", text="closed-secret"))
+    sdk = handle.instrument.anthropic(NS(messages=NS(create=stream)), capture_content=True)
+    with with_trace_context(TraceContext("trace", "request")):
+        list(sdk.messages.create(stream=True))
+    assert events(handle)[0].attributes["response_text"] == "hello world"
+
+
+def test_invalid_anthropic_stream_response_role_discards_deltas(handle):
+    def stream(**_):
+        yield NS(type="message_start", message=NS(role="user", content=[NS(type="text", text="user-secret")]))
+        yield NS(type="content_block_start", index=0, content_block=NS(type="text", text="other-secret"))
+        yield NS(type="content_block_delta", index=0, delta=NS(type="text_delta", text="delta-secret"))
+    sdk = handle.instrument.anthropic(NS(messages=NS(create=stream)), capture_content=True)
+    with with_trace_context(TraceContext("trace", "request")):
+        list(sdk.messages.create(stream=True))
+    assert "response_text" not in events(handle)[0].attributes
+
+
+def test_invalid_gemini_response_role_discards_candidate(handle):
+    def stream(**_):
+        yield NS(candidates=[NS(index=0, content=NS(role="model", parts=[NS(text="partial")]))])
+        yield NS(candidates=[
+            NS(index=0, content=NS(role="user", parts=[NS(text="user-secret")])),
+            NS(index=1, content=NS(role="model", parts=[NS(text="valid answer")])),
+        ])
+        yield NS(candidates=[NS(index=0, content=NS(parts=[NS(text="later-secret")]))])
+    sdk = handle.instrument.gemini(NS(models=NS(generate_content_stream=stream)), capture_content=True)
+    with with_trace_context(TraceContext("trace", "request")):
+        list(sdk.models.generate_content_stream())
+    assert events(handle)[0].attributes["response_text"] == "valid answer"

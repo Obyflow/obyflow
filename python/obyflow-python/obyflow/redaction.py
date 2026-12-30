@@ -11,6 +11,7 @@ REDACTED_PLACEHOLDER = "[REDACTED]"
 
 _NON_ALNUM = re.compile(r"[^a-z0-9]")
 _CC_PATTERN = re.compile(r"^(?:\d[ -]?){13,19}$")
+_NUMERIC_RUN = re.compile(r"\d+(?:[ \t\u00a0\u202f-]+\d+)*")
 _SSN_PATTERN = re.compile(r"^\d{3}-\d{2}-\d{4}$")
 _BEARER_PATTERN = re.compile(r"^Bearer\s+\S{10,}$", re.IGNORECASE)
 _BEARER_IN_TEXT = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{10,}", re.IGNORECASE | re.ASCII)
@@ -185,7 +186,13 @@ def _redact_json(key: str, text: str, fields: List[str]) -> str:
         redacted = _redact_value(key, json.loads(text), fields)
     except (ValueError, RecursionError):
         return REDACTED_PLACEHOLDER  # cut off, or not JSON
-    return json.dumps(redacted, ensure_ascii=False, separators=(",", ":"))
+    serialized = json.dumps(redacted, ensure_ascii=False, separators=(",", ":"))
+    # Re-serialization changes offsets. Omit a sensitive object if a numeric
+    # identifier survives in a key or unquoted value.
+    for run in _NUMERIC_RUN.finditer(serialized):
+        if len(run.group()) >= 11 and _numeric_masks(run.group()):
+            return REDACTED_PLACEHOLDER
+    return serialized;
 
 
 def _mask_assigned(
@@ -212,8 +219,8 @@ def _mask_assigned(
 
 
 def _redact_assignments(value: str, fields: List[str]) -> str:
-    parts: List[str] = []
-    copied = 0
+    # Detect both kinds of spans before placeholders can change field names or nesting.
+    spans: list[tuple[int, int, str]] = []
     position = 0
     while match := _ASSIGNED_NAME.search(value, position):
         position = match.end()
@@ -221,18 +228,64 @@ def _redact_assignments(value: str, fields: List[str]) -> str:
         found = _mask_assigned(match[1], value, position, quoted_name, fields)
         if found is None:
             continue
-        parts.extend((value[copied:position], found[0]))
-        copied = position = found[1]
+        spans.append((position, found[1], found[0]))
+        position = found[1]
+    for run in _NUMERIC_RUN.finditer(value):
+        if len(run.group()) < 11:
+            continue
+        for start, end in _numeric_masks(run.group()):
+            spans.append((run.start() + start, run.start() + end, REDACTED_PLACEHOLDER))
+    # A bare assignment may cover only the first group of a spaced card.
+    parts: list[str] = []
+    copied = 0
+    for start, end, replacement in sorted(spans, key=lambda span: span[0]):
+        if start >= copied:
+            parts.extend((value[copied:start], replacement))
+        copied = max(copied, end)
     parts.append(value[copied:])
     return "".join(parts)
 
 
+def _numeric_masks(run: str) -> list[tuple[int, int]]:
+    # A numeric run may include adjacent unrelated numbers. Examine each
+    # group-aligned window of up to 19 digits, merging overlapping matches.
+    groups = list(re.finditer(r"\d+", run))
+    # Each possible card end selects one of two alternating Luhn prefix sums.
+    sums = ([0], [0])
+    ends = {}
+    count = 0
+    for group in groups:
+        for char in group.group():
+            digit = int(char)
+            doubled = digit * 2 if digit < 5 else digit * 2 - 9
+            sums[0].append(sums[0][-1] + (digit if count % 2 else doubled))
+            sums[1].append(sums[1][-1] + (doubled if count % 2 else digit))
+            count += 1
+        ends[count] = group.end()
+    masks: list[tuple[int, int]] = []
+    offset_digits = 0
+    for first in groups:
+        end = first.start()
+        ssn_end = ends.get(offset_digits + 9)
+        if ssn_end and ssn_end - end == 11 and _looks_like_ssn(run[end:ssn_end]):
+            end = ssn_end
+        for size in range(19, 12, -1):
+            stop = offset_digits + size
+            prefix = sums[stop % 2]
+            if stop in ends and (prefix[stop] - prefix[offset_digits]) % 10 == 0:
+                end = ends[stop]
+                break
+        offset_digits += len(first.group())
+        if end == first.start():
+            continue
+        if masks and masks[-1][1] >= first.start():
+            masks[-1] = (masks[-1][0], max(masks[-1][1], end))
+        else:
+            masks.append((first.start(), end))
+    return masks
+
+
 def _redact_text(value: str, fields: List[str]) -> str:
-    value = re.sub(
-        r"(?<![\d-])(?:\d[ -]?){12,18}\d(?![\d-])",
-        lambda m: REDACTED_PLACEHOLDER if _looks_like_credit_card(m.group()) else m.group(),
-        value,
-    )
     value = _BEARER_IN_TEXT.sub(REDACTED_PLACEHOLDER, value)
     value = _HTTP_USERINFO.sub(rf"\g<1>{REDACTED_PLACEHOLDER}@", value)
     value = _URL_CREDENTIALS.sub(f"://{REDACTED_PLACEHOLDER}@", value)

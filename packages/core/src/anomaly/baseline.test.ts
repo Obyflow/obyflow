@@ -13,6 +13,7 @@ import {
   detectErrorRateAnomaly,
   detectMetricValueAnomaly,
   detectAnomalies,
+  contributesToAnomaly,
 } from "./baseline.js";
 import type { Event } from "../event-model/event.schema.js";
 
@@ -378,5 +379,43 @@ describe("cold-start / low sample size handling", () => {
     });
     expect(result.low_sample_size).toBe(true);
     expect(result.is_anomalous).toBe(false);
+  });
+});
+
+describe("contributesToAnomaly", () => {
+  const history = [98, 100, 102, 100];
+  const latencyAnomaly = (current: number) =>
+    detectLatencyAnomaly(
+      [...history, current].map((duration_ms, i) => makeEvent({ timestamp: ts(i), duration_ms })),
+      makeEvent({}).service,
+      { windowMs: WINDOW_MS },
+    );
+
+  it("needs a value beyond the threshold, on the anomaly's side of the baseline", () => {
+    const slow = latencyAnomaly(500);
+    expect(slow.is_anomalous).toBe(true);
+    expect(contributesToAnomaly(makeEvent({ duration_ms: 500 }), slow)).toBe(true);
+    expect(contributesToAnomaly(makeEvent({ duration_ms: 101 }), slow)).toBe(false);
+    expect(contributesToAnomaly(makeEvent({ duration_ms: 1 }), slow)).toBe(false);
+    expect(contributesToAnomaly(makeEvent({ duration_ms: null }), slow)).toBe(false);
+    expect(contributesToAnomaly(makeEvent({ duration_ms: 500, service: "other" }), slow)).toBe(false);
+    expect(contributesToAnomaly(makeEvent({ duration_ms: 500 }), slow, 1000)).toBe(false);
+  });
+
+  it("does not count an event when the metric is not anomalous", () => {
+    expect(contributesToAnomaly(makeEvent({ duration_ms: 500 }), latencyAnomaly(100))).toBe(false);
+  });
+
+  it("counts only failed events for error_rate, also when errors dropped", () => {
+    const dropped = detectErrorRateAnomaly(
+      ["error", "error", "error", null].map((severity, i) =>
+        makeEvent({ timestamp: ts(i), severity: severity as Event["severity"] }),
+      ),
+      makeEvent({}).service,
+      { windowMs: WINDOW_MS },
+    );
+    expect(dropped.is_anomalous).toBe(true);
+    expect(contributesToAnomaly(makeEvent({}), dropped)).toBe(false);
+    expect(contributesToAnomaly(makeEvent({ severity: "critical" }), dropped)).toBe(true);
   });
 });

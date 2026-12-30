@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import time
 import uuid
 from datetime import datetime, timezone
@@ -48,6 +49,7 @@ class ObyflowASGIMiddleware:
         started_at = time.monotonic()
         timestamp = datetime.now(timezone.utc).isoformat()
         status_code_holder = {"code": None}
+        aborted = False
 
         async def send_wrapper(message):
             if message["type"] == "http.response.start":
@@ -64,6 +66,9 @@ class ObyflowASGIMiddleware:
         )
         try:
             await self.app(scope, receive, send_wrapper)
+        except asyncio.CancelledError:
+            aborted = True
+            raise
         except Exception:
             status_code_holder["code"] = 500
             raise
@@ -73,7 +78,7 @@ class ObyflowASGIMiddleware:
             status_code = status_code_holder["code"] or 0
             if status_code >= 500:
                 severity = "error"
-            elif status_code >= 400:
+            elif aborted or status_code >= 400:
                 severity = "warn"
             else:
                 severity = "info"
@@ -95,7 +100,8 @@ class ObyflowASGIMiddleware:
                         "attributes": {
                             "method": scope.get("method"),
                             "url": scope.get("path"),
-                            "status_code": status_code,
+                            "status_code": None if aborted and not status_code else status_code,
+                            **({"aborted": True} if aborted else {}),
                         },
                         "resource_attributes": resolve_resource_attributes(
                             self.resource_attributes

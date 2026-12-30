@@ -221,7 +221,11 @@ export function buildEvidence(
   const chainStepDiagnosis = diagnoseChainSteps(
     trace,
     historicalEvents,
-    options.chainStepDiagnosisOptions,
+    {
+      ...options.chainStepDiagnosisOptions,
+      redactionConfig:
+        options.chainStepDiagnosisOptions?.redactionConfig ?? redactionConfig,
+    },
   );
   const chainStepSignalsByEvent = groupChainStepSignalsByEvent(
     chainStepDiagnosis.signals,
@@ -267,7 +271,8 @@ export function buildEvidence(
   const telemetryHealth: TelemetryHealthReport = {
     dropped_event_count: telemetryFailures.length,
     recent_failures: telemetryFailures,
-    gaps: detectTelemetryGaps(trace.events, trace.window),
+    // A nearby event still shows that its service was reporting at that moment.
+    gaps: detectTelemetryGaps([...trace.events, ...trace.nearby_context], trace.window),
   };
 
   const whatChanged = detectWhatChanged(trace, historicalEvents, anomalies);

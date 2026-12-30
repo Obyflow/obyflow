@@ -44,11 +44,22 @@ function keyMatchesField(key: string, fields: string[]): boolean {
   });
 }
 
+function decimalDigit(character: string): number {
+  const codePoint = character.codePointAt(0)!;
+  if (codePoint >= 48 && codePoint <= 57) return codePoint - 48;
+  // Unicode decimal digits occur in ordered runs of ten (sometimes adjacent).
+  // Counting from the run's start gives the decimal value, including non-ASCII digits.
+  let start = codePoint;
+  while (start > 0 && /\p{Nd}/u.test(String.fromCodePoint(start - 1))) start--;
+  return (codePoint - start) % 10;
+}
+
 function luhnCheck(digits: string): boolean {
+  const characters = Array.from(digits);
   let sum = 0;
   let shouldDouble = false;
-  for (let i = digits.length - 1; i >= 0; i -= 1) {
-    let digit = Number(digits[i]);
+  for (let i = characters.length - 1; i >= 0; i -= 1) {
+    let digit = decimalDigit(characters[i]!);
     if (shouldDouble) {
       digit *= 2;
       if (digit > 9) digit -= 9;
@@ -61,14 +72,15 @@ function luhnCheck(digits: string): boolean {
 
 function looksLikeCreditCard(value: string): boolean {
   const trimmed = value.trim();
-  if (!/^(?:\d[ -]?){13,19}$/.test(trimmed)) return false;
+  if (!/^(?:\p{Nd}[ -]?){13,19}$/u.test(trimmed)) return false;
   const digits = trimmed.replace(/[ -]/g, "");
-  if (digits.length < 13 || digits.length > 19) return false;
+  const length = Array.from(digits).length;
+  if (length < 13 || length > 19) return false;
   return luhnCheck(digits);
 }
 
 function looksLikeSsn(value: string): boolean {
-  return /^\d{3}-\d{2}-\d{4}$/.test(value.trim());
+  return /^\p{Nd}{3}-\p{Nd}{2}-\p{Nd}{4}$/u.test(value.trim());
 }
 
 function looksLikeBearerToken(value: string): boolean {
@@ -91,6 +103,7 @@ function isSecretName(name: string, fields: string[]): boolean {
   });
 }
 
+const NUMERIC_RUN = /\p{Nd}+(?:[ \t\u00a0\u202f-]+\p{Nd}+)*/gu;
 const ASSIGNED_NAME =
   /(?<![A-Za-z0-9_-])([A-Za-z][A-Za-z0-9_-]*)(?:\\{0,8}["'])?[ \t]*(?:=(?![=>])|:(?!:|\/\/))[ \t]*/g;
 // The closing quote has as many backslashes as the opening one (group 2). Before it, a run of
@@ -155,7 +168,13 @@ function maskValue(
 
 function redactJson(key: string, json: string, fields: string[]): string {
   try {
-    return JSON.stringify(redactValue(key, JSON.parse(json), fields));
+    const serialized = JSON.stringify(redactValue(key, JSON.parse(json), fields));
+    // Re-serialization changes offsets. Omit a sensitive object if a numeric
+    // identifier survives in a key or unquoted value.
+    for (const run of serialized.matchAll(NUMERIC_RUN)) {
+      if (run[0].length >= 11 && numericMasks(run[0]).length) return REDACTED_PLACEHOLDER;
+    }
+    return serialized;
   } catch {
     return REDACTED_PLACEHOLDER; // cut off, or not JSON
   }
@@ -184,26 +203,86 @@ function maskAssigned(
   return { masked: redactJson(name, json, fields), length: found.length };
 }
 
+// Detect assignments and numbers on the same text. Inserting placeholders
+// early can break a field name or alter the nesting of a secret value.
 function redactAssignments(value: string, fields: string[]): string {
+  const spans: Array<{ start: number; end: number; masked: string }> = [];
   const names = new RegExp(ASSIGNED_NAME);
-  let result = "";
-  let copied = 0;
   let match: RegExpExecArray | null;
   while ((match = names.exec(value))) {
     const start = names.lastIndex;
     const found = maskAssigned(match[1]!, value, start, /["']/.test(match[0]), fields);
     if (!found) continue;
-    result += value.slice(copied, start) + found.masked;
-    copied = start + found.length;
-    names.lastIndex = copied;
+    names.lastIndex = start + found.length;
+    spans.push({ start, end: names.lastIndex, masked: found.masked });
+  }
+  for (const run of value.matchAll(NUMERIC_RUN)) {
+    if (run[0].length < 11) continue;
+    for (const { start, end } of numericMasks(run[0])) {
+      spans.push({ start: run.index + start, end: run.index + end, masked: REDACTED_PLACEHOLDER });
+    }
+  }
+  // A bare assignment may cover only the first group of a spaced card.
+  let result = "";
+  let copied = 0;
+  for (const span of spans.sort((a, b) => a.start - b.start)) {
+    if (span.start >= copied) result += value.slice(copied, span.start) + span.masked;
+    copied = Math.max(copied, span.end);
   }
   return result + value.slice(copied);
 }
 
+// A maximal formatted numeric run may include adjacent order numbers or two
+// cards. Check every group-aligned window of at most 19 digits, then merge
+// overlapping matches before replacing anything (so one match cannot hide another).
+function numericMasks(run: string) {
+  const groups = Array.from(run.matchAll(/\p{Nd}+/gu));
+  // Prefix sums for both Luhn parities allow constant-time window checks.
+  const sums = [[0], [0]];
+  const ends = new Map<number, number>();
+  const values = new Map<string, number>();
+  let count = 0;
+  for (const group of groups) {
+    for (const char of group[0]) {
+      const digit = values.get(char) ?? decimalDigit(char);
+      values.set(char, digit);
+      const doubled = digit < 5 ? 2 * digit : 2 * digit - 9;
+      for (const [parity, prefix] of sums.entries()) {
+        prefix.push(prefix[count]! + (count % 2 === parity ? doubled : digit));
+      }
+      count++;
+    }
+    ends.set(count, group.index + group[0].length);
+  }
+  const masks: Array<{ start: number; end: number }> = [];
+  let offsetDigits = 0;
+  for (const group of groups) {
+    const first = { start: group.index };
+    let end = first.start;
+    const ssnEnd = ends.get(offsetDigits + 9);
+    if (ssnEnd && ssnEnd - first.start <= 20 && looksLikeSsn(run.slice(first.start, ssnEnd))) {
+      end = ssnEnd;
+    }
+    for (let size = 19; size >= 13; size--) {
+      const stop = offsetDigits + size;
+      const boundary = ends.get(stop);
+      const prefix = sums[stop % 2]!;
+      if (boundary && (prefix[stop]! - prefix[offsetDigits]!) % 10 === 0) {
+        end = boundary;
+        break;
+      }
+    }
+    offsetDigits += Array.from(group[0]).length;
+    if (end === first.start) continue;
+    const previous = masks.at(-1);
+    if (previous && previous.end >= first.start) previous.end = Math.max(previous.end, end);
+    else masks.push({ start: first.start, end });
+  }
+  return masks;
+}
+
 function redactText(value: string, fields: string[]): string {
-  const cardsMasked = value.replace(/(?<![\d-])(?:\d[ -]?){12,18}\d(?![\d-])/g,
-    (candidate) => looksLikeCreditCard(candidate) ? REDACTED_PLACEHOLDER : candidate);
-  const masked = cardsMasked
+  const masked = value
     .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{10,}/gi, REDACTED_PLACEHOLDER)
     .replace(
       /((?:https?|wss?):\/\/)[^\s/?#"]+@/gi,

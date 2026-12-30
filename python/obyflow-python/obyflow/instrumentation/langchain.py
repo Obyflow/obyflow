@@ -239,7 +239,7 @@ def _normalize_provider(provider: str) -> str:
 class ObyflowLangChainCallbackHandler:
     def __init__(
         self, ctx: FrameworkInstrumentationContext, framework: str | None = None,
-        exclude_llm_providers: Optional[List[str]] = None
+        exclude_llm_providers: list[str] | None = None
     ):
         self._ctx = ctx
         self._framework = framework
@@ -517,17 +517,20 @@ class ObyflowLangChainCallbackHandler:
             status="error",
             prompt_tokens=None,
             completion_tokens=None,
-            stop_reason=_error_message(error),
+            stop_reason=None,
+            error_message=_error_message(error),
         )
 
     def _emit_llm_event(
         self,
         run_id: str,
         parent_run_id: Optional[str],
+        *,
         status: str,
         prompt_tokens: Optional[int],
         completion_tokens: Optional[int],
         stop_reason: Optional[str],
+        error_message: Optional[str] = None,
     ) -> None:
         run = self._end_run(run_id)
         meta = (run or {}).get("meta", {})
@@ -542,6 +545,7 @@ class ObyflowLangChainCallbackHandler:
                 "completion_tokens": completion_tokens,
                 "latency_ms": (run or {}).get("latency_ms"),
                 "stop_reason": stop_reason,
+                "error_message": error_message,
                 "status": status,
                 "run_id": str(run_id),
                 "parent_run_id": str(parent_run_id)
@@ -560,7 +564,7 @@ def create_langchain_callback_handler(
     deployment_id: Optional[str] = None,
     framework: str | None = None,
     resource_attributes: ResourceAttributesInput | None = None,
-    exclude_llm_providers: Optional[List[str]] = None,
+    exclude_llm_providers: list[str] | None = None,
 ) -> ObyflowLangChainCallbackHandler:
     """Create a handler that detects LangGraph nodes unless framework is overridden."""
 

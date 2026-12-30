@@ -204,9 +204,18 @@ importers:
         specifier: workspace:*
         version: link:../core
     devDependencies:
+      '@anthropic-ai/sdk':
+        specifier: 0.134.0
+        version: 0.134.0(zod@4.6.7)
+      '@google/genai':
+        specifier: 3.6.1
+        version: 3.6.1(@modelcontextprotocol/sdk@1.32.3(zod@4.6.7))
       '@types/node':
         specifier: ^22.20.7
         version: 22.20.7
+      openai:
+        specifier: 7.77.0
+        version: 7.77.0(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7)
       pino:
         specifier: ^10.4.0
         version: 10.4.0

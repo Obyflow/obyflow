@@ -371,11 +371,13 @@ def start(
     token: Optional[str] = None,
 ) -> ObyflowHandle:
     from .exporter import RemoteStore
-    from .instrumentation.openai_chat import (
-        instrument_anthropic_client, instrument_gemini_client, instrument_openai_client,
-    )
     from .instrumentation.langchain import create_langchain_callback_handler
     from .instrumentation.log_handler import ObyflowLogHandler
+    from .instrumentation.openai_chat import (
+        instrument_anthropic_client,
+        instrument_gemini_client,
+        instrument_openai_client,
+    )
     from .instrumentation.outbound_http import instrument_outbound_http
     from .instrumentation.vectordb import (
         VectorDbInstrumentationContext,
@@ -407,7 +409,7 @@ def start(
 
     def instrument_langchain(
         framework: Optional[str] = None,
-        exclude_llm_providers: Optional[List[str]] = None,
+        exclude_llm_providers: list[str] | None = None,
     ) -> "ObyflowLangChainCallbackHandler":
         return create_langchain_callback_handler(
             service,
