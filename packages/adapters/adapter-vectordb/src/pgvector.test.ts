@@ -76,7 +76,28 @@ describe("instrumentPgVectorClient", () => {
     const client = { query: vi.fn().mockResolvedValue({ rows: [] }) };
     const instrumented = instrumentPgVectorClient(client, ctx);
     await instrumented.query("SELECT * FROM users WHERE id = $1", [1]);
+    await instrumented.query("UPDATE vector_jobs SET status = 'done' WHERE id = 1");
+    await instrumented.query("SELECT vector_id, name FROM vector_items WHERE id = $1", [1]);
 
     expect(emit).not.toHaveBeenCalled();
+  });
+
+  it("classifies ::vector casts on INSERT and UPDATE as upsert rather than query", async () => {
+    const emit = vi.fn();
+    const ctx: InstrumentationContext = { service: "svc", emit };
+    const client = instrumentPgVectorClient({ query: vi.fn().mockResolvedValue({ rows: [] }) }, ctx);
+
+    await client.query("UPDATE documents SET embedding = $1::vector WHERE id = 1", ["[1,2,3]"]);
+    await client.query("INSERT INTO documents (embedding) VALUES ($1::vector)", ["[1,2,3]"]);
+
+    expect(emit).toHaveBeenCalledTimes(2);
+    expect(emit.mock.calls[0][0].attributes).toMatchObject({
+      operation: "upsert",
+      collection: "documents",
+    });
+    expect(emit.mock.calls[1][0].attributes).toMatchObject({
+      operation: "upsert",
+      collection: "documents",
+    });
   });
 });

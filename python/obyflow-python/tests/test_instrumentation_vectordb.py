@@ -397,7 +397,19 @@ def test_pgvector_ignores_other_statements(pg):
     instrument, events = pg
     cursor = instrument(FakePgVectorCursor([(1,)], ("id",)))
     assert cursor.execute("SELECT id FROM users").fetchall() == [(1,)]
+    cursor.execute("UPDATE vector_jobs SET status = 'done' WHERE id = 1")
+    cursor.execute("SELECT vector_id, name FROM vector_items WHERE id = %s", (1,))
     assert events() == []
+
+
+def test_pgvector_update_with_vector_cast_is_classified_as_upsert(pg):
+    instrument, events = pg
+    cursor = instrument(FakePgVectorCursor([]))
+    cursor.execute("UPDATE documents SET embedding = %s::vector WHERE id = 1", ([1, 2],))
+    [event] = events()
+    assert event["operation"] == "upsert"
+    assert event["collection"] == "documents"
+    assert event["result_count"] is None
 
 
 class ComposedQuery:

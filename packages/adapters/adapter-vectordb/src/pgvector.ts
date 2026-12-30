@@ -6,12 +6,12 @@ interface PgVectorResult {
 import { emitVectorOpEvent, extractNumericField, timeAsync } from "./shared.js";
 
 function isPgVectorQuery(sql: string): boolean {
-  return /<->|<=>|<#>|vector/i.test(sql);
+  return /<->|<=>|<#>|<\+>|::\s*(?:vector|halfvec|sparsevec)\b/i.test(sql);
 }
 
 function classifyPgOperation(sql: string): "query" | "upsert" | "delete" {
   const normalized = sql.trim().toUpperCase();
-  if (normalized.startsWith("INSERT")) return "upsert";
+  if (normalized.startsWith("INSERT") || normalized.startsWith("UPDATE")) return "upsert";
   if (normalized.startsWith("DELETE")) return "delete";
   return "query";
 }
