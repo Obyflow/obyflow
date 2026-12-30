@@ -1,9 +1,44 @@
 import { describe, it, expect, vi } from "vitest";
-import { SqliteStore } from "@obyflow/core";
-import { instrumentPinecone, instrumentQdrant, instrumentOpenAIEmbeddings } from "./vectordb.js";
+import { SqliteStore, rowToEvent } from "@obyflow/core";
+import { instrumentMilvus, instrumentPinecone, instrumentQdrant, instrumentOpenAIEmbeddings } from "./vectordb.js";
 import { runWithTraceContext } from "../context.js";
 
 describe("node-sdk vectordb instrumentation", () => {
+  it.each(["id > 0", { id: 1 }])("records a Milvus filter of %j", async (filter) => {
+    const store = new SqliteStore(":memory:");
+    const result = { results: [{ id: "1", score: 0.9 }] };
+    const client = instrumentMilvus(
+      { search: vi.fn().mockResolvedValue(result) },
+      { service: "svc", store },
+    );
+
+    await runWithTraceContext(
+      { traceId: "trace-milvus", requestId: "req-milvus" },
+      async () => {
+        expect(await client.search({ collection_name: "docs", filter })).toBe(result);
+      },
+    );
+
+    expect(store.getByTraceId("trace-milvus").map(rowToEvent)).toMatchObject([
+      { type: "vector_op", attributes: { db_provider: "milvus", filter } },
+    ]);
+    expect(store.getTelemetryFailures()).toHaveLength(0);
+  });
+
+  it("preserves a Milvus result when event validation fails", async () => {
+    const store = new SqliteStore(":memory:");
+    const result = { results: [] };
+    const client = instrumentMilvus(
+      { search: vi.fn().mockResolvedValue(result) },
+      { service: "svc", store },
+    );
+
+    expect(await client.search({ collection_name: "docs", filter: 42 })).toBe(result);
+    expect(store.getTelemetryFailures()).toMatchObject([
+      { service: "svc", operation: "vectordb.validate" },
+    ]);
+  });
+
   it("joins a pinecone query event to the active trace id", async () => {
     const store = new SqliteStore(":memory:");
     const index = {

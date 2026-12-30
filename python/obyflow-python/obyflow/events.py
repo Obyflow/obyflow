@@ -31,6 +31,10 @@ class EmbeddingAttributes(BaseModel):
     batch_size: Optional[int] = Field(default=None, gt=0)
 
 
+# Milvus uses filter expressions; other providers use structured filters.
+VectorFilter = Union[dict[str, Any], str, None]
+
+
 class VectorOpAttributes(BaseModel):
     model_config = ConfigDict(extra="allow")
     operation: Literal["query", "upsert", "delete"]
@@ -39,7 +43,7 @@ class VectorOpAttributes(BaseModel):
     ]
     collection: Optional[str] = None
     top_k: Optional[int] = Field(default=None, gt=0)
-    filter: Optional[Dict[str, Any]] = None
+    filter: VectorFilter = None
     result_count: Optional[int] = Field(default=None, ge=0)
     similarity_scores: Optional[List[float]] = None
     latency_ms: Optional[float] = Field(default=None, ge=0)

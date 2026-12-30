@@ -31,7 +31,7 @@ export interface VectorOpDetails {
   operation: "query" | "upsert" | "delete";
   collection?: string | null;
   top_k?: number | null;
-  filter?: Record<string, unknown> | null;
+  filter?: Record<string, unknown> | string | null;
   result_count?: number | null;
   similarity_scores?: number[] | null;
   latency_ms?: number | null;

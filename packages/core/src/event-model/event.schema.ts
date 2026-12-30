@@ -40,7 +40,8 @@ export const VectorOpAttributes = z.object({
   ]),
   collection: z.string().nullable().optional(),
   top_k: z.number().int().positive().nullable().optional(),
-  filter: z.record(z.string(), z.any()).nullable().optional(),
+  // Milvus uses filter expressions; other providers use structured filters.
+  filter: z.union([z.record(z.string(), z.any()), z.string()]).nullable().optional(),
   result_count: z.number().int().nonnegative().nullable().optional(),
   similarity_scores: z.array(z.number()).nullable().optional(),
   latency_ms: z.number().nonnegative().nullable().optional(),

@@ -5,13 +5,16 @@ interface PgVectorResult {
 }
 import { extractNumericField, traceVectorOp } from "./shared.js";
 
+const PGVECTOR_QUERY_PATTERN =
+  /<->|<=>|<#>|<\+>|<~>|<%>|::\s*(?:"?\w+"?\s*\.\s*)?"?(?:vector|halfvec|sparsevec)\b|\bCAST\s*\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*?\bAS\s+(?:"?\w+"?\s*\.\s*)?"?(?:vector|halfvec|sparsevec)\b|\b(?:l2_distance|l1_distance|cosine_distance|inner_product|hamming_distance|jaccard_distance)\s*\(/i;
+
 function isPgVectorQuery(sql: string): boolean {
-  return /<->|<=>|<#>|vector/i.test(sql);
+  return PGVECTOR_QUERY_PATTERN.test(sql);
 }
 
 function classifyPgOperation(sql: string): "query" | "upsert" | "delete" {
   const normalized = sql.trim().toUpperCase();
-  if (normalized.startsWith("INSERT")) return "upsert";
+  if (normalized.startsWith("INSERT") || normalized.startsWith("UPDATE")) return "upsert";
   if (normalized.startsWith("DELETE")) return "delete";
   return "query";
 }
