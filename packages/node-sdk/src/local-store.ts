@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { writeSync } from "node:fs";
 import { extname } from "node:path";
 import { Worker } from "node:worker_threads";
 import {
@@ -14,6 +15,7 @@ const MAX_RETRY_DELAY_MS = 5000;
 /** How long a write on the application's own thread may wait for a lock. */
 const INLINE_BUSY_TIMEOUT_MS = 50;
 const EXIT_BUSY_TIMEOUT_MS = 1000;
+const WRITER_STOPPED = "WRITER_STOPPED";
 
 export interface LocalStoreSettings {
   flushIntervalMs?: number;
@@ -36,7 +38,7 @@ export interface WriteRequest {
   telemetryFailures: TelemetryFailureRow[];
 }
 
-export type WriteReply = { rejected: string[] } | { error: string };
+export type WriteReply = { rejected: string[] } | { error: string; code?: string };
 
 /**
  * A SqliteStore that never makes the application wait for the database. New records go
@@ -54,6 +56,8 @@ export class LocalStore extends SqliteStore {
   private timer: NodeJS.Timeout | null = null;
   private worker: Worker | null = null;
   private workerFailed = false;
+  private workerError = "it stopped";
+  private readonly warnings = new Set<string>();
   private onReply: ((reply: WriteReply) => void) | null = null;
   private wake: (() => void) | null = null;
   private stopping: Promise<void> | null = null;
@@ -62,6 +66,14 @@ export class LocalStore extends SqliteStore {
 
   private readonly onExit = (): void => {
     this.flushInline(EXIT_BUSY_TIMEOUT_MS);
+    const loss = this.release();
+    if (!loss) return;
+    try {
+      // process.emitWarning prints on a later tick, and there is none after "exit".
+      writeSync(process.stderr.fd, `(node:${process.pid}) ObyflowWarning: ${loss}\n`);
+    } catch {
+      // There is nowhere left to report to.
+    }
   };
 
   constructor(
@@ -95,6 +107,7 @@ export class LocalStore extends SqliteStore {
       this.events.shift();
       this.dropped += 1;
       this.unreportedDrops += 1;
+      this.warnOnce("The queue of unsaved events is full. The oldest events are being dropped.");
     }
     this.scheduleFlush();
   }
@@ -130,14 +143,14 @@ export class LocalStore extends SqliteStore {
   override close(): void {
     if (this.closed) return;
     this.flushInline(EXIT_BUSY_TIMEOUT_MS);
-    this.release();
+    const loss = this.release();
+    if (loss) this.warnOnce(loss);
     this.worker?.postMessage("close");
   }
 
   private async stop(): Promise<void> {
     // Usually enough on its own, so a caller that does not await stop() loses nothing.
     this.flushInline(INLINE_BUSY_TIMEOUT_MS);
-    this.worker?.ref();
     if (this.hasQueued()) {
       // The write in progress is still awaited after this, so that the drop count is exact.
       const deadline = setTimeout(() => {
@@ -145,20 +158,35 @@ export class LocalStore extends SqliteStore {
         this.wake?.();
       }, this.settings.shutdownTimeoutMs);
       this.wake?.();
-      await this.drain();
+      const drained = this.drain();
+      // The process must not exit while this waits for the worker, which drain() may have started.
+      this.worker?.ref();
+      await drained;
       clearTimeout(deadline);
     }
-    this.release();
+    const loss = this.release();
+    if (loss) {
+      this.warnOnce(loss);
+      // Lets the warning be printed even if the caller exits right after stop().
+      await new Promise<void>((resolve) => process.nextTick(resolve));
+    }
     const worker = this.worker;
     if (worker) {
+      worker.ref();
       const exited = new Promise<void>((resolve) => worker.once("exit", () => resolve()));
       worker.postMessage("close");
       await exited;
     }
   }
 
-  private release(): void {
-    this.dropped += this.events.length + (this.inFlight?.events.length ?? 0);
+  /** Closes the store. Returns a message if events were lost that the database has no record of. */
+  private release(): string | null {
+    const unsaved = this.events.length + (this.inFlight?.events.length ?? 0);
+    this.dropped += unsaved;
+    const loss =
+      unsaved + this.unreportedDrops > 0
+        ? `${this.dropped} event(s) were lost because ${this.dbPath} could not be written.`
+        : null;
     this.closed = true;
     this.events = [];
     this.failures = [];
@@ -167,6 +195,19 @@ export class LocalStore extends SqliteStore {
     this.wake?.();
     process.removeListener("exit", this.onExit);
     super.close();
+    return loss;
+  }
+
+  private warnOnce(message: string): void {
+    if (this.warnings.has(message)) return;
+    this.warnings.add(message);
+    process.emitWarning(message, "ObyflowWarning");
+  }
+
+  /** A lock is expected to go away, but the application should hear about any other error. */
+  private reportWriteError({ error, code }: { error: string; code?: string }): void {
+    if (code === WRITER_STOPPED || code?.startsWith("SQLITE_BUSY")) return;
+    this.warnOnce(`Events cannot be written to ${this.dbPath} and will be retried: ${error}`);
   }
 
   private hasQueued(): boolean {
@@ -205,6 +246,7 @@ export class LocalStore extends SqliteStore {
       // A query may have written this batch in the meantime.
       if (this.inFlight !== batch) continue;
       if ("error" in reply) {
+        this.reportWriteError(reply);
         await this.backoff(attempt);
         attempt += 1;
         continue;
@@ -243,7 +285,10 @@ export class LocalStore extends SqliteStore {
       const events = [...(this.inFlight?.events ?? []), ...this.events];
       const telemetryFailures = [...(this.inFlight?.telemetryFailures ?? []), ...this.failures];
       const reply = this.writeInline({ events, telemetryFailures }, busyTimeoutMs);
-      if ("error" in reply) return;
+      if ("error" in reply) {
+        this.reportWriteError(reply);
+        return;
+      }
       this.inFlight = null;
       this.events = [];
       this.failures = [];
@@ -257,7 +302,8 @@ export class LocalStore extends SqliteStore {
       const { telemetryFailures } = request;
       return { rejected: this.writeBuffered({ events, telemetryFailures }, busyTimeoutMs) };
     } catch (err) {
-      return { error: err instanceof Error ? err.message : String(err) };
+      const { message, code } = err as { message: string; code?: string };
+      return { error: message, code };
     }
   }
 
@@ -271,9 +317,9 @@ export class LocalStore extends SqliteStore {
         this.worker ??= this.startWorker();
         this.worker.postMessage(request);
       } catch (err) {
-        this.onWorkerError(err);
-        this.workerFailed = true;
-        resolve({ error: "writer thread did not start" });
+        this.workerError = String(err);
+        this.useMainThread();
+        resolve({ error: "writer thread did not start", code: WRITER_STOPPED });
       }
     });
   }
@@ -290,24 +336,23 @@ export class LocalStore extends SqliteStore {
       execArgv: [],
     });
     worker.on("message", (reply: WriteReply) => this.onReply?.(reply));
-    worker.on("error", (err) => this.onWorkerError(err));
+    worker.on("error", (err) => (this.workerError = String(err)));
     worker.on("exit", () => {
       this.worker = null;
       if (this.closed) return;
-      // Without the thread, write from here with a short lock timeout.
-      this.workerFailed = true;
-      this.onReply?.({ error: "writer thread stopped" });
+      this.useMainThread();
+      this.onReply?.({ error: "writer thread stopped", code: WRITER_STOPPED });
     });
     worker.unref();
     return worker;
   }
 
-  private onWorkerError(err: unknown): void {
-    this.recordTelemetryFailure({
-      operation: "local_store",
-      service: this.service,
-      reason: `writer thread failed: ${err instanceof Error ? err.message : String(err)}`,
-    });
+  /** Without the worker, writes happen on the calling thread with a short lock timeout. */
+  private useMainThread(): void {
+    this.workerFailed = true;
+    const reason = `The writer thread failed, so events are written on the main thread: ${this.workerError}`;
+    this.recordTelemetryFailure({ operation: "local_store", service: this.service, reason });
+    this.warnOnce(reason);
   }
 
   private backoff(attempt: number): Promise<void> {

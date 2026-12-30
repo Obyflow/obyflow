@@ -11,7 +11,8 @@ function write({ events, telemetryFailures }: WriteRequest): WriteReply {
     const parsed = events.map((event) => JSON.parse(event) as Event);
     return { rejected: store.writeBuffered({ events: parsed, telemetryFailures }, busyTimeoutMs) };
   } catch (err) {
-    return { error: err instanceof Error ? err.message : String(err) };
+    const { message, code } = err as { message: string; code?: string };
+    return { error: message, code };
   }
 }
 

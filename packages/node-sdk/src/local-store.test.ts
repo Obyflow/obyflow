@@ -1,16 +1,21 @@
 import http from "node:http";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import type { AddressInfo } from "node:net";
 import type { Worker } from "node:worker_threads";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_REDACTION_CONFIG, SqliteStore, type Event } from "@obyflow/core";
 import { LocalStore, type LocalStoreSettings } from "./local-store.js";
 import { start } from "./obyflow.js";
 import { _resetHttpInstrumentationForTests } from "./instrumentation/http.js";
+
+vi.mock("node:fs", async (original) => ({
+  ...(await original<typeof import("node:fs")>()),
+  writeSync: vi.fn(),
+}));
 
 // Another process, because that is what can lock the database of a running application.
 const LOCK_SCRIPT = `
@@ -48,8 +53,14 @@ describe("LocalStore", () => {
   let dbPath: string;
   let store: LocalStore | undefined;
   let locker: ChildProcess | undefined;
+  let warnings: string[];
 
   beforeEach(() => {
+    warnings = [];
+    vi.mocked(writeSync).mockClear();
+    vi.spyOn(process, "emitWarning").mockImplementation((message) => {
+      warnings.push(String(message));
+    });
     dir = mkdtempSync(join(tmpdir(), "obyflow-local-"));
     dbPath = join(dir, "obyflow.db");
   });
@@ -58,6 +69,7 @@ describe("LocalStore", () => {
     await unlock();
     await store?.shutdown();
     store = undefined;
+    vi.restoreAllMocks();
     rmSync(dir, { recursive: true, force: true });
   });
 
@@ -159,8 +171,10 @@ describe("LocalStore", () => {
     await lock();
     for (const id of ["a", "b", "c", "d", "e"]) s.insert(event(id));
     expect(s.droppedEvents).toBe(2);
+    expect(warnings).toEqual([expect.stringContaining("queue of unsaved events is full")]);
     await unlock();
     await s.shutdown();
+    expect(warnings).toHaveLength(1);
     expect(saved()).toEqual({
       events: ["c", "d", "e"],
       failures: ["local queue full, dropped 2 event(s)"],
@@ -210,7 +224,7 @@ describe("LocalStore", () => {
     expect(s.droppedEvents).toBe(0);
   });
 
-  it("limits how long stop waits for a lock and counts what was not saved", async () => {
+  it("limits how long stop waits for a lock and warns about what was not saved", async () => {
     const s = open({ shutdownTimeoutMs: 100 });
     await lock();
     s.insert(event("a"));
@@ -219,6 +233,51 @@ describe("LocalStore", () => {
     await s.shutdown();
     expect(Date.now() - started).toBeLessThan(2000);
     expect(s.droppedEvents).toBe(2);
+    expect(warnings).toEqual([`2 event(s) were lost because ${dbPath} could not be written.`]);
+  });
+
+  it("includes events dropped from a full queue in the warning if they were never recorded", async () => {
+    const s = open({ queueLimit: 1, shutdownTimeoutMs: 100 });
+    await lock();
+    for (const id of ["a", "b", "c"]) s.insert(event(id));
+    await s.shutdown();
+    expect(warnings.at(-1)).toContain("3 event(s) were lost");
+  });
+
+  it("warns on stderr if the final write fails when the process exits without stop", async () => {
+    const s = open({ flushIntervalMs: 60_000 });
+    await lock();
+    s.insert(event("a"));
+    const onExit = process.listeners("exit").at(-1) as (code: number) => void;
+    onExit(0);
+    expect(s.droppedEvents).toBe(1);
+    expect(vi.mocked(writeSync).mock.calls[0][1]).toContain("1 event(s) were lost");
+  });
+
+  it("warns once about a write error that is not a lock, and keeps the events", async () => {
+    const s = open();
+    const db = (s as unknown as { db: { exec: (sql: string) => void } }).db;
+    s.insert(event("a"));
+    await eventually(() => saved().events.length === 1);
+    db.exec("ALTER TABLE events RENAME TO hidden");
+    s.insert(event("b"));
+    await eventually(() => warnings.length > 0);
+    await wait(100);
+    expect(warnings).toEqual([expect.stringContaining("no such table: events")]);
+    db.exec("ALTER TABLE hidden RENAME TO events");
+    await eventually(() => saved().events.length === 2);
+    expect(s.droppedEvents).toBe(0);
+  });
+
+  it("records a different event that reuses an id", async () => {
+    const s = open();
+    s.insert(event("a", { duration_ms: 1 }));
+    s.insert(event("a", { duration_ms: 2 }));
+    await eventually(() => saved().failures.length === 1);
+    expect(saved()).toEqual({
+      events: ["a"],
+      failures: ["a different event with id a is already stored"],
+    });
   });
 
   it("saves the queue when the process exits without stop", () => {
@@ -227,6 +286,7 @@ describe("LocalStore", () => {
     const onExit = process.listeners("exit").at(-1) as (code: number) => void;
     onExit(0);
     expect(saved().events).toEqual(["a"]);
+    expect(writeSync).not.toHaveBeenCalled();
   });
 
   it("removes its exit listener on stop", async () => {
@@ -264,6 +324,7 @@ describe("LocalStore", () => {
     await (s as unknown as { worker: Worker }).worker.terminate();
     s.insert(event("b"));
     await eventually(() => saved().events.length === 2);
+    expect(warnings).toEqual([expect.stringContaining("events are written on the main thread")]);
   });
 
   it("keeps saving events if the worker thread cannot start", async () => {
@@ -274,6 +335,7 @@ describe("LocalStore", () => {
     s.insert(event("a"));
     await eventually(() => saved().events.length === 1);
     expect(s.getTelemetryFailures()[0].reason).toContain("threads are not allowed");
+    expect(warnings).toEqual([expect.stringContaining("threads are not allowed")]);
   });
 
   it("is used for a database file but not for an in-memory database", async () => {

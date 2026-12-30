@@ -52,6 +52,16 @@ describe("SqliteStore", () => {
     expect(store.getTelemetryFailureCount()).toBe(1);
   });
 
+  it("reports a different buffered event that reuses an id, and keeps the first one", () => {
+    const first = makeEvent({ id: "a", duration_ms: 1, attributes: { password: "hunter2" } });
+    const second = { ...first, duration_ms: 2 };
+    expect(store.writeBuffered({ events: [first, second], telemetryFailures: [] }, 10)).toEqual([
+      "a different event with id a is already stored",
+    ]);
+    expect(store.getByTraceId("trace_1").map((row) => row.duration_ms)).toEqual([1]);
+    expect(store.writeBuffered({ events: [first], telemetryFailures: [] }, 10)).toEqual([]);
+  });
+
   it("reports a buffered event that cannot be stored and writes the others", () => {
     const bad = { ...makeEvent({ id: "bad" }), service: null as unknown as string };
     const events = [makeEvent({ id: "a" }), bad, makeEvent({ id: "c" })];

@@ -53,6 +53,11 @@ function isInvalidRecordError(err: unknown): boolean {
   return !(err instanceof Database.SqliteError) || err.code.startsWith("SQLITE_CONSTRAINT");
 }
 
+function isSameRecord(stored: EventRow, params: object): boolean {
+  const values = new Map<string, unknown>(Object.entries(params));
+  return Object.entries(stored).every(([column, value]) => values.get(column) === value);
+}
+
 function dedupeIncidentsByTraceId(db: DatabaseType): void {
   db.exec(`
     DELETE FROM incidents
@@ -387,7 +392,8 @@ export class SqliteStore {
   /**
    * Writes all records in one transaction, or throws and writes none. Records that are
    * already stored are skipped, so it is safe to repeat a batch. Returns the reason for
-   * each event that can never be stored, which does not affect the rest of the batch.
+   * each event that can never be stored, such as a different event with an id that is
+   * already used. Such an event does not affect the rest of the batch.
    */
   writeBuffered(records: BufferedRecords, busyTimeoutMs: number): string[] {
     const previousTimeout = this.db.pragma("busy_timeout", { simple: true }) as number;
@@ -402,6 +408,7 @@ export class SqliteStore {
           @deployment_id, @timestamp, @duration_ms, @attributes, @resource_attributes, @severity
         ) ON CONFLICT(id) DO NOTHING
       `);
+      const findEvent = this.db.prepare(`SELECT * FROM events WHERE id = ?`);
       const insertFailure = this.db.prepare(`
         INSERT INTO telemetry_failures (id, timestamp, service, operation, reason)
         VALUES (@id, @timestamp, @service, @operation, @reason)
@@ -411,7 +418,11 @@ export class SqliteStore {
         const rejected: string[] = [];
         for (const event of records.events) {
           try {
-            insertEvent.run(this.toInsertParams(event));
+            const params = this.toInsertParams(event);
+            if (insertEvent.run(params).changes > 0) continue;
+            if (!isSameRecord(findEvent.get(event.id) as EventRow, params)) {
+              rejected.push(`a different event with id ${event.id} is already stored`);
+            }
           } catch (err) {
             if (!isInvalidRecordError(err)) throw err;
             rejected.push(err instanceof Error ? err.message : String(err));
