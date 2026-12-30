@@ -204,8 +204,8 @@ function buildSummary(trace: CorrelatedTrace): TraceSummary {
   };
 }
 
-// Redact before deriving diagnostics: once an attribute has been interpolated
-// into a change reason or a diagnosis, its original sensitive key may be lost.
+// Redact the events used for evidence output; diagnostics use raw observations
+// and redact their own rendered fields using the original attribute names.
 function redactEvidenceTrace(trace: CorrelatedTrace, config: RedactionConfig): CorrelatedTrace {
   if (!config.enabled) return trace;
   const events = trace.events.map((event) => redactEvent(event, config));
@@ -242,25 +242,27 @@ export function buildEvidence(
   const maxItems = options.maxEvidenceItems ?? DEFAULT_MAX_EVIDENCE_ITEMS;
   const redactionConfig = options.redactionConfig ?? DEFAULT_REDACTION_CONFIG;
   const trace = redactEvidenceTrace(rawTrace, redactionConfig);
-  // Only chain diagnosis needs redacted historical events. Raw history is
-  // used for change detection, and the anomaly path never redacts it.
-  const historicalSteps = rawHistoricalEvents.filter((event) =>
-    event.type === "chain" || event.type === "tool_call" || event.type === "llm_call",
-  );
-  const historicalEvents = redactionConfig.enabled
-    ? historicalSteps.map((event) => redactEvent(event, redactionConfig))
-    : historicalSteps;
+  // Match and classify original events; redaction must not collapse identities
+  // or hide the attributes that distinguish an empty or slow operation.
   const retrievalDiagnosis = diagnoseRetrievalLayer(
-    trace,
+    rawTrace,
     options.retrievalDiagnosisOptions,
+    redactionConfig,
   );
   const retrievalSignalsByEvent = groupRetrievalSignalsByEvent(
     retrievalDiagnosis.signals,
   );
+  const chainRedaction = options.chainStepDiagnosisOptions?.redactionConfig;
   const chainStepDiagnosis = diagnoseChainSteps(
-    trace,
-    historicalEvents,
-    options.chainStepDiagnosisOptions,
+    rawTrace,
+    rawHistoricalEvents,
+    {
+      ...options.chainStepDiagnosisOptions,
+      redactionConfig:
+        redactionConfig.enabled && chainRedaction?.enabled
+          ? { ...redactionConfig, fields: [...redactionConfig.fields, ...chainRedaction.fields] }
+          : redactionConfig.enabled ? redactionConfig : (chainRedaction ?? redactionConfig),
+    },
   );
   const chainStepSignalsByEvent = groupChainStepSignalsByEvent(
     chainStepDiagnosis.signals,

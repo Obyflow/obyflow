@@ -1,5 +1,7 @@
+import asyncio
 from pathlib import Path
 
+import pytest
 from fastapi import FastAPI
 from starlette.testclient import TestClient
 
@@ -34,7 +36,44 @@ def test_asgi_middleware_records_successful_request(tmp_path: Path):
         rows = store.get_by_service("checkout")
         assert len(rows) == 1
         assert rows[0].attributes["status_code"] == 200
+        assert "aborted" not in rows[0].attributes
         assert rows[0].severity == "info"
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    ("status", "severity"),
+    [(None, "warn"), (202, "warn"), (404, "warn"), (503, "error")],
+)
+def test_asgi_middleware_records_and_propagates_cancellation(tmp_path: Path, status, severity):
+    store = SqliteStore(tmp_path / "obyflow.db")
+
+    async def slow_app(scope, receive, send):
+        if status is not None:
+            await send({"type": "http.response.start", "status": status, "headers": []})
+        await asyncio.sleep(30)
+
+    async def send(message):
+        pass
+
+    async def cancel_request():
+        middleware = ObyflowASGIMiddleware(slow_app, "checkout", store)
+        scope = {"type": "http", "method": "GET", "path": "/hang"}
+        task = asyncio.create_task(middleware(scope, None, send))
+        await asyncio.sleep(0)
+        task.cancel("client disconnected")
+        with pytest.raises(asyncio.CancelledError, match="client disconnected"):
+            await task
+
+    try:
+        asyncio.run(cancel_request())
+        rows = store.get_by_service("checkout")
+        assert len(rows) == 1
+        assert rows[0].attributes["aborted"] is True
+        assert rows[0].attributes["status_code"] == status
+        assert rows[0].duration_ms > 0
+        assert rows[0].severity == severity
     finally:
         store.close()
 

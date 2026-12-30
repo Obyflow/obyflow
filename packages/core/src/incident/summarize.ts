@@ -219,7 +219,7 @@ export function summarizeIncident(
     },
     what_changed: Array.from(
       new Map(
-        whatChanged.map((c) => [`${c.service}|${c.to_deployment_id}|${c.detected_at}`, c]),
+        whatChanged.map((c) => [`${c.service}|${c.type}|${c.to_deployment_id}|${c.detected_at}`, c]),
       ).values(),
     ).sort((a, b) => b.relevance_score - a.relevance_score),
     similar_historical_incidents: [],

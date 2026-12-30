@@ -141,6 +141,7 @@ export function emitLlmCallEvent(ctx: InstrumentationContext, details: LlmCallDe
       completion_tokens: details.completionTokens ?? null,
       latency_ms: details.latencyMs ?? null,
       stop_reason: details.stopReason ?? null,
+      error_message: details.errorMessage ?? null,
       status: details.status,
       run_id: details.runId,
       parent_run_id: details.parentRunId ?? null,

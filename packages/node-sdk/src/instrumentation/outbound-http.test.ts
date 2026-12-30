@@ -1,5 +1,6 @@
 import { describe, it, expect, afterEach, beforeEach } from "vitest";
-import http from "node:http";
+import http, { get as namedGet, request as namedRequest } from "node:http";
+import https, { get as namedHttpsGet, request as namedHttpsRequest } from "node:https";
 import { SqliteStore } from "@obyflow/core";
 import {
   instrumentOutboundHttp,
@@ -156,7 +157,24 @@ describe("node-sdk outbound http instrumentation", () => {
     expect(receivedTraceId).toBe("");
   });
 
-  it("releases the connection when the application does not read the response", async () => {
+  it("restores default and named imports when unpatched", () => {
+    const originals = [http.request, http.get, https.request, https.get];
+    instrumentOutboundHttp({ service: "svc", store: new SqliteStore(":memory:") });
+    const patched = [http.request, http.get, https.request, https.get];
+    expect([namedRequest, namedGet, namedHttpsRequest, namedHttpsGet]).toEqual(patched);
+    patched.forEach((fn, i) => expect(fn).not.toBe(originals[i]));
+
+    _resetOutboundHttpInstrumentationForTests();
+    expect([http.request, http.get, https.request, https.get]).toEqual(originals);
+    expect([namedRequest, namedGet, namedHttpsRequest, namedHttpsGet]).toEqual(originals);
+  });
+
+  it.each([
+    { label: "http.request", send: (url: string, agent: http.Agent) => http.request(url, { method: "POST", agent }).end() },
+    { label: "named request", send: (url: string, agent: http.Agent) => namedRequest(url, { agent }).end() },
+    { label: "http.get", send: (url: string, agent: http.Agent) => http.get(url, { agent }) },
+    { label: "named get", send: (url: string, agent: http.Agent) => namedGet(url, { agent }) },
+  ])("records $label once and releases the connection for unread responses", async ({ send }) => {
     const store = new SqliteStore(":memory:");
     instrumentOutboundHttp({ service: "svc", store });
 
@@ -169,10 +187,9 @@ describe("node-sdk outbound http instrumentation", () => {
             [1, 2, 3].map(
               () =>
                 new Promise<void>((resolve, reject) => {
-                  const req = http.request(`${baseUrl}/`, { method: "POST", agent });
+                  const req = send(`${baseUrl}/`, agent);
                   req.on("error", reject);
                   req.on("close", () => resolve());
-                  req.end();
                 }),
             ),
           ),
@@ -186,6 +203,8 @@ describe("node-sdk outbound http instrumentation", () => {
     for (const row of rows) {
       const attrs = JSON.parse(row.attributes as unknown as string);
       expect(attrs.status_code).toBe(200);
+      expect(attrs.direction).toBe("outbound");
+      expect(attrs.url).toBe(`${baseUrl}/`);
     }
   });
 
@@ -238,13 +257,13 @@ describe("node-sdk outbound http instrumentation", () => {
     expect(statusCode).toBe(200);
   });
 
-  it("records an error and still raises it when the application does not handle it", () => {
+  it.each(["request", "get"] as const)("records and rethrows an unhandled http.%s error", (method) => {
     const store = new SqliteStore(":memory:");
     instrumentOutboundHttp({ service: "svc", store });
 
     const req = runWithTraceContext(
       { traceId: "trace-unhandled", requestId: "req-unhandled", spanId: "span-root" },
-      () => http.request(`${baseUrl}/`),
+      () => http[method](`${baseUrl}/`),
     );
     const failure = new Error("connection failed");
     try {
@@ -255,6 +274,7 @@ describe("node-sdk outbound http instrumentation", () => {
     }
 
     const rows = store.getByTraceId("trace-unhandled");
+    expect(rows).toHaveLength(1);
     expect(rows[0].severity).toBe("error");
     const attrs = JSON.parse(rows[0].attributes as unknown as string);
     expect(attrs.error).toBe("connection failed");

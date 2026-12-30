@@ -20,8 +20,8 @@ function seedLlmCalls(
 ): void {
   const store = new SqliteStore(dbPath);
   const now = Date.now();
-  calls.forEach((call, i) => {
-    store.insert({
+  store.insertMany(
+    calls.map((call, i) => ({
       id: `llm-${i}`,
       type: "llm_call",
       trace_id: `trace-${i}`,
@@ -39,8 +39,8 @@ function seedLlmCalls(
         completion_tokens: call.completionTokens,
       },
       severity: null,
-    });
-  });
+    })),
+  );
   store.close();
 }
 
@@ -50,6 +50,24 @@ describe("obyflow usage", () => {
   afterEach(() => {
     vi.restoreAllMocks();
     if (dir) rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("aggregates sub-cent costs before rounding service and overall totals", async () => {
+    dir = mkdtempSync(join(tmpdir(), "obyflow-cli-usage-"));
+    const dbPath = join(dir, "test.db");
+    const call = { service: "classifier", model: "gpt-4o-mini", promptTokens: 200, completionTokens: 30 };
+    seedLlmCalls(dbPath, [
+      ...Array.from({ length: 10_000 }, () => call),
+      ...Array.from({ length: 2_500 }, () => ({ ...call, service: "other" })),
+    ]);
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+
+    await buildProgram().parseAsync(["usage", "--db", dbPath], { from: "user" });
+
+    const output = log.mock.calls.flat().join("\n");
+    expect(output).toMatch(/classifier[^\n]*\$0\.4800/);
+    expect(output).toMatch(/other[^\n]*\$0\.1200/);
+    expect(output).toContain("est. cost $0.6000");
   });
 
   it("counts all matching calls even when more than 1000 fall within --since", async () => {
@@ -142,6 +160,25 @@ describe("obyflow usage", () => {
 
     expect(output).toContain("billing-api");
     expect(output).not.toContain("checkout-api");
+  });
+
+  it("prices known OpenAI variants and marks unsupported variants as unpriced", async () => {
+    dir = mkdtempSync(join(tmpdir(), "obyflow-cli-usage-"));
+    const dbPath = join(dir, "test.db");
+    seedLlmCalls(dbPath, [
+      { service: "nano", model: "gpt-5-nano", promptTokens: 1_000_000, completionTokens: 1_000_000 },
+      { service: "gpt41", model: "gpt-4.1", promptTokens: 1_000_000, completionTokens: 0 },
+      { service: "unknown", model: "gpt-5-new-variant", promptTokens: 1_000_000, completionTokens: 1_000_000 },
+    ]);
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    await buildProgram().parseAsync(["usage", "--db", dbPath], { from: "user" });
+
+    const output = log.mock.calls.flat().join("\n");
+    expect(output).toMatch(/nano[^\n]*\$0\.4500/);
+    expect(output).toMatch(/gpt41[^\n]*\$2\.0000/);
+    expect(output).toMatch(/unknown[^\n]*—/);
+    expect(output).toContain("est. cost $2.4500+");
+    expect(output).toContain("cost is a partial estimate");
   });
 
   it("prints a no-results message when there are no llm_call events", async () => {

@@ -16,6 +16,7 @@ function makeEvent(overrides: Partial<Event>): Event {
     timestamp: overrides.timestamp ?? new Date().toISOString(),
     duration_ms: overrides.duration_ms ?? null,
     attributes: overrides.attributes ?? {},
+    resource_attributes: overrides.resource_attributes,
     severity: overrides.severity ?? null,
   };
 }
@@ -139,4 +140,20 @@ describe("summarizeIncident", () => {
     expect(result.trace_ids).toHaveLength(2);
     expect(result.evidence.evidence).toHaveLength(1);
   });
+  it("keeps different change types that collide after redaction", () => {
+    store = new SqliteStore(":memory:");
+    const time = new Date().toISOString();
+    store.insert(makeEvent({
+      id: "incident", type: "error", trace_id: "t1", severity: "error", timestamp: time,
+      resource_attributes: { config_hash: "private-config", model_version: "private-model" },
+    }));
+    const result = summarizeIncident(store, new Date(Date.parse(time) - 1000).toISOString(), { recordIncident: false, evidenceOptions: {
+      redactionConfig: { enabled: true, fields: ["config", "model"], applied_at: "evidence" },
+    } });
+    const changes = result.evidence.what_changed;
+    expect(changes.map((change) => change.type).sort()).toEqual(["config", "model_version"]);
+    expect(changes.map((change) => change.to_deployment_id)).toEqual(["[REDACTED]", "[REDACTED]"]);
+    expect(JSON.stringify(changes)).not.toContain("private-");
+  });
+
 });

@@ -187,7 +187,7 @@ describe("investigateTrace", () => {
     expect(display).not.toContain("private-normal-name");
   });
 
-  it("redacts only relevant historical chain diagnostics, once per event", () => {
+  it("does not redact historical chain events used only for diagnosis", () => {
     const redaction = { enabled: true, fields: ["token"], applied_at: "evidence" as const };
     store = new SqliteStore(":memory:", redaction);
     const base = Date.now();
@@ -206,7 +206,7 @@ describe("investigateTrace", () => {
     try {
       const result = investigateTrace(store, "t1", { evidenceOptions: { redactionConfig: redaction }, recordIncident: false });
       const historical = spy.mock.calls.map(([event]) => event.id).filter((id) => id.startsWith("history-")).sort();
-      expect(historical).toEqual(["history-chain-0", "history-chain-1", "history-chain-2", "history-llm", "history-tool"]);
+      expect(historical).toEqual([]);
       expect(result.evidence.chain_step_diagnosis.signals).toEqual(expect.arrayContaining([
         expect.objectContaining({ event_id: "current-chain", type: "step_duration_regression" }),
       ]));

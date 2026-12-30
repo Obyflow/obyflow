@@ -1,6 +1,7 @@
 import { Event } from "../event-model/event.schema.js";
 import { CorrelatedTrace } from "../correlation/correlate.js";
 import { computeBaselineStats, zScoreOf } from "../anomaly/baseline.js";
+import { RedactionConfig, redactAttributes } from "./redact.js";
 
 export type ChainStepKind = "chain" | "tool_call" | "llm_call";
 
@@ -48,6 +49,8 @@ export interface ChainStepDiagnosisOptions {
   toolCallTimeoutMs?: number;
   durationRegressionZScoreThreshold?: number;
   minBaselineSamples?: number;
+  maxFailureMessageLength?: number;
+  redactionConfig?: RedactionConfig;
 }
 
 type ChainStepDiagnosisTrace = Pick<CorrelatedTrace, "chains" | "tool_calls" | "llm_calls">;
@@ -55,8 +58,37 @@ type ChainStepDiagnosisTrace = Pick<CorrelatedTrace, "chains" | "tool_calls" | "
 const DEFAULT_TOOL_CALL_TIMEOUT_MS = 30000;
 const DEFAULT_DURATION_REGRESSION_Z_SCORE_THRESHOLD = 2;
 const DEFAULT_MIN_BASELINE_SAMPLES = 3;
+const DEFAULT_MAX_FAILURE_MESSAGE_LENGTH = 500;
 const TIMEOUT_PATTERN = /timed?\s*out|timeout/i;
 const RETRIEVER_PREFIX = "retriever:";
+
+function truncateFailureMessage(message: string, maxLength: number): string {
+  if (maxLength <= 0) return "";
+  if (message.length <= maxLength) return message;
+  if (maxLength === 1) return "…";
+  return `${message.slice(0, maxLength - 1)}…`;
+}
+
+function finalizeSignalDetail(
+  detail: Record<string, number | string | null>,
+  redactionConfig: RedactionConfig | undefined,
+  maxFailureMessageLength: number,
+): Record<string, number | string | null> {
+  const redacted = redactionConfig?.enabled
+    ? (redactAttributes(detail, redactionConfig) as Record<
+        string,
+        number | string | null
+      >)
+    : detail;
+  const message = redacted["message"];
+  if (typeof message === "string" && message.length > maxFailureMessageLength) {
+    return {
+      ...redacted,
+      message: truncateFailureMessage(message, maxFailureMessageLength),
+    };
+  }
+  return redacted;
+}
 
 function attributeString(event: Event, key: string): string | null {
   const value = event.attributes?.[key];
@@ -71,9 +103,7 @@ function stepKindOf(event: Event): ChainStepKind | null {
 }
 
 function stepNameOf(event: Event, kind: ChainStepKind): string {
-  if (kind === "tool_call") return attributeString(event, "tool_name") ?? "unknown";
-  if (kind === "llm_call") return attributeString(event, "model") ?? "unknown";
-  return attributeString(event, "chain_name") ?? "unknown";
+  return attributeString(event, stepNameKey(kind)) ?? "unknown";
 }
 
 function statusOf(event: Event): string | null {
@@ -86,6 +116,76 @@ function runIdOf(event: Event): string | null {
 
 function parentRunIdOf(event: Event): string | null {
   return attributeString(event, "parent_run_id");
+}
+
+function stepNameKey(kind: ChainStepKind): string {
+  if (kind === "tool_call") return "tool_name";
+  if (kind === "llm_call") return "model";
+  return "chain_name";
+}
+
+function displayStep(event: Event, kind: ChainStepKind, config?: RedactionConfig): Pick<
+  ChainStepNode, "step_name" | "run_id" | "parent_run_id" | "status"
+> {
+  const key = stepNameKey(kind);
+  const values = {
+    [key]: stepNameOf(event, kind),
+    run_id: runIdOf(event),
+    parent_run_id: parentRunIdOf(event),
+    status: statusOf(event),
+  };
+  const safe = config ? redactAttributes(values, config) : values;
+  const name = safe[key] as string;
+  const output = config ? redactAttributes({ step_name: name }, config) : { step_name: name };
+  return {
+    step_name: output.step_name as string,
+    run_id: safe.run_id as string | null,
+    parent_run_id: safe.parent_run_id as string | null,
+    status: safe.status as string | null,
+  };
+}
+
+function displaySignal(
+  signal: ChainStepSignal,
+  event: Event,
+  config: RedactionConfig | undefined,
+  maxFailureMessageLength: number,
+): ChainStepSignal {
+  const display = displayStep(event, signal.step_kind, config);
+  let detail = signal.detail;
+  if (signal.type === "step_failed" && config?.enabled) {
+    const key = ["error_message", "result_preview", "output_preview", "stop_reason"]
+      .find((key) => attributeString(event, key));
+    if (key) {
+      detail = { message: redactAttributes({ [key]: event.attributes[key] }, config)[key] as string };
+    }
+  }
+  detail = finalizeSignalDetail(detail, config, maxFailureMessageLength);
+  const name = describeStepName(signal.step_kind, display.step_name);
+  const kind = humanizeStepKind(signal.step_kind);
+  let reason: string;
+  switch (signal.type) {
+    case "step_failed": reason = `${kind} ${name} failed`; break;
+    case "tool_call_timeout": reason = `${kind} ${name} timed out`; break;
+    case "retriever_empty_results": reason = `Retriever step returned ${detail.result_count} documents`; break;
+    case "step_duration_regression":
+      if (typeof detail.duration_ms === "number" && typeof detail.baseline_mean_ms === "number") {
+        const originalPrefix = `${kind} ${describeStepName(signal.step_kind, signal.step_name)}`;
+        reason = `${kind} ${name}${signal.reason.slice(originalPrefix.length)}`;
+      } else {
+        reason = `${kind} ${name} took ${detail.duration_ms}ms vs ${typeof detail.baseline_mean_ms === "number" ? Math.round(detail.baseline_mean_ms) : detail.baseline_mean_ms}ms baseline`;
+      }
+      break;
+  }
+  if (config?.enabled) reason = redactAttributes({ reason }, config).reason as string;
+  return {
+    ...signal,
+    step_name: display.step_name,
+    run_id: display.run_id,
+    parent_run_id: display.parent_run_id,
+    detail,
+    reason,
+  };
 }
 
 function stepIdentity(kind: ChainStepKind, name: string): string {
@@ -126,9 +226,11 @@ function detectFailureSignal(
 ): ChainStepSignal | null {
   if (statusOf(event) !== "error") return null;
 
+  const errorMessage = attributeString(event, "error_message");
   const resultPreview = attributeString(event, "result_preview");
   const outputPreview = attributeString(event, "output_preview");
-  const message = resultPreview ?? outputPreview ?? "";
+  const stopReason = attributeString(event, "stop_reason");
+  const message = errorMessage || resultPreview || outputPreview || stopReason || "";
   const looksLikeTimeout =
     TIMEOUT_PATTERN.test(message) ||
     (event.duration_ms !== null && event.duration_ms >= options.toolCallTimeoutMs);
@@ -238,9 +340,10 @@ function buildBaselineDurationsByIdentity(historicalEvents: Event[]): Map<string
   return map;
 }
 
-function buildStepTree(events: Event[]): ChainStepNode[] {
+function buildStepTree(events: Event[], config?: RedactionConfig): ChainStepNode[] {
   const nodesByRunId = new Map<string, ChainStepNode>();
   const roots: ChainStepNode[] = [];
+  const displays = new Map<ChainStepNode, ReturnType<typeof displayStep>>();
 
   for (const event of events) {
     const kind = stepKindOf(event);
@@ -256,6 +359,7 @@ function buildStepTree(events: Event[]): ChainStepNode[] {
       duration_ms: event.duration_ms,
       children: [],
     };
+    if (config?.enabled) displays.set(node, displayStep(event, kind, config));
     if (runId) {
       nodesByRunId.set(runId, node);
     } else {
@@ -271,6 +375,9 @@ function buildStepTree(events: Event[]): ChainStepNode[] {
     }
   }
 
+  // Build links with raw run IDs first, then redact the displayed fields.
+  // Redacted run IDs may collide, but no node is lost or reparented.
+  for (const [node, display] of displays) Object.assign(node, display);
   return roots;
 }
 
@@ -310,6 +417,8 @@ export function diagnoseChainSteps(
     options.durationRegressionZScoreThreshold ??
     DEFAULT_DURATION_REGRESSION_Z_SCORE_THRESHOLD;
   const minBaselineSamples = options.minBaselineSamples ?? DEFAULT_MIN_BASELINE_SAMPLES;
+  const maxFailureMessageLength =
+    options.maxFailureMessageLength ?? DEFAULT_MAX_FAILURE_MESSAGE_LENGTH;
 
   const stepEvents = collectStepEvents(trace);
   const baselineDurationsByIdentity = buildBaselineDurationsByIdentity(historicalEvents);
@@ -323,14 +432,14 @@ export function diagnoseChainSteps(
 
     const failureSignal = detectFailureSignal(event, kind, name, { toolCallTimeoutMs });
     if (failureSignal) {
-      signals.push(failureSignal);
+      signals.push(displaySignal(failureSignal, event, options.redactionConfig, maxFailureMessageLength));
       continue;
     }
 
     if (kind === "chain") {
       const retrieverSignal = detectRetrieverEmptyResultsSignal(event, name);
       if (retrieverSignal) {
-        signals.push(retrieverSignal);
+        signals.push(displaySignal(retrieverSignal, event, options.redactionConfig, maxFailureMessageLength));
         continue;
       }
     }
@@ -343,7 +452,7 @@ export function diagnoseChainSteps(
       { durationRegressionZScoreThreshold, minBaselineSamples },
     );
     if (regressionSignal) {
-      signals.push(regressionSignal);
+      signals.push(displaySignal(regressionSignal, event, options.redactionConfig, maxFailureMessageLength));
     }
   }
 
@@ -353,7 +462,7 @@ export function diagnoseChainSteps(
     detected,
     layer: "chain_step",
     signals,
-    step_tree: buildStepTree(stepEvents),
+    step_tree: buildStepTree(stepEvents, options.redactionConfig),
     summary: detected ? summarizeSignals(signals) : null,
   };
 }

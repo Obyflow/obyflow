@@ -38,7 +38,7 @@ npx obyflow investigate --since 15m
 
 ## What's instrumented
 
-- **HTTP** — inbound requests and outbound `http`/`https`/`fetch` calls, with automatic cross-service trace propagation
+- **HTTP** — inbound `http` and `https` servers, outbound `request()` and `get()` on both modules, and `fetch`, with automatic cross-service trace propagation. The separate `node:http2` API is outside this instrumentation.
 - **LangChain** — chain/tool/LLM call events via a callback handler (`instrument.langchain()`); no dependency on `langchain` itself, works structurally against any compatible version
 - **Vector databases** — Pinecone, Qdrant, Weaviate, Chroma, pgvector, and Milvus (`instrument.pinecone`, `.qdrant`, `.weaviate`, `.chroma`, `.pgvector`, `.milvus`)
 - **Embeddings** — OpenAI, Anthropic, and Cohere embedding calls (`instrument.openaiEmbeddings`, `.anthropicEmbeddings`, `.cohereEmbeddings`)
