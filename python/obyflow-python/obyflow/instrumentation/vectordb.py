@@ -206,33 +206,121 @@ def instrument_pinecone_index(
     return index
 
 
+def _normalize_qdrant_filter(raw_filter: Any) -> Optional[Dict[str, Any]]:
+    if raw_filter is None:
+        return None
+    if isinstance(raw_filter, Mapping):
+        return dict(raw_filter)
+    model_dump = getattr(raw_filter, "model_dump", None)
+    if callable(model_dump):
+        try:
+            dumped = model_dump(exclude_none=True)
+            if isinstance(dumped, dict):
+                return dumped
+        except Exception:
+            pass
+    to_dict = getattr(raw_filter, "dict", None)
+    if callable(to_dict):
+        try:
+            dumped = to_dict(exclude_none=True)
+            if isinstance(dumped, dict):
+                return dumped
+        except Exception:
+            pass
+    return None
+
+
+def _extract_qdrant_points(result: Any) -> Optional[List[Any]]:
+    if isinstance(result, list):
+        return result
+    if isinstance(result, Mapping):
+        points = result.get("points")
+        if isinstance(points, list):
+            return points
+        inner = result.get("result")
+        if isinstance(inner, list):
+            return inner
+        if isinstance(inner, Mapping) and isinstance(inner.get("points"), list):
+            return inner["points"]
+        return None
+    points_attr = getattr(result, "points", None)
+    if isinstance(points_attr, list):
+        return points_attr
+    result_attr = getattr(result, "result", None)
+    if isinstance(result_attr, list):
+        return result_attr
+    if isinstance(result_attr, Mapping) and isinstance(result_attr.get("points"), list):
+        return result_attr["points"]
+    nested_points = getattr(result_attr, "points", None)
+    if isinstance(nested_points, list):
+        return nested_points
+    return None
+
+
+def _emit_qdrant_query(
+    ctx: VectorDbInstrumentationContext,
+    collection_name: Optional[str],
+    kwargs: Dict[str, Any],
+    result: Any,
+    latency_ms: float,
+) -> None:
+    points = _extract_qdrant_points(result)
+    raw_scores = [
+        getattr(p, "score", None) if not isinstance(p, Mapping) else p.get("score")
+        for p in (points or [])
+    ]
+    scores = [
+        float(s)
+        for s in raw_scores
+        if isinstance(s, (int, float)) and not isinstance(s, bool) and math.isfinite(s)
+    ]
+    limit = kwargs.get("limit")
+    top_k = (
+        limit
+        if isinstance(limit, int) and not isinstance(limit, bool) and limit > 0
+        else None
+    )
+    raw_filter = (
+        kwargs.get("query_filter")
+        if "query_filter" in kwargs
+        else kwargs.get("filter")
+    )
+    _emit_vector_op(
+        ctx,
+        "qdrant",
+        "query",
+        collection_name,
+        top_k,
+        _normalize_qdrant_filter(raw_filter),
+        len(points) if points is not None else None,
+        scores or None,
+        latency_ms,
+    )
+
+
 def instrument_qdrant_client(client: Any, ctx: VectorDbInstrumentationContext) -> Any:
+    if hasattr(client, "query_points"):
+        original_query_points = client.query_points
+
+        def wrapped_query_points(*args: Any, **kwargs: Any) -> Any:
+            collection_name = args[0] if args else kwargs.get("collection_name")
+            started_at = time.monotonic()
+            result = original_query_points(*args, **kwargs)
+            latency_ms = (time.monotonic() - started_at) * 1000
+            _emit_qdrant_query(ctx, collection_name, kwargs, result, latency_ms)
+            return result
+
+        client.query_points = wrapped_query_points
+
     if hasattr(client, "search"):
         original_search = client.search
 
-        def wrapped_search(collection_name: str, *args: Any, **kwargs: Any) -> Any:
+        def wrapped_search(*args: Any, **kwargs: Any) -> Any:
+            collection_name = args[0] if args else kwargs.get("collection_name")
             started_at = time.monotonic()
-            result = original_search(collection_name, *args, **kwargs)
+            result = original_search(*args, **kwargs)
             latency_ms = (time.monotonic() - started_at) * 1000
-            points = (
-                result if isinstance(result, list) else getattr(result, "result", [])
-            )
-            scores = [
-                getattr(p, "score", None) if not isinstance(p, dict) else p.get("score")
-                for p in points
-            ]
-            scores = [s for s in scores if isinstance(s, (int, float))]
-            _emit_vector_op(
-                ctx,
-                "qdrant",
-                "query",
-                collection_name,
-                kwargs.get("limit"),
-                kwargs.get("query_filter") or kwargs.get("filter"),
-                len(points) if points else None,
-                scores or None,
-                latency_ms,
-            )
+            _emit_qdrant_query(ctx, collection_name, kwargs, result, latency_ms)
             return result
 
         client.search = wrapped_search
