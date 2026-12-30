@@ -1,6 +1,7 @@
 import { Event } from "../event-model/event.schema.js";
 import { CorrelatedTrace, SpanNode } from "../correlation/correlate.js";
 import { AnomalyResult } from "../anomaly/baseline.js";
+import { RedactionConfig, redactAttributes } from "./redact.js";
 
 export type EvidenceEdgeType = "CALLED" | "FAILED" | "CAUSED" | "AFFECTED";
 
@@ -116,10 +117,19 @@ function addFailurePropagationEdges(
   }
 }
 
+// The derived "metric:" prefix is not the original attribute key. Keep the
+// name context so custom redaction fields can mask the label without affecting grouping.
+export function redactMetricLabel(metric: string, config?: RedactionConfig): string {
+  if (!config?.enabled || !metric.startsWith("metric:")) return metric;
+  const name = metric.slice("metric:".length);
+  return `metric:${redactAttributes({ name }, config).name as string}`;
+}
+
 function addAnomalyCausationEdges(
   events: Event[],
   anomalies: AnomalyResult[],
   edges: EvidenceGraphEdge[],
+  redaction?: RedactionConfig,
 ): void {
   const anomalous = anomalies.filter((a) => a.is_anomalous);
   for (const anomaly of anomalous) {
@@ -137,7 +147,7 @@ function addAnomalyCausationEdges(
         from: trigger.id,
         to: event.id,
         type: "CAUSED",
-        reason: `anomalous ${anomaly.metric} on ${anomaly.service} precedes this failure`,
+        reason: `anomalous ${redactMetricLabel(anomaly.metric, redaction)} on ${anomaly.service} precedes this failure`,
       });
     }
   }
@@ -178,6 +188,7 @@ export function buildEvidenceGraph(
   trace: CorrelatedTrace,
   anomalies: AnomalyResult[],
   evidenceIds: Set<string>,
+  redaction?: RedactionConfig,
 ): EvidenceGraph {
   const nodes: EvidenceGraphNode[] = trace.events.map((event) => ({
     id: event.id,
@@ -194,7 +205,7 @@ export function buildEvidenceGraph(
   walkSpanTree(trace.span_tree, null, edges, parentOf);
   addChainRunIdEdges(trace.events, edges, parentOf);
   addFailurePropagationEdges(trace.events, edges, parentOf);
-  addAnomalyCausationEdges(trace.events, anomalies, edges);
+  addAnomalyCausationEdges(trace.events, anomalies, edges, redaction);
   addCrossServiceAffectedEdges(trace.events, edges, parentOf);
 
   return { nodes, edges };

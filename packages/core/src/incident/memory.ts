@@ -1,6 +1,7 @@
 import { SqliteStore } from "../storage/sqlite-store.js";
 import type { IncidentResolutionStatus } from "../storage/sqlite-store.js";
-import { EvidenceObject } from "../evidence/build-evidence.js";
+import type { EvidenceObject, IncidentIdentity } from "../evidence/build-evidence.js";
+import { RedactionConfig, redactAttributes } from "../evidence/redact.js";
 import { TimeWindow } from "../correlation/join-keys.js";
 import { AnomalyEvent, contributesToAnomaly } from "../anomaly/baseline.js";
 
@@ -129,6 +130,59 @@ export function findSimilarIncidents(
 
   results.sort((a, b) => b.similarity - a.similarity);
   return results.slice(0, limit);
+}
+
+/** Match raw identities and only then render shared tokens and historical text.
+ * Raw fingerprints stay in the local incident index, compatible with existing CLI history.
+ * Evidence-time redaction applies to the returned matches, not to their identities.
+ */
+export function matchIncidentEvidence(
+  store: SqliteStore,
+  evidence: EvidenceObject,
+  identity: IncidentIdentity,
+  excludeTraceId: string,
+  config: RedactionConfig,
+): { fingerprint: IncidentFingerprint; incidents: SimilarIncident[] } {
+  const fingerprint = computeFingerprint({
+    ...evidence,
+    anomalies: identity.anomalies,
+    evidence: evidence.evidence.map((item) => ({ ...item, reason: identity.reasons.get(item.id) ?? item.reason })),
+  });
+  const matches = findSimilarIncidents(store, fingerprint, excludeTraceId);
+
+  // Map each raw token to the display value from its source field. A generic
+  // string scrub alone would miss a custom field such as chain_name or name.
+  const displayTokens = new Map<string, string>();
+  for (const [index, anomaly] of identity.anomalies.entries()) {
+    const display = evidence.anomalies[index];
+    if (display) displayTokens.set(`anom:${anomaly.service}:${anomaly.metric}`, `anom:${display.service}:${display.metric}`);
+  }
+  for (const item of evidence.evidence) {
+    if (item.severity !== "error" && item.severity !== "critical") continue;
+    const rawReason = identity.reasons.get(item.id) ?? item.reason;
+    displayTokens.set(`err:${item.service}:${item.type}:${rawReason}`, `err:${item.service}:${item.type}:${item.reason}`);
+  }
+  const incidents = matches.map((incident) => {
+    const fields = redactAttributes({
+      summary: incident.summary,
+      resolution_notes: incident.resolution_notes,
+      applied_recommendation: incident.applied_recommendation,
+    }, config);
+    return {
+      ...incident,
+      shared_tokens: incident.shared_tokens.map((token) => {
+        // The service and change categories contain structural service/type
+        // identifiers; an anomalous or error token must have a display source.
+        const display = token.startsWith("anom:") || token.startsWith("err:")
+          ? displayTokens.get(token) ?? "[REDACTED]" : token;
+        return redactAttributes({ reason: display }, config).reason as string;
+      }),
+      summary: fields.summary as string | null,
+      resolution_notes: fields.resolution_notes as string | null,
+      applied_recommendation: fields.applied_recommendation as string | null,
+    };
+  });
+  return { fingerprint, incidents };
 }
 
 export function buildIncidentSummaryLine(evidence: EvidenceObject): string {

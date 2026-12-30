@@ -287,4 +287,72 @@ describe("buildEvidence", () => {
     expect(detailMessage).toContain("[REDACTED]");
     expect(detailMessage).not.toContain(secret);
   });
+  it("preserves diagnoses and ranking when redaction hides matching attributes", () => {
+    const slowKinds = [
+      { type: "chain" as const, key: "chain_name", name: "secret-chain" },
+      { type: "tool_call" as const, key: "tool_name", name: "secret-tool" },
+      { type: "llm_call" as const, key: "model", name: "secret-model" },
+    ];
+    const history = slowKinds.flatMap(({ type, key, name }) =>
+      Array.from({ length: 4 }, (_, i) => [
+        makeEvent({ type, duration_ms: 10 + i, attributes: { [key]: name } }),
+        makeEvent({ type, duration_ms: 9000 + i, attributes: { [key]: "unrelated" } }),
+      ]).flat(),
+    );
+    const current = slowKinds.map(({ type, key, name }, i) =>
+      makeEvent({
+        id: `slow-${i}`, type, duration_ms: 800,
+        attributes: { [key]: name, status: "success", run_id: `run-${i}`, ...(i ? { parent_run_id: "run-0" } : {}) },
+      }),
+    );
+    const events = [
+      ...current,
+      makeEvent({ id: "empty", type: "chain", attributes: {
+        chain_name: "retriever:secret", status: "success", output_preview: '{"result_count":0}',
+      } }),
+      makeEvent({ id: "timeout", type: "tool_call", attributes: {
+        tool_name: "private-timeout", status: "error", error_message: "timeout",
+      } }),
+      makeEvent({ id: "failed", type: "llm_call", attributes: {
+        model: "private-failure", status: "error", error_message: "private-error",
+      } }),
+      makeEvent({ id: "vector", type: "vector_op", attributes: {
+        operation: "query", result_count: 0, similarity_scores: [0.1], latency_ms: 1000,
+      } }),
+    ];
+    const trace = makeTrace(events);
+    const plain = buildEvidence(trace, [], { redactionConfig: {
+      enabled: false, fields: [], applied_at: "evidence",
+    } }, history);
+    expect(plain.chain_step_diagnosis.signals.map((s) => s.type).sort()).toEqual([
+      "retriever_empty_results", "step_duration_regression", "step_duration_regression",
+      "step_duration_regression", "step_failed", "tool_call_timeout",
+    ]);
+    const masked = buildEvidence(trace, [], { redactionConfig: {
+      enabled: true, fields: ["name", "tool", "model", "output_preview", "error_message", "operation", "result_count", "similarity_scores", "latency_ms", "run_id"],
+      applied_at: "evidence",
+    } }, history);
+    const signature = (result: typeof plain) => [
+      ...result.chain_step_diagnosis.signals, ...result.retrieval_diagnosis.signals,
+    ].map(({ type, event_id, severity }) => ({ type, event_id, severity }));
+    expect(signature(masked)).toEqual(signature(plain));
+    for (const field of ["name", "model", "tool"]) {
+      const individuallyMasked = buildEvidence(trace, [], { redactionConfig: {
+        enabled: true, fields: [field], applied_at: "evidence",
+      } }, history);
+      expect(signature(individuallyMasked)).toEqual(signature(plain));
+    }
+    expect(masked.evidence.map(({ id, relevance_score }) => ({ id, relevance_score })))
+      .toEqual(plain.evidence.map(({ id, relevance_score }) => ({ id, relevance_score })));
+    const diagnosis = masked.chain_step_diagnosis;
+    expect(diagnosis.step_tree.find((node) => node.event_id === "slow-0")?.children).toHaveLength(2);
+    expect(diagnosis.signals.every((signal) => signal.step_name === "[REDACTED]")).toBe(true);
+    expect(diagnosis.signals.find((signal) => signal.event_id === "failed")?.detail.message).toBe("[REDACTED]");
+    const output = JSON.stringify([diagnosis, masked.retrieval_diagnosis, masked.evidence]);
+    for (const secret of ["secret-chain", "secret-tool", "secret-model", "retriever:secret", "private-timeout", "private-failure", "private-error"]) {
+      expect(output).not.toContain(secret);
+    }
+    expect(masked.retrieval_diagnosis.signals.find((signal) => signal.type === "low_similarity")?.detail.top_similarity).toBe("[REDACTED]");
+  });
+
 });

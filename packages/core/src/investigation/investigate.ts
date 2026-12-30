@@ -7,18 +7,19 @@ import {
   RollingBaselineOptions,
 } from "../anomaly/baseline.js";
 import {
-  buildEvidence,
+  buildEvidenceWithIdentity,
   BuildEvidenceOptions,
   EvidenceObject,
+  IncidentIdentity,
 } from "../evidence/build-evidence.js";
 import { assessConfidence, ConfidenceAssessment } from "../confidence/confidence.js";
 import {
-  computeFingerprint,
-  findSimilarIncidents,
+  matchIncidentEvidence,
   buildIncidentSummaryLine,
   recordIncidentFingerprint,
   shouldRecordIncident,
 } from "../incident/memory.js";
+import { DEFAULT_REDACTION_CONFIG } from "../evidence/redact.js";
 import { enrichChangesWithGitMetadata } from "../correlation/git-correlate.js";
 
 export interface InvestigateOptions {
@@ -56,7 +57,17 @@ export function investigateTrace(
   traceId: string,
   options: InvestigateOptions = {},
 ): InvestigationResult {
+  return investigateTraceWithIdentity(store, traceId, options).result;
+}
+
+/** Internal variant for incident aggregation; the raw identity is not part of the public result. */
+export function investigateTraceWithIdentity(
+  store: SqliteStore,
+  traceId: string,
+  options: InvestigateOptions = {},
+): { result: InvestigationResult; identity: IncidentIdentity } {
   const trace = correlateTrace(store, traceId, options.windowPaddingMs);
+  const redaction = options.evidenceOptions?.redactionConfig ?? DEFAULT_REDACTION_CONFIG;
   const anomalyOptions: RollingBaselineOptions = {
     ...DEFAULT_ANOMALY_OPTIONS,
     ...options.anomalyOptions,
@@ -93,7 +104,7 @@ export function investigateTrace(
     reason: row.reason,
   }));
 
-  const evidence = buildEvidence(
+  const { evidence, identity } = buildEvidenceWithIdentity(
     trace,
     anomalies,
     options.evidenceOptions,
@@ -106,13 +117,11 @@ export function investigateTrace(
     });
   }
 
-  const fingerprint = computeFingerprint(evidence);
-  evidence.similar_historical_incidents = findSimilarIncidents(
-    store,
-    fingerprint,
-    trace.trace_id,
-  );
-  const isIncident = shouldRecordIncident(evidence, {
+  const { fingerprint, incidents } = matchIncidentEvidence(store, evidence, identity, trace.trace_id, redaction);
+  evidence.similar_historical_incidents = incidents;
+  // Match the trace's raw metric names against raw anomaly labels only for
+  // incident attribution. The returned evidence and summary remain redacted.
+  const isIncident = shouldRecordIncident({ ...evidence, anomalies }, {
     events: trace.events,
     zScoreThreshold: anomalyOptions.zScoreThreshold,
   });
@@ -128,7 +137,7 @@ export function investigateTrace(
 
   const confidence = assessConfidence(evidence);
 
-  return { trace, anomalies, evidence, confidence };
+  return { result: { trace, anomalies: evidence.anomalies, evidence, confidence }, identity };
 }
 
 export function findMostSevereTraceInWindow(
