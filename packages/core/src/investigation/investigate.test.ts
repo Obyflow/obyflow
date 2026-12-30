@@ -258,6 +258,91 @@ describe("investigateTrace", () => {
     expect(store.getRecentIncidents()).toHaveLength(1);
   });
 
+  it.each([false, true])("matches historical chain failures independently of display redaction (stored redaction: %s)", (storedRedaction) => {
+    const redaction = { enabled: true, fields: ["chain_name"], applied_at: "evidence" as const };
+    store = new SqliteStore(":memory:", redaction);
+    const event = (traceId: string, chainName: string, minute: number) => makeEvent({
+      id: `event-${traceId}`, trace_id: traceId, type: "chain", severity: "error",
+      timestamp: new Date(Date.UTC(2026, 0, 1, 0, minute)).toISOString(),
+      attributes: { chain_name: chainName, status: "error", run_id: traceId },
+    });
+    store.insertMany([
+      event("old-different", "synthetic-private-chain-b", 0),
+      event("old-matching", "synthetic-private-chain-a", 20),
+      event("current", "synthetic-private-chain-a", 40),
+    ]);
+    const optionsFor = (enabled: boolean) => ({
+      evidenceOptions: { redactionConfig: { ...redaction, enabled } },
+      anomalyOptions: { minBaselineBuckets: 99 },
+    });
+    for (const id of ["old-different", "old-matching"]) {
+      investigateTrace(store, id, optionsFor(storedRedaction));
+      store.resolveIncident({ traceId: id, status: "resolved",
+        notes: `chain_name=synthetic-private-notes-${id}`,
+        appliedRecommendation: `chain_name=synthetic-private-fix-${id}` });
+    }
+    const plain = investigateTrace(store, "current", { ...optionsFor(false), recordIncident: false });
+    const masked = investigateTrace(store, "current", { ...optionsFor(true), recordIncident: false });
+    const rankings = (result: ReturnType<typeof investigateTrace>) =>
+      result.evidence.similar_historical_incidents.map(({ trace_id, similarity }) => ({ trace_id, similarity }));
+    expect(rankings(plain)).toEqual([
+      { trace_id: "old-matching", similarity: 1 },
+      { trace_id: "old-different", similarity: 0.333 },
+    ]);
+    expect(rankings(masked)).toEqual(rankings(plain));
+    const [matching] = masked.evidence.similar_historical_incidents;
+    expect(matching?.shared_tokens).toContain('err:checkout-service:chain:Chain step "[REDACTED]" failed');
+    expect(matching?.resolution_notes).toContain("[REDACTED]");
+    expect(matching?.applied_recommendation).toContain("[REDACTED]");
+    expect(JSON.stringify(masked.evidence)).not.toContain("synthetic-private-");
+  });
+
+  it("respects chain-specific display redaction in shared tokens when global redaction is off", () => {
+    const redaction = { enabled: true, fields: ["chain_name"], applied_at: "evidence" as const };
+    store = new SqliteStore(":memory:", redaction);
+    for (const [id, minute] of [["past", 0], ["current", 20]] as const) {
+      store.insert(makeEvent({ id, trace_id: id, type: "chain", severity: "error",
+        timestamp: new Date(Date.UTC(2026, 0, 1, 0, minute)).toISOString(),
+        attributes: { chain_name: "synthetic-secret-step", status: "error", run_id: id } }));
+    }
+    const options = { evidenceOptions: { redactionConfig: { ...redaction, enabled: false },
+      chainStepDiagnosisOptions: { redactionConfig: redaction } }, anomalyOptions: { minBaselineBuckets: 99 } };
+    investigateTrace(store, "past", options);
+    const current = investigateTrace(store, "current", { ...options, recordIncident: false });
+    expect(current.evidence.similar_historical_incidents[0]?.similarity).toBe(1);
+    expect(current.evidence.similar_historical_incidents[0]?.shared_tokens)
+      .toContain('err:checkout-service:chain:Chain step "[REDACTED]" failed');
+  });
+
+  it("matches on a raw metric identity without exposing its name in shared tokens", () => {
+    const redaction = { enabled: true, fields: ["username"], applied_at: "evidence" as const };
+    store = new SqliteStore(":memory:", redaction);
+    const base = Date.parse("2026-01-01T12:00:00.000Z");
+    const at = (minutes: number) => new Date(base + minutes * 60_000).toISOString();
+    const metric = (value: number): Partial<Event> => ({ type: "metric", attributes: { name: "synthetic-private-queue", value } });
+    store.insertMany([
+      ...[4, 5, 6, 5].map((value, index) => makeEvent({
+        ...metric(value), id: `past-${index}`, timestamp: at(-10 * (index + 1)),
+      })),
+      makeEvent({ ...metric(500), id: "spike", trace_id: "current", timestamp: at(0) }),
+    ]);
+    store.recordIncident({ traceId: "matching-history", windowStart: at(-200), windowEnd: at(-199),
+      services: ["checkout-service"], summary: "old metric spike", fingerprint: JSON.stringify({
+        services: ["checkout-service"], anomaly_types: ["checkout-service:metric:synthetic-private-queue"],
+        change_types: [], error_signatures: [],
+      }) });
+    const optionsFor = (enabled: boolean) => ({ recordIncident: false,
+      evidenceOptions: { redactionConfig: { ...redaction, enabled } } });
+    const plain = investigateTrace(store, "current", optionsFor(false));
+    const masked = investigateTrace(store, "current", optionsFor(true));
+    const plainMatch = plain.evidence.similar_historical_incidents[0];
+    const maskedMatch = masked.evidence.similar_historical_incidents[0];
+    expect(plainMatch?.similarity).toBe(1);
+    expect(maskedMatch?.similarity).toBe(plainMatch?.similarity);
+    expect(maskedMatch?.shared_tokens).toContain("anom:checkout-service:metric:[REDACTED]");
+    expect(JSON.stringify(masked.evidence)).not.toContain("synthetic-private-queue");
+  });
+
   it("passes evidenceOptions through to the evidence builder", () => {
     store = new SqliteStore(":memory:");
     const base = Date.now();

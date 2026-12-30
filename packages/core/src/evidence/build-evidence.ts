@@ -9,13 +9,13 @@ import {
   redactEvent,
 } from "./redact.js";
 import {
-  diagnoseRetrievalLayer,
+  diagnoseRetrievalLayerWithReasons,
   RetrievalDiagnosis,
   RetrievalDiagnosisOptions,
   RetrievalSignal,
 } from "./retrieval-diagnosis.js";
 import {
-  diagnoseChainSteps,
+  diagnoseChainStepsWithReasons,
   ChainStepDiagnosis,
   ChainStepDiagnosisOptions,
   ChainStepSignal,
@@ -23,7 +23,7 @@ import {
 import { buildEvidenceGraph, EvidenceGraph, redactMetricLabel } from "./evidence-graph.js";
 import { detectTelemetryGaps, TelemetryFailure, TelemetryHealthReport } from "../telemetry/health.js";
 import { detectWhatChanged, ChangeEvent } from "../change/what-changed.js";
-import { SimilarIncident } from "../incident/memory.js";
+import type { SimilarIncident } from "../incident/memory.js";
 
 export interface TraceSummary {
   services: string[];
@@ -71,6 +71,12 @@ export interface BuildEvidenceOptions {
   redactionConfig?: RedactionConfig;
   retrievalDiagnosisOptions?: RetrievalDiagnosisOptions;
   chainStepDiagnosisOptions?: ChainStepDiagnosisOptions;
+}
+
+/** Raw identity metadata, kept internal to incident matching and attribution. */
+export interface IncidentIdentity {
+  anomalies: AnomalyResult[];
+  reasons: Map<string, string>;
 }
 
 const DEFAULT_MAX_EVIDENCE_ITEMS = 25;
@@ -140,11 +146,12 @@ function scoreEvent(
   retrievalSignalsByEvent: Map<string, RetrievalSignal[]>,
   chainStepSignalsByEvent: Map<string, ChainStepSignal[]>,
   redaction: RedactionConfig,
-): { score: number; reason: string } {
+  rawReasons: ReadonlyMap<RetrievalSignal | ChainStepSignal, string>,
+): { score: number; reason: string; rawReason?: string } {
   const chainStepSignals = chainStepSignalsByEvent.get(event.id);
   if (chainStepSignals && chainStepSignals.length > 0) {
     const signal = bestChainStepSignal(chainStepSignals);
-    return { score: chainStepSignalScore(signal), reason: signal.reason };
+    return { score: chainStepSignalScore(signal), reason: signal.reason, rawReason: rawReasons.get(signal) };
   }
 
   if (event.severity === "critical") {
@@ -164,7 +171,7 @@ function scoreEvent(
   const retrievalSignals = retrievalSignalsByEvent.get(event.id);
   if (retrievalSignals && retrievalSignals.length > 0) {
     const signal = bestRetrievalSignal(retrievalSignals);
-    return { score: retrievalSignalScore(signal), reason: signal.reason };
+    return { score: retrievalSignalScore(signal), reason: signal.reason, rawReason: rawReasons.get(signal) };
   }
 
   const anomalousMatch = anomalies
@@ -175,6 +182,7 @@ function scoreEvent(
     return {
       score: 70 + Math.min(20, Math.abs(anomalousMatch.z_score)),
       reason: `contributes to anomalous ${redactMetricLabel(anomalousMatch.metric, redaction)} on ${anomalousMatch.service}`,
+      rawReason: `contributes to anomalous ${anomalousMatch.metric} on ${anomalousMatch.service}`,
     };
   }
 
@@ -239,12 +247,23 @@ export function buildEvidence(
   rawHistoricalEvents: Event[] = [],
   telemetryFailures: TelemetryFailure[] = [],
 ): EvidenceObject {
+  return buildEvidenceWithIdentity(rawTrace, anomalies, options, rawHistoricalEvents, telemetryFailures).evidence;
+}
+
+/** Build display evidence and its internal identity in the same diagnostic pass. */
+export function buildEvidenceWithIdentity(
+  rawTrace: CorrelatedTrace,
+  anomalies: AnomalyResult[],
+  options: BuildEvidenceOptions = {},
+  rawHistoricalEvents: Event[] = [],
+  telemetryFailures: TelemetryFailure[] = [],
+): { evidence: EvidenceObject; identity: IncidentIdentity } {
   const maxItems = options.maxEvidenceItems ?? DEFAULT_MAX_EVIDENCE_ITEMS;
   const redactionConfig = options.redactionConfig ?? DEFAULT_REDACTION_CONFIG;
   const trace = redactEvidenceTrace(rawTrace, redactionConfig);
   // Match and classify original events; redaction must not collapse identities
   // or hide the attributes that distinguish an empty or slow operation.
-  const retrievalDiagnosis = diagnoseRetrievalLayer(
+  const { diagnosis: retrievalDiagnosis, rawReasons: rawRetrievalReasons } = diagnoseRetrievalLayerWithReasons(
     rawTrace,
     options.retrievalDiagnosisOptions,
     redactionConfig,
@@ -253,7 +272,7 @@ export function buildEvidence(
     retrievalDiagnosis.signals,
   );
   const chainRedaction = options.chainStepDiagnosisOptions?.redactionConfig;
-  const chainStepDiagnosis = diagnoseChainSteps(
+  const { diagnosis: chainStepDiagnosis, rawReasons: rawChainReasons } = diagnoseChainStepsWithReasons(
     rawTrace,
     rawHistoricalEvents,
     {
@@ -267,21 +286,31 @@ export function buildEvidence(
   const chainStepSignalsByEvent = groupChainStepSignalsByEvent(
     chainStepDiagnosis.signals,
   );
+  const rawReasons = new Map<RetrievalSignal | ChainStepSignal, string>([
+    ...rawRetrievalReasons,
+    ...rawChainReasons,
+  ]);
 
   const scored = rawTrace.events.map((event, index) => {
-    const { score, reason } = scoreEvent(
+    const { score, reason, rawReason } = scoreEvent(
       event,
       anomalies,
       retrievalSignalsByEvent,
       chainStepSignalsByEvent,
       redactionConfig,
+      rawReasons,
     );
-    return { event: trace.events[index]!, score, reason };
+    return { event: trace.events[index]!, score, reason, rawReason: rawReason ?? reason };
   });
 
   scored.sort((a, b) => b.score - a.score);
 
-  const evidence: EvidenceItem[] = scored.slice(0, maxItems).map(
+  const selected = scored.slice(0, maxItems);
+  const identity: IncidentIdentity = {
+    anomalies,
+    reasons: new Map(selected.map(({ event, rawReason }) => [event.id, rawReason])),
+  };
+  const evidence: EvidenceItem[] = selected.map(
     ({ event, score, reason }) => {
       return {
         id: event.id,
@@ -318,7 +347,7 @@ export function buildEvidence(
 
   const whatChanged = detectWhatChanged(rawTrace, rawHistoricalEvents, anomalies, redactionConfig);
 
-  return {
+  const result: EvidenceObject = {
     trace_id: trace.trace_id,
     generated_at: new Date().toISOString(),
     summary: buildSummary(trace),
@@ -334,4 +363,5 @@ export function buildEvidence(
     what_changed: whatChanged,
     similar_historical_incidents: [],
   };
+  return { evidence: result, identity };
 }

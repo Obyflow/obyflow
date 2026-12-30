@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,6 +6,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { SqliteStore, DEFAULT_REDACTION_CONFIG, type RedactionConfig } from "@obyflow/core";
 import { createMcpServer } from "./mcp.js";
+import { runCli } from "../cli.js";
 
 async function connect(dbPath: string): Promise<Client> {
   const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
@@ -138,6 +139,51 @@ describe("obyflow mcp", () => {
     expect(text).toContain("checkout-api");
     expect(readFileSync(dbPath).equals(before)).toBe(true);
     await client.close();
+  });
+
+  it("matches CLI-recorded incident history from MCP without revealing private chain labels", async () => {
+    dir = mkdtempSync(join(tmpdir(), "obyflow-cli-mcp-history-"));
+    const dbPath = join(dir, "obyflow.db");
+    const redaction: RedactionConfig = { enabled: true, fields: ["chain_name"], applied_at: "evidence" };
+    writeFileSync(join(dir, "obyflow.config.json"), JSON.stringify({
+      project: { name: "test" }, storage: {}, llm: {}, redaction,
+    }));
+    const store = new SqliteStore(dbPath, redaction);
+    const now = Date.now();
+    for (const [id, name, minute] of [["old-other", "synthetic-private-chain-b", -40],
+      ["old-same", "synthetic-private-chain-a", -20], ["current", "synthetic-private-chain-a", 0]] as const) {
+      store.insert({ id, trace_id: id, type: "chain", service: "checkout-api", request_id: null,
+        host: null, container: null, deployment_id: null, duration_ms: 25, severity: "error",
+        timestamp: new Date(now + minute * 60_000).toISOString(),
+        attributes: { chain_name: name, status: "error", run_id: id } });
+    }
+    store.close();
+    const output = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      for (const id of ["old-other", "old-same"]) {
+        await runCli(["node", "obyflow", "investigate", id, "--db", dbPath, "--cwd", dir, "--no-llm"]);
+        await runCli(["node", "obyflow", "incident", "resolve", id, "--status", "resolved", "--db", dbPath,
+          "--notes", `chain_name=synthetic-private-notes-${id}`]);
+      }
+    } finally {
+      output.mockRestore();
+    }
+    const before = readFileSync(dbPath);
+    const client = await connect(dbPath);
+    try {
+      const result = await client.callTool({ name: "investigate_trace", arguments: { trace_id: "current" } });
+      expect(result.isError).toBeFalsy();
+      const text = textOf(result);
+      const matches = JSON.parse(text).evidence.similar_historical_incidents;
+      expect(matches.map(({ trace_id, similarity }: { trace_id: string; similarity: number }) => ({ trace_id, similarity })))
+        .toEqual([{ trace_id: "old-same", similarity: 1 }, { trace_id: "old-other", similarity: 0.333 }]);
+      expect(matches[0]?.shared_tokens).toContain('err:checkout-api:chain:Chain step "[REDACTED]" failed');
+      expect(matches[0]?.resolution_notes).toContain("[REDACTED]");
+      expect(text).not.toContain("synthetic-private-");
+      expect(readFileSync(dbPath).equals(before)).toBe(true);
+    } finally {
+      await client.close();
+    }
   });
 
   it("masks the exact #229 reproduction with default fields", async () => {

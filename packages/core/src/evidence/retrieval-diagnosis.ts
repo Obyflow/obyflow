@@ -72,6 +72,15 @@ export function diagnoseRetrievalLayer(
   options: RetrievalDiagnosisOptions = {},
   redaction?: RedactionConfig,
 ): RetrievalDiagnosis {
+  return diagnoseRetrievalLayerWithReasons(trace, options, redaction).diagnosis;
+}
+
+/** Internal diagnostic result: raw reasons are used only for matching. */
+export function diagnoseRetrievalLayerWithReasons(
+  trace: RetrievalDiagnosisTrace,
+  options: RetrievalDiagnosisOptions = {},
+  redaction?: RedactionConfig,
+): { diagnosis: RetrievalDiagnosis; rawReasons: Map<RetrievalSignal, string> } {
   const lowSimilarityThreshold =
     options.lowSimilarityThreshold ?? DEFAULT_LOW_SIMILARITY_THRESHOLD;
   const slowVectorQueryMs = options.slowVectorQueryMs ?? DEFAULT_SLOW_VECTOR_QUERY_MS;
@@ -141,6 +150,7 @@ export function diagnoseRetrievalLayer(
     }
   }
 
+  const rawReasons = new Map(signals.map((signal) => [signal, signal.reason]));
   if (redaction?.enabled) {
     for (const signal of signals) {
       const detail = signal.detail;
@@ -171,9 +181,7 @@ export function diagnoseRetrievalLayer(
   const detected = signals.length > 0;
 
   return {
-    detected,
-    layer: "retrieval",
-    signals,
-    summary: detected ? summarizeSignals(signals) : null,
+    diagnosis: { detected, layer: "retrieval", signals, summary: detected ? summarizeSignals(signals) : null },
+    rawReasons,
   };
 }

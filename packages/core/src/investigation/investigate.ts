@@ -7,20 +7,19 @@ import {
   RollingBaselineOptions,
 } from "../anomaly/baseline.js";
 import {
-  buildEvidence,
+  buildEvidenceWithIdentity,
   BuildEvidenceOptions,
   EvidenceObject,
+  IncidentIdentity,
 } from "../evidence/build-evidence.js";
 import { assessConfidence, ConfidenceAssessment } from "../confidence/confidence.js";
 import {
-  computeFingerprint,
-  findSimilarIncidents,
+  matchIncidentEvidence,
   buildIncidentSummaryLine,
   recordIncidentFingerprint,
   shouldRecordIncident,
-  SimilarIncident,
 } from "../incident/memory.js";
-import { DEFAULT_REDACTION_CONFIG, RedactionConfig, redactAttributes } from "../evidence/redact.js";
+import { DEFAULT_REDACTION_CONFIG } from "../evidence/redact.js";
 import { enrichChangesWithGitMetadata } from "../correlation/git-correlate.js";
 
 export interface InvestigateOptions {
@@ -53,29 +52,20 @@ function computeLookbackMs(options?: RollingBaselineOptions): number {
   return (baselineBuckets + 1) * windowMs;
 }
 
-// Incident summaries and resolution notes may have been stored before
-// evidence-time redaction was enabled. Preserve their metadata, but process
-// free-text content using the same policy as the current investigation.
-function redactSimilarIncident(incident: SimilarIncident, config: RedactionConfig): SimilarIncident {
-  if (!config.enabled) return incident;
-  const fields = redactAttributes({
-    summary: incident.summary,
-    resolution_notes: incident.resolution_notes,
-    applied_recommendation: incident.applied_recommendation,
-  }, config);
-  return {
-    ...incident,
-    summary: fields.summary as string | null,
-    resolution_notes: fields.resolution_notes as string | null,
-    applied_recommendation: fields.applied_recommendation as string | null,
-  };
-}
-
 export function investigateTrace(
   store: SqliteStore,
   traceId: string,
   options: InvestigateOptions = {},
 ): InvestigationResult {
+  return investigateTraceWithIdentity(store, traceId, options).result;
+}
+
+/** Internal variant for incident aggregation; the raw identity is not part of the public result. */
+export function investigateTraceWithIdentity(
+  store: SqliteStore,
+  traceId: string,
+  options: InvestigateOptions = {},
+): { result: InvestigationResult; identity: IncidentIdentity } {
   const trace = correlateTrace(store, traceId, options.windowPaddingMs);
   const redaction = options.evidenceOptions?.redactionConfig ?? DEFAULT_REDACTION_CONFIG;
   const anomalyOptions: RollingBaselineOptions = {
@@ -114,7 +104,7 @@ export function investigateTrace(
     reason: row.reason,
   }));
 
-  const evidence = buildEvidence(
+  const { evidence, identity } = buildEvidenceWithIdentity(
     trace,
     anomalies,
     options.evidenceOptions,
@@ -127,12 +117,8 @@ export function investigateTrace(
     });
   }
 
-  const fingerprint = computeFingerprint(evidence);
-  evidence.similar_historical_incidents = findSimilarIncidents(
-    store,
-    fingerprint,
-    trace.trace_id,
-  ).map((incident) => redactSimilarIncident(incident, redaction));
+  const { fingerprint, incidents } = matchIncidentEvidence(store, evidence, identity, trace.trace_id, redaction);
+  evidence.similar_historical_incidents = incidents;
   // Match the trace's raw metric names against raw anomaly labels only for
   // incident attribution. The returned evidence and summary remain redacted.
   const isIncident = shouldRecordIncident({ ...evidence, anomalies }, {
@@ -151,7 +137,7 @@ export function investigateTrace(
 
   const confidence = assessConfidence(evidence);
 
-  return { trace, anomalies: evidence.anomalies, evidence, confidence };
+  return { result: { trace, anomalies: evidence.anomalies, evidence, confidence }, identity };
 }
 
 export function findMostSevereTraceInWindow(

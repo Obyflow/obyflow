@@ -9,11 +9,51 @@ from obyflow.context import TraceContext, reset_trace_context, set_trace_context
 from obyflow.instrumentation.vectordb import (
     VectorDbInstrumentationContext,
     instrument_chroma_collection,
+    instrument_milvus_client,
     instrument_openai_embeddings_client,
     instrument_pgvector_cursor,
     instrument_pinecone_index,
     instrument_weaviate_client,
 )
+
+
+class FakeMilvusClient:
+    def __init__(self):
+        self.result = [[{"id": 1, "distance": 0.9}]]
+
+    def search(self, **kwargs):
+        return self.result
+
+
+@pytest.mark.parametrize("filter_value", ["id > 0", {"id": 1}])
+def test_milvus_search_records_filter(tmp_path, filter_value):
+    store = SqliteStore(tmp_path / "obyflow.db")
+    ctx = VectorDbInstrumentationContext(service="svc", store=store)
+    client = instrument_milvus_client(FakeMilvusClient(), ctx)
+
+    token = set_trace_context(TraceContext(trace_id="trace-milvus", request_id="req-milvus"))
+    try:
+        assert client.search(collection_name="docs", filter=filter_value) is client.result
+    finally:
+        reset_trace_context(token)
+
+    rows = store.get_by_trace_id("trace-milvus")
+    assert len(rows) == 1
+    assert rows[0].type == "vector_op"
+    assert rows[0].attributes["db_provider"] == "milvus"
+    assert rows[0].attributes["filter"] == filter_value
+    assert not store.get_telemetry_failures()
+
+
+def test_milvus_search_preserves_result_when_event_validation_fails(tmp_path):
+    store = SqliteStore(tmp_path / "obyflow.db")
+    ctx = VectorDbInstrumentationContext(service="svc", store=store)
+    client = instrument_milvus_client(FakeMilvusClient(), ctx)
+
+    assert client.search(collection_name="docs", filter=42) is client.result
+    failures = store.get_telemetry_failures(service="svc")
+    assert len(failures) == 1
+    assert failures[0]["operation"] == "vectordb.validate"
 
 
 class FakeMatch:
@@ -393,11 +433,45 @@ def test_pgvector_statement_without_rows_is_sent_at_once(pg):
     assert event["result_count"] is None
 
 
-def test_pgvector_ignores_other_statements(pg):
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT id FROM users",
+        "UPDATE vector_jobs SET status = 'done' WHERE id = 1",
+        "SELECT id, vector_id, feature_vector FROM jobs WHERE vector_status = 'ready'",
+        "INSERT INTO audit_log (message) VALUES ('vector index rebuilt')",
+        "CREATE TEMP TABLE vector_jobs (id int, embedding vector(3))",
+    ],
+)
+def test_pgvector_ignores_other_statements(pg, sql):
     instrument, events = pg
     cursor = instrument(FakePgVectorCursor([(1,)], ("id",)))
-    assert cursor.execute("SELECT id FROM users").fetchall() == [(1,)]
+    assert cursor.execute(sql).fetchall() == [(1,)]
     assert events() == []
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected_op"),
+    [
+        ("UPDATE documents SET embedding = %s::vector WHERE id = 1", "upsert"),
+        ("INSERT INTO documents (embedding) VALUES (%s::public.vector)", "upsert"),
+        ('INSERT INTO documents (embedding) VALUES (%s::"vector")', "upsert"),
+        ("INSERT INTO documents (embedding) VALUES (CAST(%s AS vector(3)))", "upsert"),
+        ("INSERT INTO documents (embedding) VALUES (CAST(concat('[', %s, ']') AS public.vector))", "upsert"),
+        ("DELETE FROM documents WHERE embedding <-> %s > 0.5", "delete"),
+        ("SELECT id, embedding <+> %s AS distance FROM documents", "query"),
+        ("SELECT id, cosine_distance(embedding, %s) AS distance FROM documents", "query"),
+        ("SELECT id, l2_distance(embedding, %s) AS distance FROM documents", "query"),
+        ("SELECT id, inner_product(embedding, %s) AS distance FROM documents", "query"),
+    ],
+)
+def test_pgvector_classifies_real_vector_statements(pg, sql, expected_op):
+    instrument, events = pg
+    cursor = instrument(FakePgVectorCursor([]))
+    cursor.execute(sql, ([1, 2, 3],))
+    [event] = events()
+    assert event["operation"] == expected_op
+    assert event["collection"] == "documents"
 
 
 class ComposedQuery:

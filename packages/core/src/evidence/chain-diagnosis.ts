@@ -412,6 +412,15 @@ export function diagnoseChainSteps(
   historicalEvents: Event[] = [],
   options: ChainStepDiagnosisOptions = {},
 ): ChainStepDiagnosis {
+  return diagnoseChainStepsWithReasons(trace, historicalEvents, options).diagnosis;
+}
+
+/** Internal diagnostic result: the raw reasons are for incident matching, never rendering. */
+export function diagnoseChainStepsWithReasons(
+  trace: ChainStepDiagnosisTrace,
+  historicalEvents: Event[] = [],
+  options: ChainStepDiagnosisOptions = {},
+): { diagnosis: ChainStepDiagnosis; rawReasons: Map<ChainStepSignal, string> } {
   const toolCallTimeoutMs = options.toolCallTimeoutMs ?? DEFAULT_TOOL_CALL_TIMEOUT_MS;
   const durationRegressionZScoreThreshold =
     options.durationRegressionZScoreThreshold ??
@@ -424,6 +433,12 @@ export function diagnoseChainSteps(
   const baselineDurationsByIdentity = buildBaselineDurationsByIdentity(historicalEvents);
 
   const signals: ChainStepSignal[] = [];
+  const rawReasons = new Map<ChainStepSignal, string>();
+  const appendSignal = (signal: ChainStepSignal, event: Event): void => {
+    const display = displaySignal(signal, event, options.redactionConfig, maxFailureMessageLength);
+    rawReasons.set(display, signal.reason);
+    signals.push(display);
+  };
 
   for (const event of stepEvents) {
     const kind = stepKindOf(event);
@@ -432,14 +447,14 @@ export function diagnoseChainSteps(
 
     const failureSignal = detectFailureSignal(event, kind, name, { toolCallTimeoutMs });
     if (failureSignal) {
-      signals.push(displaySignal(failureSignal, event, options.redactionConfig, maxFailureMessageLength));
+      appendSignal(failureSignal, event);
       continue;
     }
 
     if (kind === "chain") {
       const retrieverSignal = detectRetrieverEmptyResultsSignal(event, name);
       if (retrieverSignal) {
-        signals.push(displaySignal(retrieverSignal, event, options.redactionConfig, maxFailureMessageLength));
+        appendSignal(retrieverSignal, event);
         continue;
       }
     }
@@ -452,17 +467,20 @@ export function diagnoseChainSteps(
       { durationRegressionZScoreThreshold, minBaselineSamples },
     );
     if (regressionSignal) {
-      signals.push(displaySignal(regressionSignal, event, options.redactionConfig, maxFailureMessageLength));
+      appendSignal(regressionSignal, event);
     }
   }
 
   const detected = signals.length > 0;
 
   return {
-    detected,
-    layer: "chain_step",
-    signals,
-    step_tree: buildStepTree(stepEvents, options.redactionConfig),
-    summary: detected ? summarizeSignals(signals) : null,
+    diagnosis: {
+      detected,
+      layer: "chain_step",
+      signals,
+      step_tree: buildStepTree(stepEvents, options.redactionConfig),
+      summary: detected ? summarizeSignals(signals) : null,
+    },
+    rawReasons,
   };
 }
