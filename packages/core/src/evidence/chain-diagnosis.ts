@@ -1,6 +1,7 @@
 import { Event } from "../event-model/event.schema.js";
 import { CorrelatedTrace } from "../correlation/correlate.js";
 import { computeBaselineStats, durationZScoreOf } from "../anomaly/baseline.js";
+import { RedactionConfig, redactAttributes } from "./redact.js";
 
 export type ChainStepKind = "chain" | "tool_call" | "llm_call";
 
@@ -48,6 +49,8 @@ export interface ChainStepDiagnosisOptions {
   toolCallTimeoutMs?: number;
   durationRegressionZScoreThreshold?: number;
   minBaselineSamples?: number;
+  maxFailureMessageLength?: number;
+  redactionConfig?: RedactionConfig;
 }
 
 type ChainStepDiagnosisTrace = Pick<CorrelatedTrace, "chains" | "tool_calls" | "llm_calls">;
@@ -55,8 +58,37 @@ type ChainStepDiagnosisTrace = Pick<CorrelatedTrace, "chains" | "tool_calls" | "
 const DEFAULT_TOOL_CALL_TIMEOUT_MS = 30000;
 const DEFAULT_DURATION_REGRESSION_Z_SCORE_THRESHOLD = 2;
 const DEFAULT_MIN_BASELINE_SAMPLES = 3;
+const DEFAULT_MAX_FAILURE_MESSAGE_LENGTH = 500;
 const TIMEOUT_PATTERN = /timed?\s*out|timeout/i;
 const RETRIEVER_PREFIX = "retriever:";
+
+function truncateFailureMessage(message: string, maxLength: number): string {
+  if (maxLength <= 0) return "";
+  if (message.length <= maxLength) return message;
+  if (maxLength === 1) return "…";
+  return `${message.slice(0, maxLength - 1)}…`;
+}
+
+function finalizeSignalDetail(
+  detail: Record<string, number | string | null>,
+  redactionConfig: RedactionConfig | undefined,
+  maxFailureMessageLength: number,
+): Record<string, number | string | null> {
+  const redacted = redactionConfig?.enabled
+    ? (redactAttributes(detail, redactionConfig) as Record<
+        string,
+        number | string | null
+      >)
+    : detail;
+  const message = redacted["message"];
+  if (typeof message === "string" && message.length > maxFailureMessageLength) {
+    return {
+      ...redacted,
+      message: truncateFailureMessage(message, maxFailureMessageLength),
+    };
+  }
+  return redacted;
+}
 
 function attributeString(event: Event, key: string): string | null {
   const value = event.attributes?.[key];
@@ -126,9 +158,11 @@ function detectFailureSignal(
 ): ChainStepSignal | null {
   if (statusOf(event) !== "error") return null;
 
+  const errorMessage = attributeString(event, "error_message");
   const resultPreview = attributeString(event, "result_preview");
   const outputPreview = attributeString(event, "output_preview");
-  const message = resultPreview ?? outputPreview ?? "";
+  const stopReason = attributeString(event, "stop_reason");
+  const message = errorMessage || resultPreview || outputPreview || stopReason || "";
   const looksLikeTimeout =
     TIMEOUT_PATTERN.test(message) ||
     (event.duration_ms !== null && event.duration_ms >= options.toolCallTimeoutMs);
@@ -310,6 +344,8 @@ export function diagnoseChainSteps(
     options.durationRegressionZScoreThreshold ??
     DEFAULT_DURATION_REGRESSION_Z_SCORE_THRESHOLD;
   const minBaselineSamples = options.minBaselineSamples ?? DEFAULT_MIN_BASELINE_SAMPLES;
+  const maxFailureMessageLength =
+    options.maxFailureMessageLength ?? DEFAULT_MAX_FAILURE_MESSAGE_LENGTH;
 
   const stepEvents = collectStepEvents(trace);
   const baselineDurationsByIdentity = buildBaselineDurationsByIdentity(historicalEvents);
@@ -323,14 +359,28 @@ export function diagnoseChainSteps(
 
     const failureSignal = detectFailureSignal(event, kind, name, { toolCallTimeoutMs });
     if (failureSignal) {
-      signals.push(failureSignal);
+      signals.push({
+        ...failureSignal,
+        detail: finalizeSignalDetail(
+          failureSignal.detail,
+          options.redactionConfig,
+          maxFailureMessageLength,
+        ),
+      });
       continue;
     }
 
     if (kind === "chain") {
       const retrieverSignal = detectRetrieverEmptyResultsSignal(event, name);
       if (retrieverSignal) {
-        signals.push(retrieverSignal);
+        signals.push({
+          ...retrieverSignal,
+          detail: finalizeSignalDetail(
+            retrieverSignal.detail,
+            options.redactionConfig,
+            maxFailureMessageLength,
+          ),
+        });
         continue;
       }
     }
@@ -343,7 +393,14 @@ export function diagnoseChainSteps(
       { durationRegressionZScoreThreshold, minBaselineSamples },
     );
     if (regressionSignal) {
-      signals.push(regressionSignal);
+      signals.push({
+        ...regressionSignal,
+        detail: finalizeSignalDetail(
+          regressionSignal.detail,
+          options.redactionConfig,
+          maxFailureMessageLength,
+        ),
+      });
     }
   }
 

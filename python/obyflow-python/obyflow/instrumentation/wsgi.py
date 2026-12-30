@@ -53,16 +53,17 @@ class _ResponseIterable:
                     self._iterator = iter(self._result)
                 return next(self._iterator)
         except StopIteration:
-            self.close()
+            self.close(aborted=False)
             raise
         except Exception:
             self._on_error()
             # Cleanup must not replace the original streaming exception.
             with suppress(Exception):
-                self.close()
+                self.close(aborted=False)
             raise
 
-    def close(self):
+    def close(self, *, aborted=True):
+        # A server calling close() before exhaustion stopped consuming the body.
         if self._closed:
             return
         self._closed = True
@@ -75,7 +76,7 @@ class _ResponseIterable:
             self._on_error()
             raise
         finally:
-            self._finish()
+            self._finish(aborted=aborted)
 
 
 class ObyflowWSGIMiddleware:
@@ -121,12 +122,12 @@ class ObyflowWSGIMiddleware:
         def on_error():
             status_code_holder["code"] = 500
 
-        def finish():
+        def finish(*, aborted=False):
             duration_ms = (time.monotonic() - started_at) * 1000
             status_code = status_code_holder["code"] or 0
             if status_code >= 500:
                 severity = "error"
-            elif status_code >= 400:
+            elif aborted or status_code >= 400:
                 severity = "warn"
             else:
                 severity = "info"
@@ -148,7 +149,8 @@ class ObyflowWSGIMiddleware:
                         "attributes": {
                             "method": environ.get("REQUEST_METHOD"),
                             "url": environ.get("PATH_INFO"),
-                            "status_code": status_code,
+                            "status_code": None if aborted and not status_code else status_code,
+                            **({"aborted": True} if aborted else {}),
                         },
                         "resource_attributes": resolve_resource_attributes(
                             self.resource_attributes

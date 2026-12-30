@@ -1,5 +1,6 @@
 import http from "node:http";
 import https from "node:https";
+import { syncBuiltinESMExports } from "node:module";
 import { randomUUID } from "node:crypto";
 import type { SqliteStore } from "@obyflow/core";
 import type { Event } from "@obyflow/core";
@@ -18,6 +19,8 @@ let patched = false;
 let activeOptions: OutboundHttpInstrumentationOptions | null = null;
 const originalHttpRequest = http.request;
 const originalHttpsRequest = https.request;
+const originalHttpGet = http.get;
+const originalHttpsGet = https.get;
 let originalFetch: typeof fetch | null = null;
 
 function emitOutboundEvent(
@@ -293,6 +296,10 @@ export function instrumentOutboundHttp(options: OutboundHttpInstrumentationOptio
 
   http.request = wrapRequestFn(originalHttpRequest);
   https.request = wrapRequestFn(originalHttpsRequest);
+  // get() uses Node's internal request function, bypassing the exported one.
+  http.get = wrapRequestFn(originalHttpGet);
+  https.get = wrapRequestFn(originalHttpsGet);
+  syncBuiltinESMExports();
 
   if (typeof globalThis.fetch === "function") {
     originalFetch = globalThis.fetch;
@@ -303,6 +310,9 @@ export function instrumentOutboundHttp(options: OutboundHttpInstrumentationOptio
 export function _resetOutboundHttpInstrumentationForTests(): void {
   http.request = originalHttpRequest;
   https.request = originalHttpsRequest;
+  http.get = originalHttpGet;
+  https.get = originalHttpsGet;
+  syncBuiltinESMExports();
   if (originalFetch) {
     globalThis.fetch = originalFetch;
     originalFetch = null;

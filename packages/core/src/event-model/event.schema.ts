@@ -74,6 +74,7 @@ export const LlmCallAttributes = z.object({
   completion_tokens: z.number().int().nonnegative().nullable().optional(),
   latency_ms: z.number().nonnegative().nullable().optional(),
   stop_reason: z.string().nullable().optional(),
+  error_message: z.string().nullable().optional(),
 });
 export type LlmCallAttributes = z.infer<typeof LlmCallAttributes>;
 

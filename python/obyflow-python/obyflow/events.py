@@ -73,6 +73,7 @@ class LlmCallAttributes(BaseModel):
     completion_tokens: Optional[int] = Field(default=None, ge=0)
     latency_ms: Optional[float] = Field(default=None, ge=0)
     stop_reason: Optional[str] = None
+    error_message: Optional[str] = None
 
 
 _ATTRIBUTE_SCHEMA_BY_TYPE = {
