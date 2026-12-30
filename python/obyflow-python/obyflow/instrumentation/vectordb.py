@@ -18,7 +18,7 @@ from ..context import (
     reset_trace_context,
     set_trace_context,
 )
-from ..events import validate_event
+from ..events import VectorFilter, validate_event
 from ..resource_attributes import ResourceAttributesInput, resolve_resource_attributes
 from ..tracing_headers import new_span_id
 
@@ -43,29 +43,31 @@ class VectorDbInstrumentationContext:
         duration_ms: Optional[float],
         timestamp: str | None = None,
     ) -> None:
-        candidate = {
-            "id": str(uuid.uuid4()),
-            "type": event_type,
-            "trace_id": get_active_trace_id(),
-            "span_id": new_span_id(),
-            "parent_span_id": get_active_span_id(),
-            "request_id": get_active_request_id(),
-            "service": self.service,
-            "host": None,
-            "container": None,
-            "deployment_id": self.deployment_id,
-            "timestamp": timestamp or datetime.now(timezone.utc).isoformat(),
-            "duration_ms": duration_ms,
-            "attributes": attributes,
-            "resource_attributes": resolve_resource_attributes(self.resource_attributes),
-            "severity": None,
-        }
-        event = validate_event(candidate)
+        operation = "vectordb.validate"
         try:
+            candidate = {
+                "id": str(uuid.uuid4()),
+                "type": event_type,
+                "trace_id": get_active_trace_id(),
+                "span_id": new_span_id(),
+                "parent_span_id": get_active_span_id(),
+                "request_id": get_active_request_id(),
+                "service": self.service,
+                "host": None,
+                "container": None,
+                "deployment_id": self.deployment_id,
+                "timestamp": timestamp or datetime.now(timezone.utc).isoformat(),
+                "duration_ms": duration_ms,
+                "attributes": attributes,
+                "resource_attributes": resolve_resource_attributes(self.resource_attributes),
+                "severity": None,
+            }
+            event = validate_event(candidate)
+            operation = "vectordb.insert"
             self.store.insert(event)
         except Exception as exc:
             self.store.record_telemetry_failure(
-                operation="vectordb.insert",
+                operation=operation,
                 service=self.service,
                 reason=str(exc),
             )
@@ -77,7 +79,7 @@ def _emit_vector_op(
     operation: str,
     collection: Optional[str],
     top_k: Optional[int],
-    filter_: Optional[Dict[str, Any]],
+    filter_: VectorFilter,
     result_count: Optional[int],
     similarity_scores: Optional[List[float]],
     latency_ms: float,
