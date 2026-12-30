@@ -162,6 +162,25 @@ describe("obyflow usage", () => {
     expect(output).not.toContain("checkout-api");
   });
 
+  it("prices known OpenAI variants and marks unsupported variants as unpriced", async () => {
+    dir = mkdtempSync(join(tmpdir(), "obyflow-cli-usage-"));
+    const dbPath = join(dir, "test.db");
+    seedLlmCalls(dbPath, [
+      { service: "nano", model: "gpt-5-nano", promptTokens: 1_000_000, completionTokens: 1_000_000 },
+      { service: "gpt41", model: "gpt-4.1", promptTokens: 1_000_000, completionTokens: 0 },
+      { service: "unknown", model: "gpt-5-new-variant", promptTokens: 1_000_000, completionTokens: 1_000_000 },
+    ]);
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    await buildProgram().parseAsync(["usage", "--db", dbPath], { from: "user" });
+
+    const output = log.mock.calls.flat().join("\n");
+    expect(output).toMatch(/nano[^\n]*\$0\.4500/);
+    expect(output).toMatch(/gpt41[^\n]*\$2\.0000/);
+    expect(output).toMatch(/unknown[^\n]*—/);
+    expect(output).toContain("est. cost $2.4500+");
+    expect(output).toContain("cost is a partial estimate");
+  });
+
   it("prints a no-results message when there are no llm_call events", async () => {
     dir = mkdtempSync(join(tmpdir(), "obyflow-cli-usage-"));
     const dbPath = join(dir, "test.db");
