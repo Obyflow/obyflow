@@ -51,6 +51,47 @@ describe("config-store", () => {
     expect(loaded.llm.model).toBe("claude-sonnet-5");
   });
 
+  it("preserves optional usage pricing overrides through config saves", () => {
+    dir = mkdtempSync(join(tmpdir(), "obyflow-"));
+    const path = resolveConfigPath(dir);
+    const pricing = {
+      "gpt-4o-mini": { inputUsdPerMillionTokens: 0, outputUsdPerMillionTokens: 0 },
+      "custom/model-v1": { inputUsdPerMillionTokens: 0.04, outputUsdPerMillionTokens: 0.09 },
+    };
+    writeFileSync(path, JSON.stringify({ ...createDefaultConfig("demo"), usage: { pricing } }));
+    const config = loadConfig(path);
+    expect(config).toMatchObject({ usage: { pricing } });
+    config.project.name = "new-name";
+    saveConfig(path, config);
+    expect(loadConfig(path)).toMatchObject({ usage: { pricing } });
+  });
+
+  it.each([
+    { inputUsdPerMillionTokens: -1, outputUsdPerMillionTokens: 1 },
+    { inputUsdPerMillionTokens: "1", outputUsdPerMillionTokens: 1 },
+    { inputUsdPerMillionTokens: 1 },
+    { inputUsdPerMillionTokens: null, outputUsdPerMillionTokens: 1 },
+    { inputUsdPerMillionTokens: 1, outputUsdPerMillionTokens: 1, typo: 2 },
+  ])("rejects malformed price overrides: %j", (rate) => {
+    dir = mkdtempSync(join(tmpdir(), "obyflow-"));
+    const path = resolveConfigPath(dir);
+    writeFileSync(path, JSON.stringify({
+      ...createDefaultConfig("demo"), usage: { pricing: { custom: rate } },
+    }));
+    expect(() => loadConfig(path)).toThrow(ConfigValidationError);
+  });
+
+  it("rejects non-finite prices parsed from valid JSON numbers", () => {
+    dir = mkdtempSync(join(tmpdir(), "obyflow-"));
+    const path = resolveConfigPath(dir);
+    const config = JSON.stringify({
+      ...createDefaultConfig("demo"),
+      usage: { pricing: { custom: { inputUsdPerMillionTokens: "large", outputUsdPerMillionTokens: 1 } } },
+    }).replace('"large"', "1e400");
+    writeFileSync(path, config);
+    expect(() => loadConfig(path)).toThrow(ConfigValidationError);
+  });
+
   it("throws a ConfigValidationError for malformed JSON", () => {
     dir = mkdtempSync(join(tmpdir(), "obyflow-"));
     const path = resolveConfigPath(dir);

@@ -30,6 +30,12 @@ export const ObyflowConfigSchema = z.object({
     provider: LLMProvider.default("none"),
     model: z.string().nullable().default(null),
   }),
+  usage: z.object({
+    pricing: z.record(z.string().min(1), z.strictObject({
+      inputUsdPerMillionTokens: z.number().nonnegative(),
+      outputUsdPerMillionTokens: z.number().nonnegative(),
+    })).optional(),
+  }).optional(),
   redaction: z.object({
     enabled: z.boolean().default(true),
     fields: z.array(z.string()).default(DEFAULT_REDACTION_FIELDS),

@@ -110,9 +110,22 @@ export function buildTokenWarning(
   };
 }
 
-/** Returns an unrounded estimate in USD; round only when displaying the cost. */
-export function estimateCostUsd(usage: TokenUsage, model: string): number | null {
-  const entry = MODEL_PRICING_USD_PER_MILLION_TOKENS.find((e) => e.pattern.test(model));
+export interface TokenPriceOverride {
+  inputUsdPerMillionTokens: number;
+  outputUsdPerMillionTokens: number;
+}
+
+/** Returns an unrounded estimate in USD; round only when displaying the cost.
+ * An explicit price overrides the built-in model price, including a zero rate.
+ */
+export function estimateCostUsd(
+  usage: TokenUsage,
+  model: string,
+  override?: TokenPriceOverride,
+): number | null {
+  const entry = override
+    ? { input: override.inputUsdPerMillionTokens, output: override.outputUsdPerMillionTokens }
+    : MODEL_PRICING_USD_PER_MILLION_TOKENS.find((e) => e.pattern.test(model));
   if (!entry) return null;
 
   const inputTokens = usage.input_tokens ?? 0;
