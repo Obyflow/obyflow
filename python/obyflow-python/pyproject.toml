@@ -22,6 +22,7 @@ dev = [
   "langchain-core>=0.2",
   "numpy>=1.24",
   "scikit-learn>=1.3",
+  "qdrant-client>=1.10",
   "mcp>=2,<3; python_version >= '3.10'",
 ]
 mcp = [
