@@ -128,7 +128,13 @@ function wrapServerEmit(originalEmit: typeof http.Server.prototype.emit) {
         });
       }
     };
-    const untrackResponse = trackPendingResponse(req.socket, () => record(!res.writableFinished));
+    // Synthetic request emitters may not provide a real socket. Keep the
+    // response finish/close instrumentation active even when socket tracking
+    // is unavailable.
+    const untrackResponse = typeof req.socket?.once === "function"
+      && typeof req.socket.removeListener === "function"
+      ? trackPendingResponse(req.socket, () => record(!res.writableFinished))
+      : () => {};
     res.once("finish", () => record(false));
     res.once("close", () => record(!res.writableFinished));
 
