@@ -246,7 +246,7 @@ def instrument_qdrant_client(client: Any, ctx: VectorDbInstrumentationContext) -
             started_at = time.monotonic()
             result = original_upsert(collection_name, *args, **kwargs)
             latency_ms = (time.monotonic() - started_at) * 1000
-            points = kwargs.get("points")
+            points = kwargs.get("points", args[0] if args else None)
             count = len(points) if isinstance(points, list) else None
             _emit_vector_op(
                 ctx,
