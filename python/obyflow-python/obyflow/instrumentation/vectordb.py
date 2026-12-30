@@ -5,7 +5,7 @@ import math
 import re
 import time
 import uuid
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
@@ -42,6 +42,7 @@ class VectorDbInstrumentationContext:
         attributes: Dict[str, Any],
         duration_ms: Optional[float],
         timestamp: str | None = None,
+        severity: Optional[str] = None,
     ) -> None:
         candidate = {
             "id": str(uuid.uuid4()),
@@ -58,7 +59,7 @@ class VectorDbInstrumentationContext:
             "duration_ms": duration_ms,
             "attributes": attributes,
             "resource_attributes": resolve_resource_attributes(self.resource_attributes),
-            "severity": None,
+            "severity": severity,
         }
         event = validate_event(candidate)
         try:
@@ -82,22 +83,24 @@ def _emit_vector_op(
     similarity_scores: Optional[List[float]],
     latency_ms: float,
     timestamp: str | None = None,
+    error: Optional[Exception] = None,
 ) -> None:
-    ctx.emit(
-        "vector_op",
-        {
-            "operation": operation,
-            "db_provider": provider,
-            "collection": collection,
-            "top_k": top_k,
-            "filter": filter_,
-            "result_count": result_count,
-            "similarity_scores": similarity_scores,
-            "latency_ms": latency_ms,
-        },
-        latency_ms,
-        timestamp,
-    )
+    attributes: Dict[str, Any] = {
+        "operation": operation,
+        "db_provider": provider,
+        "collection": collection,
+        "top_k": top_k,
+        "filter": filter_,
+        "result_count": result_count,
+        "similarity_scores": similarity_scores,
+        "latency_ms": latency_ms,
+    }
+    severity: Optional[str] = None
+    if error is not None:
+        severity = "error"
+        attributes["error_type"] = type(error).__name__
+        attributes["error_message"] = str(error)
+    ctx.emit("vector_op", attributes, latency_ms, timestamp, severity=severity)
 
 
 def _emit_embedding(
@@ -108,19 +111,86 @@ def _emit_embedding(
     dimensions: Optional[int],
     batch_size: Optional[int],
     latency_ms: float,
+    error: Optional[Exception] = None,
 ) -> None:
-    ctx.emit(
-        "embedding",
-        {
-            "model": model,
-            "input_tokens": input_tokens,
-            "dimensions": dimensions,
-            "provider": provider,
-            "latency_ms": latency_ms,
-            "batch_size": batch_size,
-        },
-        latency_ms,
-    )
+    attributes: Dict[str, Any] = {
+        "model": model,
+        "input_tokens": input_tokens,
+        "dimensions": dimensions,
+        "provider": provider,
+        "latency_ms": latency_ms,
+        "batch_size": batch_size,
+    }
+    severity: Optional[str] = None
+    if error is not None:
+        severity = "error"
+        attributes["error_type"] = type(error).__name__
+        attributes["error_message"] = str(error)
+    ctx.emit("embedding", attributes, latency_ms, severity=severity)
+
+
+def _wrap_sync_or_async(
+    original: Any,
+    on_success: Callable[[Any, float, tuple[Any, ...], Dict[str, Any]], None],
+    on_error: Callable[[Exception, float, tuple[Any, ...], Dict[str, Any]], None],
+) -> Any:
+    if inspect.iscoroutinefunction(original):
+        async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
+            started_at = time.perf_counter()
+            try:
+                result = await original(*args, **kwargs)
+            except Exception as exc:
+                latency_ms = (time.perf_counter() - started_at) * 1000
+                on_error(exc, latency_ms, args, kwargs)
+                raise
+            latency_ms = (time.perf_counter() - started_at) * 1000
+            on_success(result, latency_ms, args, kwargs)
+            return result
+
+        return async_wrapper
+
+    def sync_wrapper(*args: Any, **kwargs: Any) -> Any:
+        started_at = time.perf_counter()
+        try:
+            result = original(*args, **kwargs)
+        except Exception as exc:
+            latency_ms = (time.perf_counter() - started_at) * 1000
+            on_error(exc, latency_ms, args, kwargs)
+            raise
+        if inspect.isawaitable(result):
+            async def _await_result() -> Any:
+                try:
+                    awaited = await result
+                except Exception as exc:
+                    latency_ms = (time.perf_counter() - started_at) * 1000
+                    on_error(exc, latency_ms, args, kwargs)
+                    raise
+                latency_ms = (time.perf_counter() - started_at) * 1000
+                on_success(awaited, latency_ms, args, kwargs)
+                return awaited
+
+            return _await_result()
+        latency_ms = (time.perf_counter() - started_at) * 1000
+        on_success(result, latency_ms, args, kwargs)
+        return result
+
+    return sync_wrapper
+
+
+def _normalize_filter_arg(raw_filter: Any) -> Optional[Dict[str, Any]]:
+    if raw_filter is None:
+        return None
+    if isinstance(raw_filter, Mapping):
+        return dict(raw_filter)
+    model_dump = getattr(raw_filter, "model_dump", None)
+    if callable(model_dump):
+        try:
+            dumped = model_dump(exclude_none=True)
+            if isinstance(dumped, dict):
+                return dumped
+        except Exception:
+            pass
+    return None
 
 
 def instrument_pinecone_index(
@@ -129,10 +199,9 @@ def instrument_pinecone_index(
     if hasattr(index, "query"):
         original_query = index.query
 
-        def wrapped_query(*args: Any, **kwargs: Any) -> Any:
-            started_at = time.monotonic()
-            result = original_query(*args, **kwargs)
-            latency_ms = (time.monotonic() - started_at) * 1000
+        def on_query_success(
+            result: Any, latency_ms: float, _args: tuple[Any, ...], kwargs: Dict[str, Any]
+        ) -> None:
             matches = getattr(result, "matches", None) or (
                 result.get("matches") if isinstance(result, dict) else []
             )
@@ -153,17 +222,31 @@ def instrument_pinecone_index(
                 scores or None,
                 latency_ms,
             )
-            return result
 
-        index.query = wrapped_query
+        def on_query_error(
+            exc: Exception, latency_ms: float, _args: tuple[Any, ...], kwargs: Dict[str, Any]
+        ) -> None:
+            _emit_vector_op(
+                ctx,
+                "pinecone",
+                "query",
+                collection,
+                kwargs.get("top_k"),
+                kwargs.get("filter"),
+                None,
+                None,
+                latency_ms,
+                error=exc,
+            )
+
+        index.query = _wrap_sync_or_async(original_query, on_query_success, on_query_error)
 
     if hasattr(index, "upsert"):
         original_upsert = index.upsert
 
-        def wrapped_upsert(*args: Any, **kwargs: Any) -> Any:
-            started_at = time.monotonic()
-            result = original_upsert(*args, **kwargs)
-            latency_ms = (time.monotonic() - started_at) * 1000
+        def on_upsert_success(
+            _result: Any, latency_ms: float, args: tuple[Any, ...], kwargs: Dict[str, Any]
+        ) -> None:
             vectors = kwargs.get("vectors") or (args[0] if args else None)
             count = len(vectors) if isinstance(vectors, list) else None
             _emit_vector_op(
@@ -177,17 +260,33 @@ def instrument_pinecone_index(
                 None,
                 latency_ms,
             )
-            return result
 
-        index.upsert = wrapped_upsert
+        def on_upsert_error(
+            exc: Exception, latency_ms: float, args: tuple[Any, ...], kwargs: Dict[str, Any]
+        ) -> None:
+            vectors = kwargs.get("vectors") or (args[0] if args else None)
+            count = len(vectors) if isinstance(vectors, list) else None
+            _emit_vector_op(
+                ctx,
+                "pinecone",
+                "upsert",
+                collection,
+                None,
+                None,
+                count,
+                None,
+                latency_ms,
+                error=exc,
+            )
+
+        index.upsert = _wrap_sync_or_async(original_upsert, on_upsert_success, on_upsert_error)
 
     if hasattr(index, "delete"):
         original_delete = index.delete
 
-        def wrapped_delete(*args: Any, **kwargs: Any) -> Any:
-            started_at = time.monotonic()
-            result = original_delete(*args, **kwargs)
-            latency_ms = (time.monotonic() - started_at) * 1000
+        def on_delete_success(
+            _result: Any, latency_ms: float, _args: tuple[Any, ...], _kwargs: Dict[str, Any]
+        ) -> None:
             _emit_vector_op(
                 ctx,
                 "pinecone",
@@ -199,89 +298,175 @@ def instrument_pinecone_index(
                 None,
                 latency_ms,
             )
-            return result
 
-        index.delete = wrapped_delete
+        def on_delete_error(
+            exc: Exception, latency_ms: float, _args: tuple[Any, ...], _kwargs: Dict[str, Any]
+        ) -> None:
+            _emit_vector_op(
+                ctx,
+                "pinecone",
+                "delete",
+                collection,
+                None,
+                None,
+                None,
+                None,
+                latency_ms,
+                error=exc,
+            )
+
+        index.delete = _wrap_sync_or_async(original_delete, on_delete_success, on_delete_error)
 
     return index
 
 
+def _extract_qdrant_points(result: Any) -> Optional[List[Any]]:
+    if isinstance(result, list):
+        return result
+    if isinstance(result, Mapping):
+        if isinstance(result.get("points"), list):
+            return result["points"]
+        inner = result.get("result")
+        if isinstance(inner, list):
+            return inner
+        if isinstance(inner, Mapping) and isinstance(inner.get("points"), list):
+            return inner["points"]
+        return None
+    points_attr = getattr(result, "points", None)
+    if isinstance(points_attr, list):
+        return points_attr
+    result_attr = getattr(result, "result", None)
+    if isinstance(result_attr, list):
+        return result_attr
+    return None
+
+
 def instrument_qdrant_client(client: Any, ctx: VectorDbInstrumentationContext) -> Any:
+    def _qdrant_collection(args: tuple[Any, ...], kwargs: Dict[str, Any]) -> Optional[str]:
+        return args[0] if args else kwargs.get("collection_name")
+
+    def _emit_qdrant_query_success(
+        result: Any, latency_ms: float, args: tuple[Any, ...], kwargs: Dict[str, Any]
+    ) -> None:
+        points = _extract_qdrant_points(result)
+        scores = [
+            getattr(p, "score", None) if not isinstance(p, dict) else p.get("score")
+            for p in (points or [])
+        ]
+        scores = [s for s in scores if isinstance(s, (int, float))]
+        _emit_vector_op(
+            ctx,
+            "qdrant",
+            "query",
+            _qdrant_collection(args, kwargs),
+            kwargs.get("limit"),
+            _normalize_filter_arg(kwargs.get("query_filter") or kwargs.get("filter")),
+            len(points) if points is not None else None,
+            scores or None,
+            latency_ms,
+        )
+
+    def _emit_qdrant_query_error(
+        exc: Exception, latency_ms: float, args: tuple[Any, ...], kwargs: Dict[str, Any]
+    ) -> None:
+        _emit_vector_op(
+            ctx,
+            "qdrant",
+            "query",
+            _qdrant_collection(args, kwargs),
+            kwargs.get("limit"),
+            _normalize_filter_arg(kwargs.get("query_filter") or kwargs.get("filter")),
+            None,
+            None,
+            latency_ms,
+            error=exc,
+        )
+
+    if hasattr(client, "query_points"):
+        client.query_points = _wrap_sync_or_async(
+            client.query_points, _emit_qdrant_query_success, _emit_qdrant_query_error
+        )
+
     if hasattr(client, "search"):
-        original_search = client.search
-
-        def wrapped_search(collection_name: str, *args: Any, **kwargs: Any) -> Any:
-            started_at = time.monotonic()
-            result = original_search(collection_name, *args, **kwargs)
-            latency_ms = (time.monotonic() - started_at) * 1000
-            points = (
-                result if isinstance(result, list) else getattr(result, "result", [])
-            )
-            scores = [
-                getattr(p, "score", None) if not isinstance(p, dict) else p.get("score")
-                for p in points
-            ]
-            scores = [s for s in scores if isinstance(s, (int, float))]
-            _emit_vector_op(
-                ctx,
-                "qdrant",
-                "query",
-                collection_name,
-                kwargs.get("limit"),
-                kwargs.get("query_filter") or kwargs.get("filter"),
-                len(points) if points else None,
-                scores or None,
-                latency_ms,
-            )
-            return result
-
-        client.search = wrapped_search
+        client.search = _wrap_sync_or_async(
+            client.search, _emit_qdrant_query_success, _emit_qdrant_query_error
+        )
 
     if hasattr(client, "upsert"):
         original_upsert = client.upsert
 
-        def wrapped_upsert(collection_name: str, *args: Any, **kwargs: Any) -> Any:
-            started_at = time.monotonic()
-            result = original_upsert(collection_name, *args, **kwargs)
-            latency_ms = (time.monotonic() - started_at) * 1000
+        def on_upsert_success(
+            _result: Any, latency_ms: float, args: tuple[Any, ...], kwargs: Dict[str, Any]
+        ) -> None:
             points = kwargs.get("points")
             count = len(points) if isinstance(points, list) else None
             _emit_vector_op(
                 ctx,
                 "qdrant",
                 "upsert",
-                collection_name,
+                _qdrant_collection(args, kwargs),
                 None,
                 None,
                 count,
                 None,
                 latency_ms,
             )
-            return result
 
-        client.upsert = wrapped_upsert
+        def on_upsert_error(
+            exc: Exception, latency_ms: float, args: tuple[Any, ...], kwargs: Dict[str, Any]
+        ) -> None:
+            points = kwargs.get("points")
+            count = len(points) if isinstance(points, list) else None
+            _emit_vector_op(
+                ctx,
+                "qdrant",
+                "upsert",
+                _qdrant_collection(args, kwargs),
+                None,
+                None,
+                count,
+                None,
+                latency_ms,
+                error=exc,
+            )
+
+        client.upsert = _wrap_sync_or_async(original_upsert, on_upsert_success, on_upsert_error)
 
     if hasattr(client, "delete"):
         original_delete = client.delete
 
-        def wrapped_delete(collection_name: str, *args: Any, **kwargs: Any) -> Any:
-            started_at = time.monotonic()
-            result = original_delete(collection_name, *args, **kwargs)
-            latency_ms = (time.monotonic() - started_at) * 1000
+        def on_delete_success(
+            _result: Any, latency_ms: float, args: tuple[Any, ...], kwargs: Dict[str, Any]
+        ) -> None:
             _emit_vector_op(
                 ctx,
                 "qdrant",
                 "delete",
-                collection_name,
+                _qdrant_collection(args, kwargs),
                 None,
                 None,
                 None,
                 None,
                 latency_ms,
             )
-            return result
 
-        client.delete = wrapped_delete
+        def on_delete_error(
+            exc: Exception, latency_ms: float, args: tuple[Any, ...], kwargs: Dict[str, Any]
+        ) -> None:
+            _emit_vector_op(
+                ctx,
+                "qdrant",
+                "delete",
+                _qdrant_collection(args, kwargs),
+                None,
+                None,
+                None,
+                None,
+                latency_ms,
+                error=exc,
+            )
+
+        client.delete = _wrap_sync_or_async(original_delete, on_delete_success, on_delete_error)
 
     return client
 
@@ -291,13 +476,14 @@ def instrument_chroma_collection(
     ctx: VectorDbInstrumentationContext,
     collection_name: Optional[str] = None,
 ) -> Any:
+    resolved_collection = collection_name or getattr(collection, "name", None)
+
     if hasattr(collection, "query"):
         original_query = collection.query
 
-        def wrapped_query(*args: Any, **kwargs: Any) -> Any:
-            started_at = time.monotonic()
-            result = original_query(*args, **kwargs)
-            latency_ms = (time.monotonic() - started_at) * 1000
+        def on_query_success(
+            result: Any, latency_ms: float, _args: tuple[Any, ...], kwargs: Dict[str, Any]
+        ) -> None:
             ids = (result.get("ids") or [[]])[0] if isinstance(result, dict) else []
             distances = (
                 (result.get("distances") or [[]])[0] if isinstance(result, dict) else []
@@ -306,62 +492,107 @@ def instrument_chroma_collection(
                 ctx,
                 "chroma",
                 "query",
-                collection_name or getattr(collection, "name", None),
+                resolved_collection,
                 kwargs.get("n_results"),
                 kwargs.get("where"),
                 len(ids) if ids else None,
                 [1 / (1 + d) for d in distances if isinstance(d, (int, float))] or None,
                 latency_ms,
             )
-            return result
 
-        collection.query = wrapped_query
+        def on_query_error(
+            exc: Exception, latency_ms: float, _args: tuple[Any, ...], kwargs: Dict[str, Any]
+        ) -> None:
+            _emit_vector_op(
+                ctx,
+                "chroma",
+                "query",
+                resolved_collection,
+                kwargs.get("n_results"),
+                kwargs.get("where"),
+                None,
+                None,
+                latency_ms,
+                error=exc,
+            )
+
+        collection.query = _wrap_sync_or_async(original_query, on_query_success, on_query_error)
 
     if hasattr(collection, "add"):
         original_add = collection.add
 
-        def wrapped_add(*args: Any, **kwargs: Any) -> Any:
-            started_at = time.monotonic()
-            result = original_add(*args, **kwargs)
-            latency_ms = (time.monotonic() - started_at) * 1000
+        def on_add_success(
+            _result: Any, latency_ms: float, _args: tuple[Any, ...], kwargs: Dict[str, Any]
+        ) -> None:
             ids = kwargs.get("ids")
             count = len(ids) if isinstance(ids, list) else None
             _emit_vector_op(
                 ctx,
                 "chroma",
                 "upsert",
-                collection_name or getattr(collection, "name", None),
+                resolved_collection,
                 None,
                 None,
                 count,
                 None,
                 latency_ms,
             )
-            return result
 
-        collection.add = wrapped_add
+        def on_add_error(
+            exc: Exception, latency_ms: float, _args: tuple[Any, ...], kwargs: Dict[str, Any]
+        ) -> None:
+            ids = kwargs.get("ids")
+            count = len(ids) if isinstance(ids, list) else None
+            _emit_vector_op(
+                ctx,
+                "chroma",
+                "upsert",
+                resolved_collection,
+                None,
+                None,
+                count,
+                None,
+                latency_ms,
+                error=exc,
+            )
+
+        collection.add = _wrap_sync_or_async(original_add, on_add_success, on_add_error)
 
     if hasattr(collection, "delete"):
         original_delete = collection.delete
 
-        def wrapped_delete(*args: Any, **kwargs: Any) -> Any:
-            started_at = time.monotonic()
-            result = original_delete(*args, **kwargs)
-            latency_ms = (time.monotonic() - started_at) * 1000
+        def on_delete_success(
+            _result: Any, latency_ms: float, _args: tuple[Any, ...], _kwargs: Dict[str, Any]
+        ) -> None:
             _emit_vector_op(
                 ctx,
                 "chroma",
                 "delete",
-                collection_name or getattr(collection, "name", None),
+                resolved_collection,
                 None,
                 None,
                 None,
                 None,
                 latency_ms,
             )
-            return result
 
-        collection.delete = wrapped_delete
+        def on_delete_error(
+            exc: Exception, latency_ms: float, _args: tuple[Any, ...], _kwargs: Dict[str, Any]
+        ) -> None:
+            _emit_vector_op(
+                ctx,
+                "chroma",
+                "delete",
+                resolved_collection,
+                None,
+                None,
+                None,
+                None,
+                latency_ms,
+                error=exc,
+            )
+
+        collection.delete = _wrap_sync_or_async(original_delete, on_delete_success, on_delete_error)
 
     return collection
 
@@ -606,10 +837,9 @@ def instrument_milvus_client(client: Any, ctx: VectorDbInstrumentationContext) -
     if hasattr(client, "search"):
         original_search = client.search
 
-        def wrapped_search(*args: Any, **kwargs: Any) -> Any:
-            started_at = time.monotonic()
-            result = original_search(*args, **kwargs)
-            latency_ms = (time.monotonic() - started_at) * 1000
+        def on_search_success(
+            result: Any, latency_ms: float, _args: tuple[Any, ...], kwargs: Dict[str, Any]
+        ) -> None:
             hits = result if isinstance(result, list) else []
             scores = [
                 h.get("score") if isinstance(h, dict) else getattr(h, "score", None)
@@ -627,17 +857,31 @@ def instrument_milvus_client(client: Any, ctx: VectorDbInstrumentationContext) -
                 scores or None,
                 latency_ms,
             )
-            return result
 
-        client.search = wrapped_search
+        def on_search_error(
+            exc: Exception, latency_ms: float, _args: tuple[Any, ...], kwargs: Dict[str, Any]
+        ) -> None:
+            _emit_vector_op(
+                ctx,
+                "milvus",
+                "query",
+                kwargs.get("collection_name"),
+                kwargs.get("limit"),
+                kwargs.get("filter"),
+                None,
+                None,
+                latency_ms,
+                error=exc,
+            )
+
+        client.search = _wrap_sync_or_async(original_search, on_search_success, on_search_error)
 
     if hasattr(client, "insert"):
         original_insert = client.insert
 
-        def wrapped_insert(*args: Any, **kwargs: Any) -> Any:
-            started_at = time.monotonic()
-            result = original_insert(*args, **kwargs)
-            latency_ms = (time.monotonic() - started_at) * 1000
+        def on_insert_success(
+            _result: Any, latency_ms: float, _args: tuple[Any, ...], kwargs: Dict[str, Any]
+        ) -> None:
             data = kwargs.get("data") or kwargs.get("fields_data")
             count = len(data) if isinstance(data, list) else None
             _emit_vector_op(
@@ -651,17 +895,33 @@ def instrument_milvus_client(client: Any, ctx: VectorDbInstrumentationContext) -
                 None,
                 latency_ms,
             )
-            return result
 
-        client.insert = wrapped_insert
+        def on_insert_error(
+            exc: Exception, latency_ms: float, _args: tuple[Any, ...], kwargs: Dict[str, Any]
+        ) -> None:
+            data = kwargs.get("data") or kwargs.get("fields_data")
+            count = len(data) if isinstance(data, list) else None
+            _emit_vector_op(
+                ctx,
+                "milvus",
+                "upsert",
+                kwargs.get("collection_name"),
+                None,
+                None,
+                count,
+                None,
+                latency_ms,
+                error=exc,
+            )
+
+        client.insert = _wrap_sync_or_async(original_insert, on_insert_success, on_insert_error)
 
     if hasattr(client, "delete"):
         original_delete = client.delete
 
-        def wrapped_delete(*args: Any, **kwargs: Any) -> Any:
-            started_at = time.monotonic()
-            result = original_delete(*args, **kwargs)
-            latency_ms = (time.monotonic() - started_at) * 1000
+        def on_delete_success(
+            _result: Any, latency_ms: float, _args: tuple[Any, ...], kwargs: Dict[str, Any]
+        ) -> None:
             _emit_vector_op(
                 ctx,
                 "milvus",
@@ -673,9 +933,24 @@ def instrument_milvus_client(client: Any, ctx: VectorDbInstrumentationContext) -
                 None,
                 latency_ms,
             )
-            return result
 
-        client.delete = wrapped_delete
+        def on_delete_error(
+            exc: Exception, latency_ms: float, _args: tuple[Any, ...], kwargs: Dict[str, Any]
+        ) -> None:
+            _emit_vector_op(
+                ctx,
+                "milvus",
+                "delete",
+                kwargs.get("collection_name"),
+                None,
+                None,
+                None,
+                None,
+                latency_ms,
+                error=exc,
+            )
+
+        client.delete = _wrap_sync_or_async(original_delete, on_delete_success, on_delete_error)
 
     return client
 
@@ -705,13 +980,16 @@ def _extract_weaviate_similarity_score(item: Any) -> float | None:
 
 
 def instrument_weaviate_client(client: Any, ctx: VectorDbInstrumentationContext) -> Any:
+    def _weaviate_params(args: tuple[Any, ...], kwargs: Dict[str, Any]) -> Any:
+        return args[0] if args else kwargs.get("params")
+
     if hasattr(client, "query"):
         original_query = client.query
 
-        def wrapped_query(params: Dict[str, Any], *args: Any, **kwargs: Any) -> Any:
-            started_at = time.monotonic()
-            result = original_query(params, *args, **kwargs)
-            latency_ms = (time.monotonic() - started_at) * 1000
+        def on_query_success(
+            result: Any, latency_ms: float, args: tuple[Any, ...], kwargs: Dict[str, Any]
+        ) -> None:
+            params = _weaviate_params(args, kwargs)
             data = (
                 result.get("data", {}).get("Get", {})
                 if isinstance(result, dict)
@@ -739,17 +1017,33 @@ def instrument_weaviate_client(client: Any, ctx: VectorDbInstrumentationContext)
                 scores or None,
                 latency_ms,
             )
-            return result
 
-        client.query = wrapped_query
+        def on_query_error(
+            exc: Exception, latency_ms: float, args: tuple[Any, ...], kwargs: Dict[str, Any]
+        ) -> None:
+            params = _weaviate_params(args, kwargs)
+            _emit_vector_op(
+                ctx,
+                "weaviate",
+                "query",
+                params.get("className") if isinstance(params, dict) else None,
+                params.get("limit") if isinstance(params, dict) else None,
+                params.get("where") if isinstance(params, dict) else None,
+                None,
+                None,
+                latency_ms,
+                error=exc,
+            )
+
+        client.query = _wrap_sync_or_async(original_query, on_query_success, on_query_error)
 
     if hasattr(client, "upsert"):
         original_upsert = client.upsert
 
-        def wrapped_upsert(params: Dict[str, Any], *args: Any, **kwargs: Any) -> Any:
-            started_at = time.monotonic()
-            result = original_upsert(params, *args, **kwargs)
-            latency_ms = (time.monotonic() - started_at) * 1000
+        def on_upsert_success(
+            _result: Any, latency_ms: float, args: tuple[Any, ...], kwargs: Dict[str, Any]
+        ) -> None:
+            params = _weaviate_params(args, kwargs)
             objects = params.get("objects") if isinstance(params, dict) else None
             count = len(objects) if isinstance(objects, list) else None
             _emit_vector_op(
@@ -763,17 +1057,35 @@ def instrument_weaviate_client(client: Any, ctx: VectorDbInstrumentationContext)
                 None,
                 latency_ms,
             )
-            return result
 
-        client.upsert = wrapped_upsert
+        def on_upsert_error(
+            exc: Exception, latency_ms: float, args: tuple[Any, ...], kwargs: Dict[str, Any]
+        ) -> None:
+            params = _weaviate_params(args, kwargs)
+            objects = params.get("objects") if isinstance(params, dict) else None
+            count = len(objects) if isinstance(objects, list) else None
+            _emit_vector_op(
+                ctx,
+                "weaviate",
+                "upsert",
+                params.get("className") if isinstance(params, dict) else None,
+                None,
+                None,
+                count,
+                None,
+                latency_ms,
+                error=exc,
+            )
+
+        client.upsert = _wrap_sync_or_async(original_upsert, on_upsert_success, on_upsert_error)
 
     if hasattr(client, "delete"):
         original_delete = client.delete
 
-        def wrapped_delete(params: Dict[str, Any], *args: Any, **kwargs: Any) -> Any:
-            started_at = time.monotonic()
-            result = original_delete(params, *args, **kwargs)
-            latency_ms = (time.monotonic() - started_at) * 1000
+        def on_delete_success(
+            _result: Any, latency_ms: float, args: tuple[Any, ...], kwargs: Dict[str, Any]
+        ) -> None:
+            params = _weaviate_params(args, kwargs)
             _emit_vector_op(
                 ctx,
                 "weaviate",
@@ -785,9 +1097,25 @@ def instrument_weaviate_client(client: Any, ctx: VectorDbInstrumentationContext)
                 None,
                 latency_ms,
             )
-            return result
 
-        client.delete = wrapped_delete
+        def on_delete_error(
+            exc: Exception, latency_ms: float, args: tuple[Any, ...], kwargs: Dict[str, Any]
+        ) -> None:
+            params = _weaviate_params(args, kwargs)
+            _emit_vector_op(
+                ctx,
+                "weaviate",
+                "delete",
+                params.get("className") if isinstance(params, dict) else None,
+                None,
+                None,
+                None,
+                None,
+                latency_ms,
+                error=exc,
+            )
+
+        client.delete = _wrap_sync_or_async(original_delete, on_delete_success, on_delete_error)
 
     return client
 
@@ -797,10 +1125,9 @@ def instrument_openai_embeddings_client(
 ) -> Any:
     original_create = client.embeddings.create
 
-    def wrapped_create(*args: Any, **kwargs: Any) -> Any:
-        started_at = time.monotonic()
-        result = original_create(*args, **kwargs)
-        latency_ms = (time.monotonic() - started_at) * 1000
+    def on_success(
+        result: Any, latency_ms: float, _args: tuple[Any, ...], kwargs: Dict[str, Any]
+    ) -> None:
         usage = getattr(result, "usage", None)
         input_tokens = getattr(usage, "prompt_tokens", None) if usage else None
         data = getattr(result, "data", None)
@@ -818,9 +1145,24 @@ def instrument_openai_embeddings_client(
             batch_size,
             latency_ms,
         )
-        return result
 
-    client.embeddings.create = wrapped_create
+    def on_error(
+        exc: Exception, latency_ms: float, _args: tuple[Any, ...], kwargs: Dict[str, Any]
+    ) -> None:
+        input_value = kwargs.get("input")
+        batch_size = len(input_value) if isinstance(input_value, list) else 1
+        _emit_embedding(
+            ctx,
+            "openai",
+            kwargs.get("model", "unknown"),
+            None,
+            None,
+            batch_size,
+            latency_ms,
+            error=exc,
+        )
+
+    client.embeddings.create = _wrap_sync_or_async(original_create, on_success, on_error)
     return client
 
 
@@ -829,10 +1171,9 @@ def instrument_anthropic_embeddings_client(
 ) -> Any:
     original_create = client.embeddings.create
 
-    def wrapped_create(*args: Any, **kwargs: Any) -> Any:
-        started_at = time.monotonic()
-        result = original_create(*args, **kwargs)
-        latency_ms = (time.monotonic() - started_at) * 1000
+    def on_success(
+        result: Any, latency_ms: float, _args: tuple[Any, ...], kwargs: Dict[str, Any]
+    ) -> None:
         usage = getattr(result, "usage", None)
         input_tokens = getattr(usage, "input_tokens", None) if usage else None
         embedding = getattr(result, "embedding", None)
@@ -848,9 +1189,24 @@ def instrument_anthropic_embeddings_client(
             batch_size,
             latency_ms,
         )
-        return result
 
-    client.embeddings.create = wrapped_create
+    def on_error(
+        exc: Exception, latency_ms: float, _args: tuple[Any, ...], kwargs: Dict[str, Any]
+    ) -> None:
+        input_value = kwargs.get("input")
+        batch_size = len(input_value) if isinstance(input_value, list) else 1
+        _emit_embedding(
+            ctx,
+            "anthropic",
+            kwargs.get("model", "unknown"),
+            None,
+            None,
+            batch_size,
+            latency_ms,
+            error=exc,
+        )
+
+    client.embeddings.create = _wrap_sync_or_async(original_create, on_success, on_error)
     return client
 
 
@@ -859,10 +1215,9 @@ def instrument_cohere_embeddings_client(
 ) -> Any:
     original_embed = client.embed
 
-    def wrapped_embed(*args: Any, **kwargs: Any) -> Any:
-        started_at = time.monotonic()
-        result = original_embed(*args, **kwargs)
-        latency_ms = (time.monotonic() - started_at) * 1000
+    def on_success(
+        result: Any, latency_ms: float, _args: tuple[Any, ...], kwargs: Dict[str, Any]
+    ) -> None:
         embeddings = getattr(result, "embeddings", None)
         dimensions = len(embeddings[0]) if embeddings else None
         texts = kwargs.get("texts")
@@ -876,7 +1231,22 @@ def instrument_cohere_embeddings_client(
             batch_size,
             latency_ms,
         )
-        return result
 
-    client.embed = wrapped_embed
+    def on_error(
+        exc: Exception, latency_ms: float, _args: tuple[Any, ...], kwargs: Dict[str, Any]
+    ) -> None:
+        texts = kwargs.get("texts")
+        batch_size = len(texts) if isinstance(texts, list) else 1
+        _emit_embedding(
+            ctx,
+            "cohere",
+            kwargs.get("model", "unknown"),
+            None,
+            None,
+            batch_size,
+            latency_ms,
+            error=exc,
+        )
+
+    client.embed = _wrap_sync_or_async(original_embed, on_success, on_error)
     return client
