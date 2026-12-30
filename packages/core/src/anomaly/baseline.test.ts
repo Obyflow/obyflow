@@ -171,6 +171,22 @@ describe("detectLatencyAnomaly", () => {
     expect(result.is_anomalous).toBe(false);
   });
 
+  it.each([
+    { history: [100.1, 100.1, 100.1], severity: "none" },
+    { history: [100.099, 100.1, 100.101], severity: "high" },
+  ])("distinguishes roundoff from real variation in $history", ({ history, severity }) => {
+    const events = [...history, 101.1].map((duration_ms, i) =>
+      makeEvent({ timestamp: ts(i), duration_ms }),
+    );
+    const result = detectLatencyAnomaly(events, "checkout-service", {
+      windowMs: WINDOW_MS,
+      useRobustStats: false,
+    });
+
+    expect(result.severity).toBe(severity);
+    expect(result.is_anomalous).toBe(severity === "high");
+  });
+
   it("detects a duration_ms spike for a service", () => {
     const events: Event[] = [
       makeEvent({ service: "checkout", duration_ms: 100, timestamp: ts(0) }),

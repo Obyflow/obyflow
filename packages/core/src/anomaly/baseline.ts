@@ -65,6 +65,7 @@ const DEFAULT_MIN_BASELINE_BUCKETS = 3;
 const DEFAULT_Z_SCORE_THRESHOLD = 2;
 const DEFAULT_MIN_SAMPLE_SIZE = 1;
 const ZERO_STDDEV_Z_SCORE = 10;
+const FLAT_DURATION_RELATIVE_TOLERANCE = 1e-9;
 const FLAT_DURATION_SPREAD_RATIO = 0.05;
 const MIN_FLAT_DURATION_SPREAD_MS = 1;
 const MAD_CONSISTENCY_SCALE = 1.4826;
@@ -132,7 +133,9 @@ export function zScoreOf(value: number, baseline: BaselineStats): number {
 }
 
 export function durationZScoreOf(durationMs: number, baseline: BaselineStats): number {
-  if (baseline.stddev !== 0) return zScoreOf(durationMs, baseline);
+  // Averaging identical fractional durations can leave a tiny nonzero standard deviation.
+  const tolerance = Math.abs(baseline.mean) * FLAT_DURATION_RELATIVE_TOLERANCE;
+  if (baseline.stddev > tolerance) return zScoreOf(durationMs, baseline);
 
   // A zero MAD can also mean that most timings were identical. Allow jitter
   // without changing the reported spread or exceeding the old flat-baseline score.
