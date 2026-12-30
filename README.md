@@ -90,6 +90,8 @@ Run `obyflow --help` for every command, or see the [CLI guide](./packages/cli/RE
 
 ## Use with a coding agent (MCP)
 
+[Watch the CLI and Codex MCP walkthrough (2 min 58 s)](https://github.com/user-attachments/assets/ed04e5cb-80ab-4170-8597-df8d63c40934). This captioned replay uses synthetic data to trace a checkout timeout in the terminal and through the Codex app server.
+
 Let your coding agent investigate with its own model. Obyflow needs no LLM provider or API key for this. Add this to your agent's MCP config, using an absolute database path:
 
 ```json
