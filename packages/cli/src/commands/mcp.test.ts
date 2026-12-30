@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from "vitest";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -54,6 +54,41 @@ describe("obyflow mcp", () => {
     expect(text).toContain("payment gateway timeout");
     expect(text).not.toContain("hunter2");
   });
+
+  it.each(["list_errors", "investigate_trace"] as const)(
+    "keeps custom redaction in %s when pricing is invalid",
+    async (name) => {
+      dir = mkdtempSync(join(tmpdir(), "obyflow-cli-mcp-"));
+      const dbPath = join(dir, "obyflow.db");
+      const marker = "synthetic-customer@example.invalid";
+      writeFileSync(join(dir, "obyflow.config.json"), JSON.stringify({
+        project: { name: "test" }, storage: {}, llm: {},
+        redaction: { enabled: true, fields: ["customerEmail"], applied_at: "evidence" },
+        usage: { pricing: { custom: { inputUsdPerMillionTokens: "1", outputUsdPerMillionTokens: 1 } } },
+      }));
+      const store = new SqliteStore(dbPath, { enabled: false, fields: [], applied_at: "ingestion" });
+      store.insert({
+        id: "synthetic-error", type: "error", trace_id: "trace-private", request_id: null,
+        service: "test", host: null, container: null, deployment_id: null,
+        timestamp: new Date().toISOString(), duration_ms: null, severity: "error",
+        attributes: { message: "synthetic failure", customerEmail: marker },
+      });
+      store.close();
+      const before = readFileSync(dbPath);
+      const client = await connect(dbPath);
+      try {
+        const result = await client.callTool({ name, arguments: name === "list_errors" ? {} : { trace_id: "trace-private" } });
+        expect(result.isError).toBeFalsy();
+        const text = textOf(result);
+        expect(text).toContain("synthetic failure");
+        expect(text.includes(marker)).toBe(false);
+        expect(text).toContain("[REDACTED]");
+        expect(readFileSync(dbPath).equals(before)).toBe(true);
+      } finally {
+        await client.close();
+      }
+    },
+  );
 
   it("returns evidence for the worst trace in a window", async () => {
     const client = await connect(seed());

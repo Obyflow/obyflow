@@ -93,8 +93,11 @@ required. Costs remain unrounded until display. Rates affect only the
 
 Use `obyflow usage --cwd path/to/project` to select a project config or
 `obyflow usage --config path/to/obyflow.config.json` to select a specific file.
-If no default config exists, usage uses the built-in prices. A missing
-explicit file or invalid config is an error rather than a silent fallback.
+If no default config exists or the file has no `usage` section, usage uses the
+built-in prices. A missing explicit file, malformed JSON, or invalid `usage`
+section is an error rather than a silent fallback. The `usage` command validates
+only its own section; malformed usage pricing does not invalidate redaction
+or the shared project config used by other commands.
 
 The prune command removes events and telemetry failure records strictly older than the specified cutoff. Use `--dry-run` to show the counts without deleting anything; `--yes` confirms deletion. Incident history is retained so Obyflow can find similar past incidents.
 

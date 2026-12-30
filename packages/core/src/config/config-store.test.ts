@@ -67,29 +67,20 @@ describe("config-store", () => {
   });
 
   it.each([
-    { inputUsdPerMillionTokens: -1, outputUsdPerMillionTokens: 1 },
-    { inputUsdPerMillionTokens: "1", outputUsdPerMillionTokens: 1 },
-    { inputUsdPerMillionTokens: 1 },
-    { inputUsdPerMillionTokens: null, outputUsdPerMillionTokens: 1 },
-    { inputUsdPerMillionTokens: 1, outputUsdPerMillionTokens: 1, typo: 2 },
-  ])("rejects malformed price overrides: %j", (rate) => {
+    { pricing: { custom: { inputUsdPerMillionTokens: "1", outputUsdPerMillionTokens: 1 } } },
+    null,
+    "not an object",
+  ])("preserves malformed usage without losing custom redaction: %j", (usage) => {
     dir = mkdtempSync(join(tmpdir(), "obyflow-"));
     const path = resolveConfigPath(dir);
-    writeFileSync(path, JSON.stringify({
-      ...createDefaultConfig("demo"), usage: { pricing: { custom: rate } },
-    }));
-    expect(() => loadConfig(path)).toThrow(ConfigValidationError);
-  });
-
-  it("rejects non-finite prices parsed from valid JSON numbers", () => {
-    dir = mkdtempSync(join(tmpdir(), "obyflow-"));
-    const path = resolveConfigPath(dir);
-    const config = JSON.stringify({
-      ...createDefaultConfig("demo"),
-      usage: { pricing: { custom: { inputUsdPerMillionTokens: "large", outputUsdPerMillionTokens: 1 } } },
-    }).replace('"large"', "1e400");
-    writeFileSync(path, config);
-    expect(() => loadConfig(path)).toThrow(ConfigValidationError);
+    const redaction = { enabled: true, fields: ["customerEmail"], applied_at: "ingestion" };
+    writeFileSync(path, JSON.stringify({ ...createDefaultConfig("demo"), redaction, usage }));
+    const config = loadConfig(path);
+    expect(config.redaction).toEqual(redaction);
+    expect(config.usage).toEqual(usage);
+    config.project.name = "new-name";
+    saveConfig(path, config);
+    expect(loadConfig(path)).toMatchObject({ project: { name: "new-name" }, redaction, usage });
   });
 
   it("throws a ConfigValidationError for malformed JSON", () => {

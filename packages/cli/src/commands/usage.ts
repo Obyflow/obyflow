@@ -1,11 +1,43 @@
+import { readFileSync } from "node:fs";
 import { Command } from "commander";
 import chalk from "chalk";
-import { configExists, loadConfig, resolveConfigPath, rowToEvent } from "@obyflow/core";
-import { estimateCostUsd } from "@obyflow/llm-core";
+import { z } from "zod";
+import { ConfigValidationError, configExists, resolveConfigPath, rowToEvent } from "@obyflow/core";
+import { estimateCostUsd, type TokenPriceOverride } from "@obyflow/llm-core";
 import { renderTable, type TableColumn } from "../render/table.js";
 import { parseSince, parseTimeWindowOption } from "../render/time.js";
 import { openExistingStore } from "../open-store.js";
 import { parseLimit } from "./limit.js";
+
+const UsageConfigSchema = z.object({
+  usage: z.object({
+    pricing: z.record(z.string().min(1), z.strictObject({
+      inputUsdPerMillionTokens: z.number().nonnegative(),
+      outputUsdPerMillionTokens: z.number().nonnegative(),
+    })).optional(),
+  }).optional(),
+});
+
+function loadUsagePricing(path: string): Record<string, TokenPriceOverride> | undefined {
+  const raw = readFileSync(path, "utf-8");
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new ConfigValidationError(`Config file at ${path} is not valid JSON`, undefined);
+  }
+  const result = UsageConfigSchema.safeParse(parsed);
+  if (!result.success) {
+    const details = result.error.issues.map(
+      (issue) => `${issue.path.map(String).join(".") || "config"}: ${issue.message}`,
+    ).join("; ");
+    throw new ConfigValidationError(
+      `Config file at ${path} failed validation: ${details}`,
+      result.error.issues,
+    );
+  }
+  return result.data.usage?.pricing;
+}
 
 interface UsageCommandOptions {
   cwd: string;
@@ -61,7 +93,7 @@ export function registerUsageCommand(program: Command): void {
       if (options.config !== undefined && !hasConfig) {
         program.error(`Config file not found: ${configPath}`);
       }
-      const pricing = hasConfig ? loadConfig(configPath).usage?.pricing : undefined;
+      const pricing = hasConfig ? loadUsagePricing(configPath) : undefined;
       const store = openExistingStore(program, options.db);
       try {
         const filter = {
