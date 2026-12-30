@@ -9,6 +9,7 @@ from obyflow.context import TraceContext, reset_trace_context, set_trace_context
 from obyflow.instrumentation.vectordb import (
     VectorDbInstrumentationContext,
     instrument_chroma_collection,
+    instrument_milvus_client,
     instrument_openai_embeddings_client,
     instrument_pgvector_cursor,
     instrument_pinecone_index,
@@ -437,3 +438,88 @@ def test_pgvector_leaves_an_async_cursor_alone(pg):
     instrument, _ = pg
     raw = AsyncCursor()
     assert instrument(raw) is raw
+
+
+class FakeMilvusClient:
+    def __init__(self, responses, metric_type="COSINE"):
+        self._responses = list(responses)
+        self._metric_type = metric_type
+
+    def list_indexes(self, collection_name=None):
+        return ["vector_idx"]
+
+    def describe_index(self, collection_name=None, index_name=None):
+        return {"metric_type": self._metric_type}
+
+    def search(self, collection_name=None, data=None, limit=10, search_params=None, **kwargs):
+        return self._responses.pop(0)
+
+
+def test_instrument_milvus_client_counts_hits_and_scores_nested_responses(tmp_path):
+    store = SqliteStore(tmp_path / "obyflow.db")
+    ctx = VectorDbInstrumentationContext(service="svc", store=store)
+    client = instrument_milvus_client(
+        FakeMilvusClient(
+            [
+                [[]],  # single query vector, zero hits
+                [
+                    [
+                        {"id": 0, "distance": 1.0, "entity": {}},
+                        {"id": 1, "distance": 0.75, "entity": {}},
+                        {"id": 2, "distance": 0.5, "entity": {}},
+                    ]
+                ],
+                [
+                    [{"id": 0, "distance": 0.9}, {"id": 1, "distance": 0.8}],
+                    [{"id": 2, "distance": 0.6}],
+                ],
+            ],
+            metric_type="COSINE",
+        ),
+        ctx,
+    )
+
+    token = set_trace_context(TraceContext(trace_id="trace-milvus-cosine", request_id="req-mc"))
+    try:
+        client.search(collection_name="docs", data=[[1, 0, 0, 0]], limit=3)
+        client.search(collection_name="docs", data=[[1, 0, 0, 0]], limit=3)
+        client.search(collection_name="docs", data=[[1, 0, 0, 0], [0, 1, 0, 0]], limit=2)
+    finally:
+        reset_trace_context(token)
+
+    events = store.get_by_trace_id("trace-milvus-cosine")
+    assert len(events) == 3
+    assert events[0].attributes["result_count"] == 0
+    assert events[0].attributes["similarity_scores"] is None
+    assert events[1].attributes["result_count"] == 3
+    assert events[1].attributes["similarity_scores"] == [1.0, 0.75, 0.5]
+    assert events[2].attributes["result_count"] == 3
+    assert events[2].attributes["similarity_scores"] == [0.9, 0.8, 0.6]
+
+
+@pytest.mark.parametrize(
+    ("metric_type", "distances", "expected"),
+    [
+        ("L2", [0.0, 1.0, 3.0], [1.0, 0.5, 0.25]),
+        ("HAMMING", [0.0, 4.0], [1.0, 0.2]),
+        ("IP", [0.95, 0.4], [0.95, 0.4]),
+        ("COSINE", [0.85, 0.2], [0.85, 0.2]),
+    ],
+)
+def test_instrument_milvus_client_converts_scores_by_metric_direction(
+    tmp_path, metric_type, distances, expected
+):
+    store = SqliteStore(tmp_path / "obyflow.db")
+    ctx = VectorDbInstrumentationContext(service="svc", store=store)
+    hits = [[{"id": i, "distance": d} for i, d in enumerate(distances)]]
+    client = instrument_milvus_client(FakeMilvusClient([hits], metric_type=metric_type), ctx)
+
+    token = set_trace_context(TraceContext(trace_id=f"trace-milvus-{metric_type}", request_id="req-m"))
+    try:
+        client.search(collection_name="docs", data=[[1, 0]], limit=len(distances))
+    finally:
+        reset_trace_context(token)
+
+    [event] = store.get_by_trace_id(f"trace-milvus-{metric_type}")
+    assert event.attributes["result_count"] == len(distances)
+    assert event.attributes["similarity_scores"] == expected

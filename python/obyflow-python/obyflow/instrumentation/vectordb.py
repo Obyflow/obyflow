@@ -602,7 +602,80 @@ def instrument_pgvector_cursor(cursor: Any, ctx: VectorDbInstrumentationContext)
     return _PgVectorCursorProxy(cursor, ctx)
 
 
+_MILVUS_DISTANCE_METRICS = frozenset({"L2", "HAMMING", "JACCARD", "SUBSTRUCTURE", "SUPERSTRUCTURE"})
+
+
+def _is_sequence_like(value: Any) -> bool:
+    return isinstance(value, (list, tuple)) or (
+        hasattr(value, "__iter__")
+        and hasattr(value, "__len__")
+        and not isinstance(value, (str, bytes, bytearray, dict))
+    )
+
+
+def _extract_milvus_hits(result: Any) -> list[Any] | None:
+    if not _is_sequence_like(result):
+        return None
+    items = list(result)
+    if not items:
+        return []
+    if all(_is_sequence_like(group) for group in items):
+        return [hit for group in items for hit in group]
+    return items
+
+
+def _milvus_metric_type(
+    client: Any,
+    collection_name: Optional[str],
+    search_params: Any,
+    metric_cache: dict[str, Optional[str]],
+) -> Optional[str]:
+    if isinstance(search_params, dict):
+        metric = search_params.get("metric_type")
+        if isinstance(metric, str) and metric:
+            return metric.upper()
+    if not collection_name:
+        return None
+    if collection_name in metric_cache:
+        return metric_cache[collection_name]
+
+    metric: Optional[str] = None
+    try:
+        if hasattr(client, "list_indexes") and hasattr(client, "describe_index"):
+            indexes = client.list_indexes(collection_name=collection_name) or []
+            for index_name in indexes:
+                info = client.describe_index(collection_name=collection_name, index_name=index_name)
+                if isinstance(info, dict) and isinstance(info.get("metric_type"), str):
+                    metric = info["metric_type"].upper()
+                    break
+    except Exception:
+        metric = None
+    metric_cache[collection_name] = metric
+    return metric
+
+
+def _extract_milvus_scores(hits: list[Any], metric_type: Optional[str]) -> list[float] | None:
+    is_distance_metric = metric_type in _MILVUS_DISTANCE_METRICS
+    scores: list[float] = []
+    for hit in hits:
+        raw_score = hit.get("score") if isinstance(hit, dict) else getattr(hit, "score", None)
+        if isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool) and math.isfinite(raw_score):
+            scores.append(float(raw_score))
+            continue
+        raw_distance = hit.get("distance") if isinstance(hit, dict) else getattr(hit, "distance", None)
+        if isinstance(raw_distance, (int, float)) and not isinstance(raw_distance, bool) and math.isfinite(raw_distance):
+            val = float(raw_distance)
+            if is_distance_metric:
+                if 1.0 + val > 0:
+                    scores.append(1.0 / (1.0 + val))
+            else:
+                scores.append(val)
+    return scores or None
+
+
 def instrument_milvus_client(client: Any, ctx: VectorDbInstrumentationContext) -> Any:
+    metric_cache: dict[str, Optional[str]] = {}
+
     if hasattr(client, "search"):
         original_search = client.search
 
@@ -610,21 +683,26 @@ def instrument_milvus_client(client: Any, ctx: VectorDbInstrumentationContext) -
             started_at = time.monotonic()
             result = original_search(*args, **kwargs)
             latency_ms = (time.monotonic() - started_at) * 1000
-            hits = result if isinstance(result, list) else []
-            scores = [
-                h.get("score") if isinstance(h, dict) else getattr(h, "score", None)
-                for h in hits
-            ]
-            scores = [s for s in scores if isinstance(s, (int, float))]
+            collection_name = kwargs.get("collection_name")
+            if collection_name is None and args and isinstance(args[0], str):
+                collection_name = args[0]
+            hits = _extract_milvus_hits(result)
+            metric_type = _milvus_metric_type(
+                client,
+                collection_name,
+                kwargs.get("search_params"),
+                metric_cache,
+            )
+            scores = _extract_milvus_scores(hits, metric_type) if hits is not None else None
             _emit_vector_op(
                 ctx,
                 "milvus",
                 "query",
-                kwargs.get("collection_name"),
+                collection_name,
                 kwargs.get("limit"),
                 kwargs.get("filter"),
-                len(hits) if hits else None,
-                scores or None,
+                len(hits) if hits is not None else None,
+                scores,
                 latency_ms,
             )
             return result
