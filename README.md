@@ -82,7 +82,7 @@ More on instrumentation: [Python SDK](./python/obyflow-python/README.md) (Flask,
 | `obyflow investigate <traceId>` | Investigate one trace |
 | `obyflow ask "why did checkout fail?"` | Ask a question (needs an LLM provider) |
 | `obyflow incident summarize` | Summarize the most severe incidents |
-| `obyflow usage` | Show token usage and estimated cost |
+| `obyflow usage` | Show token usage and estimated cost (`--format json` for machine-readable output) |
 | `obyflow export --format csv --out events.csv` | Export events |
 | `obyflow prune --older-than 30d --dry-run` | Preview old events and telemetry failure records to delete |
 

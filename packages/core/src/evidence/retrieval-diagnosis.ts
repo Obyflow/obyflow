@@ -1,4 +1,5 @@
 import { CorrelatedTrace } from "../correlation/correlate.js";
+import { RedactionConfig, redactAttributes } from "./redact.js";
 
 export type RetrievalSignalType =
   | "empty_results"
@@ -69,7 +70,17 @@ function summarizeSignals(signals: RetrievalSignal[]): string {
 export function diagnoseRetrievalLayer(
   trace: RetrievalDiagnosisTrace,
   options: RetrievalDiagnosisOptions = {},
+  redaction?: RedactionConfig,
 ): RetrievalDiagnosis {
+  return diagnoseRetrievalLayerWithReasons(trace, options, redaction).diagnosis;
+}
+
+/** Internal diagnostic result: raw reasons are used only for matching. */
+export function diagnoseRetrievalLayerWithReasons(
+  trace: RetrievalDiagnosisTrace,
+  options: RetrievalDiagnosisOptions = {},
+  redaction?: RedactionConfig,
+): { diagnosis: RetrievalDiagnosis; rawReasons: Map<RetrievalSignal, string> } {
   const lowSimilarityThreshold =
     options.lowSimilarityThreshold ?? DEFAULT_LOW_SIMILARITY_THRESHOLD;
   const slowVectorQueryMs = options.slowVectorQueryMs ?? DEFAULT_SLOW_VECTOR_QUERY_MS;
@@ -139,12 +150,38 @@ export function diagnoseRetrievalLayer(
     }
   }
 
+  const rawReasons = new Map(signals.map((signal) => [signal, signal.reason]));
+  if (redaction?.enabled) {
+    for (const signal of signals) {
+      const detail = signal.detail;
+      if (signal.type === "low_similarity") {
+        const display = redactAttributes({ similarity_scores: detail.top_similarity }, redaction);
+        detail.top_similarity = display.similarity_scores as number | string | null;
+      }
+      signal.detail = redactAttributes(detail, redaction) as RetrievalSignal["detail"];
+      const safe = signal.detail;
+      switch (signal.type) {
+        case "empty_results":
+          signal.reason = safe.result_count === 0 ? "vector query returned zero results" : `vector query returned ${safe.result_count} results`;
+          break;
+        case "low_similarity":
+          signal.reason = `vector query top similarity score ${typeof safe.top_similarity === "number" ? safe.top_similarity.toFixed(3) : safe.top_similarity} is below threshold ${safe.threshold}`;
+          break;
+        case "slow_vector_query":
+          signal.reason = `vector query latency ${safe.latency_ms}ms exceeds ${safe.threshold_ms}ms threshold`;
+          break;
+        case "embedding_latency":
+          signal.reason = `embedding call latency ${safe.latency_ms}ms exceeds ${safe.threshold_ms}ms threshold`;
+          break;
+      }
+      signal.reason = redactAttributes({ reason: signal.reason }, redaction).reason as string;
+    }
+  }
+
   const detected = signals.length > 0;
 
   return {
-    detected,
-    layer: "retrieval",
-    signals,
-    summary: detected ? summarizeSignals(signals) : null,
+    diagnosis: { detected, layer: "retrieval", signals, summary: detected ? summarizeSignals(signals) : null },
+    rawReasons,
   };
 }

@@ -45,9 +45,20 @@ const MODEL_PRICING_USD_PER_MILLION_TOKENS: Array<{
   { pattern: /^claude-opus-/i, input: 15, output: 75 },
   { pattern: /^claude-sonnet-/i, input: 3, output: 15 },
   { pattern: /^claude-haiku-/i, input: 0.8, output: 4 },
-  { pattern: /^gpt-4o-mini/i, input: 0.15, output: 0.6 },
-  { pattern: /^gpt-4o/i, input: 2.5, output: 10 },
-  { pattern: /^gpt-5/i, input: 3, output: 15 },
+  // Standard text-token rates for explicitly listed OpenAI aliases/snapshots.
+  // https://developers.openai.com/api/docs/models
+  // Unknown variants must remain unpriced rather than inherit a family rate.
+  { pattern: /^gpt-4o-mini(?:-2024-07-18)?$/i, input: 0.15, output: 0.6 },
+  { pattern: /^gpt-4o(?:-2024-08-06|-2024-11-20)?$/i, input: 2.5, output: 10 },
+  // The original May snapshot predates the August price reduction.
+  // https://openai.com/index/introducing-structured-outputs-in-the-api/
+  { pattern: /^gpt-4o-2024-05-13$/i, input: 5, output: 15 },
+  { pattern: /^gpt-4\.1(?:-2025-04-14)?$/i, input: 2, output: 8 },
+  { pattern: /^gpt-4\.1-mini(?:-2025-04-14)?$/i, input: 0.4, output: 1.6 },
+  { pattern: /^gpt-4\.1-nano(?:-2025-04-14)?$/i, input: 0.1, output: 0.4 },
+  { pattern: /^gpt-5(?:-2025-08-07)?$/i, input: 1.25, output: 10 },
+  { pattern: /^gpt-5-mini(?:-2025-08-07)?$/i, input: 0.25, output: 2 },
+  { pattern: /^gpt-5-nano(?:-2025-08-07)?$/i, input: 0.05, output: 0.4 },
   { pattern: /^gemini-.*flash/i, input: 0.075, output: 0.3 },
   { pattern: /^gemini-.*pro/i, input: 1.25, output: 5 },
 ];
@@ -99,12 +110,12 @@ export function buildTokenWarning(
   };
 }
 
+/** Returns an unrounded estimate in USD; round only when displaying the cost. */
 export function estimateCostUsd(usage: TokenUsage, model: string): number | null {
   const entry = MODEL_PRICING_USD_PER_MILLION_TOKENS.find((e) => e.pattern.test(model));
   if (!entry) return null;
 
   const inputTokens = usage.input_tokens ?? 0;
   const outputTokens = usage.output_tokens ?? 0;
-  const cost = (inputTokens / 1_000_000) * entry.input + (outputTokens / 1_000_000) * entry.output;
-  return Math.round(cost * 10000) / 10000;
+  return (inputTokens / 1_000_000) * entry.input + (outputTokens / 1_000_000) * entry.output;
 }

@@ -16,6 +16,7 @@ function makeEvent(overrides: Partial<Event>): Event {
     timestamp: overrides.timestamp ?? new Date().toISOString(),
     duration_ms: overrides.duration_ms ?? null,
     attributes: overrides.attributes ?? {},
+    resource_attributes: overrides.resource_attributes,
     severity: overrides.severity ?? null,
   };
 }
@@ -139,4 +140,57 @@ describe("summarizeIncident", () => {
     expect(result.trace_ids).toHaveLength(2);
     expect(result.evidence.evidence).toHaveLength(1);
   });
+  it("preserves historical summary similarity and masks shared tokens and notes", () => {
+    const redaction = { enabled: true, fields: ["chain_name"], applied_at: "evidence" as const };
+    store = new SqliteStore(":memory:", redaction);
+    const base = Date.parse("2026-01-01T12:00:00.000Z");
+    const at = (minutes: number) => new Date(base + minutes * 60_000).toISOString();
+    const chain = (traceId: string, chainName: string, minute: number) => makeEvent({
+      id: `event-${traceId}`, trace_id: traceId, type: "chain", severity: "error",
+      timestamp: at(minute), attributes: { chain_name: chainName, status: "error", run_id: traceId },
+    });
+    store.insertMany([chain("old-b", "synthetic-private-chain-b", -60),
+      chain("old-a", "synthetic-private-chain-a", -40),
+      chain("now-a", "synthetic-private-chain-a", 0)]);
+    const optionsFor = (enabled: boolean, recordIncident: boolean) => ({ recordIncident,
+      evidenceOptions: { redactionConfig: { ...redaction, enabled } }, anomalyOptions: { minBaselineBuckets: 99 } });
+    // Seed raw historical fingerprints as old CLI summaries would have done.
+    for (const [id, chainName] of [["old-a", "synthetic-private-chain-a"], ["old-b", "synthetic-private-chain-b"]]) {
+      store.recordIncident({ traceId: id!, windowStart: at(-60), windowEnd: at(-40),
+        services: ["checkout-service"], summary: "historical chain failure", fingerprint: JSON.stringify({
+          services: ["checkout-service"], anomaly_types: [], change_types: [],
+          error_signatures: [`checkout-service:chain:Chain step "${chainName}" failed`],
+        }) });
+      store.resolveIncident({ traceId: id!, status: "resolved", notes: `chain_name=synthetic-private-notes-${id}` });
+    }
+    const plain = summarizeIncident(store, at(-1), optionsFor(false, false));
+    const masked = summarizeIncident(store, at(-1), optionsFor(true, false));
+    const ranking = (result: ReturnType<typeof summarizeIncident>) => result.evidence.similar_historical_incidents
+      .map(({ trace_id, similarity }) => ({ trace_id, similarity }));
+    expect(ranking(plain)).toEqual([{ trace_id: "old-a", similarity: 1 }, { trace_id: "old-b", similarity: 0.333 }]);
+    expect(ranking(masked)).toEqual(ranking(plain));
+    expect(masked.evidence.similar_historical_incidents[0]?.shared_tokens)
+      .toContain('err:checkout-service:chain:Chain step "[REDACTED]" failed');
+    expect(JSON.stringify(masked.evidence)).not.toContain("synthetic-private-");
+    summarizeIncident(store, at(-1), optionsFor(true, true));
+    const stored = store.getRecentIncidents().find((row) => row.trace_id === `incident:${at(-1)}`);
+    expect(stored?.fingerprint).toContain("synthetic-private-chain-a");
+  });
+
+  it("keeps different change types that collide after redaction", () => {
+    store = new SqliteStore(":memory:");
+    const time = new Date().toISOString();
+    store.insert(makeEvent({
+      id: "incident", type: "error", trace_id: "t1", severity: "error", timestamp: time,
+      resource_attributes: { config_hash: "private-config", model_version: "private-model" },
+    }));
+    const result = summarizeIncident(store, new Date(Date.parse(time) - 1000).toISOString(), { recordIncident: false, evidenceOptions: {
+      redactionConfig: { enabled: true, fields: ["config", "model"], applied_at: "evidence" },
+    } });
+    const changes = result.evidence.what_changed;
+    expect(changes.map((change) => change.type).sort()).toEqual(["config", "model_version"]);
+    expect(changes.map((change) => change.to_deployment_id)).toEqual(["[REDACTED]", "[REDACTED]"]);
+    expect(JSON.stringify(changes)).not.toContain("private-");
+  });
+
 });

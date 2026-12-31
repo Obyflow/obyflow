@@ -18,7 +18,7 @@ from ..context import (
     reset_trace_context,
     set_trace_context,
 )
-from ..events import validate_event
+from ..events import VectorFilter, validate_event
 from ..resource_attributes import ResourceAttributesInput, resolve_resource_attributes
 from ..tracing_headers import new_span_id
 
@@ -43,29 +43,31 @@ class VectorDbInstrumentationContext:
         duration_ms: Optional[float],
         timestamp: str | None = None,
     ) -> None:
-        candidate = {
-            "id": str(uuid.uuid4()),
-            "type": event_type,
-            "trace_id": get_active_trace_id(),
-            "span_id": new_span_id(),
-            "parent_span_id": get_active_span_id(),
-            "request_id": get_active_request_id(),
-            "service": self.service,
-            "host": None,
-            "container": None,
-            "deployment_id": self.deployment_id,
-            "timestamp": timestamp or datetime.now(timezone.utc).isoformat(),
-            "duration_ms": duration_ms,
-            "attributes": attributes,
-            "resource_attributes": resolve_resource_attributes(self.resource_attributes),
-            "severity": None,
-        }
-        event = validate_event(candidate)
+        operation = "vectordb.validate"
         try:
+            candidate = {
+                "id": str(uuid.uuid4()),
+                "type": event_type,
+                "trace_id": get_active_trace_id(),
+                "span_id": new_span_id(),
+                "parent_span_id": get_active_span_id(),
+                "request_id": get_active_request_id(),
+                "service": self.service,
+                "host": None,
+                "container": None,
+                "deployment_id": self.deployment_id,
+                "timestamp": timestamp or datetime.now(timezone.utc).isoformat(),
+                "duration_ms": duration_ms,
+                "attributes": attributes,
+                "resource_attributes": resolve_resource_attributes(self.resource_attributes),
+                "severity": None,
+            }
+            event = validate_event(candidate)
+            operation = "vectordb.insert"
             self.store.insert(event)
         except Exception as exc:
             self.store.record_telemetry_failure(
-                operation="vectordb.insert",
+                operation=operation,
                 service=self.service,
                 reason=str(exc),
             )
@@ -77,7 +79,7 @@ def _emit_vector_op(
     operation: str,
     collection: Optional[str],
     top_k: Optional[int],
-    filter_: Optional[Dict[str, Any]],
+    filter_: VectorFilter,
     result_count: Optional[int],
     similarity_scores: Optional[List[float]],
     latency_ms: float,
@@ -244,7 +246,7 @@ def instrument_qdrant_client(client: Any, ctx: VectorDbInstrumentationContext) -
             started_at = time.monotonic()
             result = original_upsert(collection_name, *args, **kwargs)
             latency_ms = (time.monotonic() - started_at) * 1000
-            points = kwargs.get("points")
+            points = kwargs.get("points", args[0] if args else None)
             count = len(points) if isinstance(points, list) else None
             _emit_vector_op(
                 ctx,
@@ -366,7 +368,13 @@ def instrument_chroma_collection(
     return collection
 
 
-_PGVECTOR_OPERATOR_PATTERN = re.compile(r"<->|<=>|<#>|vector", re.IGNORECASE)
+_PGVECTOR_OPERATOR_PATTERN = re.compile(
+    r"<->|<=>|<#>|<\+>|<~>|<%>|"
+    r'::\s*(?:"?\w+"?\s*\.\s*)?"?(?:vector|halfvec|sparsevec)\b|'
+    r'\bCAST\s*\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*?\bAS\s+(?:"?\w+"?\s*\.\s*)?"?(?:vector|halfvec|sparsevec)\b|'
+    r"\b(?:l2_distance|l1_distance|cosine_distance|inner_product|hamming_distance|jaccard_distance)\s*\(",
+    re.IGNORECASE,
+)
 _TABLE_NAME_PATTERN = re.compile(
     r"(?:FROM|INTO|UPDATE)\s+([a-zA-Z0-9_.\"]+)", re.IGNORECASE
 )
@@ -374,7 +382,7 @@ _TABLE_NAME_PATTERN = re.compile(
 
 def _classify_pg_operation(sql: str) -> str:
     normalized = sql.strip().upper()
-    if normalized.startswith("INSERT"):
+    if normalized.startswith(("INSERT", "UPDATE")):
         return "upsert"
     if normalized.startswith("DELETE"):
         return "delete"
