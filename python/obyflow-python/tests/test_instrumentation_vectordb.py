@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 from itertools import islice
+from typing import Any, List, Optional
 
 import pytest
+from pydantic import BaseModel
 
 from obyflow.client import SqliteStore
 from obyflow.context import TraceContext, reset_trace_context, set_trace_context
@@ -737,3 +739,122 @@ def test_pgvector_non_vector_failure_does_not_record_event(tmp_path):
 
     assert exc_info.value is boom
     assert store.get_by_trace_id("trace-nonvec") == []
+
+
+class _FieldCondition(BaseModel):
+    key: str
+    value: Any = None
+
+
+class _Filter(BaseModel):
+    """Like ``qdrant_client.models.Filter``."""
+
+    must: Optional[List[_FieldCondition]] = None
+    should: Optional[List[_FieldCondition]] = None
+
+
+@pytest.mark.parametrize(
+    ("request_fields", "expected_top_k", "expected_filter"),
+    [
+        ({"limit": 0}, None, None),
+        ({"limit": -1}, None, None),
+        ({"limit": True}, None, None),
+        ({"limit": "5"}, None, None),
+        ({"limit": 5, "query_filter": ["lang"]}, 5, None),
+        ({"limit": 0, "query_filter": {"must": []}}, None, {"must": []}),
+        (
+            {"limit": 5, "query_filter": _Filter(must=[_FieldCondition(key="lang", value="en")])},
+            5,
+            {"must": [{"key": "lang", "value": "en"}]},
+        ),
+        (
+            {"limit": 5, "query_filter": _Filter(must=[_FieldCondition(key="x", value=object())])},
+            5,
+            None,
+        ),
+    ],
+    ids=[
+        "zero",
+        "negative",
+        "bool",
+        "string",
+        "list_filter",
+        "zero_with_filter",
+        "pydantic_filter",
+        "filter_that_cannot_be_dumped",
+    ],
+)
+def test_failed_operation_with_invalid_request_fields_is_recorded(
+    tmp_path, request_fields, expected_top_k, expected_filter
+):
+    store = SqliteStore(tmp_path / "obyflow.db")
+    ctx = VectorDbInstrumentationContext(service="svc", store=store)
+    boom = RuntimeError("bad request")
+    client = instrument_qdrant_client(_FailingClient(boom), ctx)
+    token = set_trace_context(TraceContext(trace_id="trace-bad", request_id="req-bad"))
+    try:
+        with pytest.raises(RuntimeError) as exc_info:
+            client.search("docs", **request_fields)
+    finally:
+        reset_trace_context(token)
+
+    assert exc_info.value is boom
+    [event] = store.get_by_trace_id("trace-bad")
+    assert event.severity == "error"
+    assert event.attributes["collection"] == "docs"
+    assert event.attributes["top_k"] == expected_top_k
+    assert event.attributes["filter"] == expected_filter
+    assert event.attributes["error_message"] == "bad request"
+
+
+class _FailingFetchCursor(FakePgVectorCursor):
+    """A server-side cursor, which runs the statement while the rows are fetched."""
+
+    __slots__ = ("_error",)
+
+    def __init__(self, rows, error):
+        super().__init__(rows, ("id", "distance"), name="server_side")
+        self._error = error
+
+    def _failing_rows(self):
+        yield from self._result
+        raise self._error
+
+    def execute(self, query, params=None):
+        super().execute(query, params)
+        self._rows = self._failing_rows()
+
+
+@pytest.mark.parametrize(
+    "read",
+    [lambda cursor: cursor.fetchall(), fetch_one_by_one, fetch_in_parts, list, fetch_with_next],
+    ids=["fetchall", "fetchone", "fetchmany", "iteration", "next"],
+)
+def test_pgvector_error_at_fetch_is_recorded_as_a_failed_operation(tmp_path, read):
+    store = SqliteStore(tmp_path / "obyflow.db")
+    ctx = VectorDbInstrumentationContext(service="svc", store=store)
+    boom = RuntimeError("division by zero")
+    cursor = instrument_pgvector_cursor(_FailingFetchCursor(PG_ROWS, boom), ctx)
+    token = set_trace_context(TraceContext(trace_id="trace-query", request_id="req-query"))
+    try:
+        cursor.execute(PG_SEARCH, ([1, 2],))
+    finally:
+        reset_trace_context(token)
+
+    token = set_trace_context(TraceContext(trace_id="trace-later", request_id="req-later"))
+    try:
+        with pytest.raises(RuntimeError) as exc_info:
+            read(cursor)
+        cursor.close()
+    finally:
+        reset_trace_context(token)
+
+    assert exc_info.value is boom
+    assert store.get_by_trace_id("trace-later") == []
+    [event] = store.get_by_trace_id("trace-query")  # close() does not send a second event.
+    assert event.severity == "error"
+    assert event.request_id == "req-query"
+    assert event.attributes["db_provider"] == "pgvector"
+    assert event.attributes["operation"] == "query"
+    assert event.attributes["collection"] == "documents"
+    assert event.attributes["error_message"] == "division by zero"

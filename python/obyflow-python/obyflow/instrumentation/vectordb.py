@@ -113,6 +113,21 @@ def _emit_vector_op(
     )
 
 
+def _valid_top_k(top_k: Any) -> Optional[int]:
+    is_int = isinstance(top_k, int) and not isinstance(top_k, bool)
+    return top_k if is_int and top_k > 0 else None
+
+
+def _valid_filter(filter_: Any) -> VectorFilter:
+    dump = getattr(filter_, "model_dump", None)
+    if callable(dump):  # A Pydantic model, like qdrant_client.models.Filter.
+        try:
+            filter_ = dump(mode="json", exclude_none=True)
+        except Exception:
+            return None
+    return filter_ if isinstance(filter_, (dict, str)) else None
+
+
 def _emit_vector_op_error(
     ctx: VectorDbInstrumentationContext,
     provider: str,
@@ -120,20 +135,27 @@ def _emit_vector_op_error(
     collection: Optional[str],
     latency_ms: float,
     exc: BaseException,
-    top_k: Optional[int] = None,
-    filter_: Optional[Dict[str, Any]] = None,
+    top_k: Any = None,
+    filter_: Any = None,
+    timestamp: str | None = None,
 ) -> None:
+    """Record a failed operation.
+
+    The call can fail because its own top_k or filter is invalid. Such a field is dropped, so that
+    event validation does not reject the whole event.
+    """
     try:
         _emit_vector_op(
             ctx,
             provider,
             operation,
             collection,
-            top_k,
-            filter_,
+            _valid_top_k(top_k),
+            _valid_filter(filter_),
             None,
             None,
             latency_ms,
+            timestamp,
             severity="error",
             error_message=_format_error_message(exc),
         )
@@ -621,6 +643,21 @@ class _PgVectorOperation:
         finally:
             reset_trace_context(token)
 
+    def emit_error(self, ctx: VectorDbInstrumentationContext, exc: BaseException) -> None:
+        token = set_trace_context(self.trace_context)
+        try:
+            _emit_vector_op_error(
+                ctx,
+                "pgvector",
+                _classify_pg_operation(self.sql),
+                _extract_table_name(self.sql),
+                self.latency_ms,
+                exc,
+                timestamp=self.timestamp,
+            )
+        finally:
+            reset_trace_context(token)
+
 
 class _PgVectorCursorProxy:
     """Forwards everything to a cursor and notes the rows that the application fetches.
@@ -656,6 +693,13 @@ class _PgVectorCursorProxy:
         if pending is not None:
             object.__setattr__(self, "_obyflow_pending", None)
             pending.emit(self._obyflow_ctx)
+
+    def _obyflow_fail(self, exc: BaseException) -> None:
+        """A server-side cursor can fail while its rows are fetched, not in ``execute()``."""
+        pending = self._obyflow_pending
+        if pending is not None:
+            object.__setattr__(self, "_obyflow_pending", None)
+            pending.emit_error(self._obyflow_ctx, exc)
 
     def _obyflow_fetched(self, rows: list[Any], at_end: bool) -> None:
         pending = self._obyflow_pending
@@ -704,34 +748,59 @@ class _PgVectorCursorProxy:
         return self
 
     def fetchone(self) -> Any:
-        row = self._obyflow_cursor.fetchone()
+        try:
+            row = self._obyflow_cursor.fetchone()
+        except Exception as exc:
+            self._obyflow_fail(exc)
+            raise
         self._obyflow_fetched([] if row is None else [row], at_end=row is None)
         return row
 
     def fetchmany(self, *args: Any, **kwargs: Any) -> Any:
-        rows = self._obyflow_cursor.fetchmany(*args, **kwargs)
+        try:
+            rows = self._obyflow_cursor.fetchmany(*args, **kwargs)
+        except Exception as exc:
+            self._obyflow_fail(exc)
+            raise
         self._obyflow_fetched(rows, at_end=not rows)
         return rows
 
     def fetchall(self) -> Any:
-        rows = self._obyflow_cursor.fetchall()
+        try:
+            rows = self._obyflow_cursor.fetchall()
+        except Exception as exc:
+            self._obyflow_fail(exc)
+            raise
         self._obyflow_fetched(rows, at_end=True)
         return rows
 
-    def __iter__(self) -> Iterator[Any]:
-        for row in self._obyflow_cursor:
-            self._obyflow_fetched([row], at_end=False)
-            yield row
-        self._obyflow_fetched([], at_end=True)
-
-    def __next__(self) -> Any:
+    def _obyflow_next(self, rows: Iterator[Any]) -> Any:
         try:
-            row = next(self._obyflow_cursor)
+            row = next(rows)
         except StopIteration:
             self._obyflow_fetched([], at_end=True)
             raise
+        except Exception as exc:
+            self._obyflow_fail(exc)
+            raise
         self._obyflow_fetched([row], at_end=False)
         return row
+
+    def __iter__(self) -> Iterator[Any]:
+        try:
+            rows = iter(self._obyflow_cursor)
+        except Exception as exc:
+            self._obyflow_fail(exc)
+            raise
+        while True:
+            try:
+                row = self._obyflow_next(rows)
+            except StopIteration:
+                return
+            yield row
+
+    def __next__(self) -> Any:
+        return self._obyflow_next(self._obyflow_cursor)
 
     def close(self) -> None:
         self._obyflow_send()

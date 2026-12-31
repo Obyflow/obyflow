@@ -42,6 +42,20 @@ export function emitVectorOpEvent(
   });
 }
 
+// A call can fail because its own top_k or filter is invalid. Drop such a field, so that
+// event validation does not reject the whole event and the failure is still recorded.
+function dropInvalidRequestFields(details: VectorOpDetails): VectorOpDetails {
+  const { top_k, filter } = details;
+  return {
+    ...details,
+    top_k: Number.isSafeInteger(top_k) && (top_k as number) > 0 ? top_k : null,
+    filter:
+      typeof filter === "string" || (filter && typeof filter === "object" && !Array.isArray(filter))
+        ? filter
+        : null,
+  };
+}
+
 export async function traceVectorOp<T>(
   ctx: InstrumentationContext,
   provider: VectorDbProvider,
@@ -67,7 +81,7 @@ export async function traceVectorOp<T>(
       if (failed) {
         try {
           emitVectorOpEvent(ctx, provider, {
-            ...buildBase(),
+            ...dropInvalidRequestFields(buildBase()),
             latency_ms: latencyMs,
             severity: "error",
             error_message: formatErrorMessage(error),
