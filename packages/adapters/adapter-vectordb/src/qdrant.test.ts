@@ -30,7 +30,7 @@ describe("instrumentQdrantClient", () => {
     );
   });
 
-  it("emits a vector_op event on upsert", async () => {
+  it.each([0, 3])("records %i points on upsert", async (size) => {
     const emit = vi.fn();
     const ctx: InstrumentationContext = { service: "svc", emit };
 
@@ -40,7 +40,7 @@ describe("instrumentQdrantClient", () => {
 
     const instrumented = instrumentQdrantClient(client, ctx);
     const result = await instrumented.upsert("my-collection", {
-      points: [{ id: 1 }, { id: 2 }, { id: 3 }],
+      points: Array.from({ length: size }, (_, id) => ({ id })),
     });
 
     expect(result).toEqual({ status: "completed" });
@@ -51,7 +51,7 @@ describe("instrumentQdrantClient", () => {
           operation: "upsert",
           db_provider: "qdrant",
           collection: "my-collection",
-          result_count: 3,
+          result_count: size,
         }),
       }),
     );

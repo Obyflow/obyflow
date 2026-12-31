@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { validateEvent } from "@obyflow/core";
-import type { SqliteStore, Event } from "@obyflow/core";
+import type { SqliteStore } from "@obyflow/core";
 import type { InstrumentationContext } from "@obyflow/adapter-vectordb";
 import {
   instrumentPineconeIndex,
@@ -51,23 +51,24 @@ function buildContext(options: VectorDbInstrumentationOptions): InstrumentationC
     getRequestId: getActiveRequestId,
     getSpanId: getActiveSpanId,
     emit: (partial) => {
-      const candidate = {
-        id: partial.id ?? randomUUID(),
-        timestamp: partial.timestamp ?? new Date().toISOString(),
-        resource_attributes: resolveResourceAttributes(options.resourceAttributes),
-        ...partial,
-      };
-      const event: Event = validateEvent(candidate);
+      let operation = "vectordb.validate";
       try {
+        const event = validateEvent({
+          id: partial.id ?? randomUUID(),
+          timestamp: partial.timestamp ?? new Date().toISOString(),
+          resource_attributes: resolveResourceAttributes(options.resourceAttributes),
+          ...partial,
+        });
+        operation = "vectordb.insert";
         options.store.insert(event);
+        return event;
       } catch (err) {
         options.store.recordTelemetryFailure({
-          operation: "vectordb.insert",
+          operation,
           service: options.service,
           reason: err instanceof Error ? err.message : String(err),
         });
       }
-      return event;
     },
   };
 }

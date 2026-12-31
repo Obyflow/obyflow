@@ -153,6 +153,40 @@ describe("computeRollingBaseline", () => {
 });
 
 describe("detectLatencyAnomaly", () => {
+  it.each([
+    { history: [100, 100, 100], current: 101, robust: false, score: 0.2 },
+    { history: [100, 100, 100, 100, 250], current: 99, robust: true, score: -0.2 },
+    { history: [0, 0, 0], current: 1, robust: true, score: 1 },
+  ])("tolerates $current ms after $history when the spread is zero", ({ history, current, robust, score }) => {
+    const events = [...history, current].map((duration_ms, i) =>
+      makeEvent({ timestamp: ts(i), duration_ms }),
+    );
+    const result = detectLatencyAnomaly(events, "checkout-service", {
+      windowMs: WINDOW_MS,
+      useRobustStats: robust,
+    });
+
+    expect(result.baseline.stddev).toBe(0);
+    expect(result.z_score).toBeCloseTo(score);
+    expect(result.is_anomalous).toBe(false);
+  });
+
+  it.each([
+    { history: [100.1, 100.1, 100.1], severity: "none" },
+    { history: [100.099, 100.1, 100.101], severity: "high" },
+  ])("distinguishes roundoff from real variation in $history", ({ history, severity }) => {
+    const events = [...history, 101.1].map((duration_ms, i) =>
+      makeEvent({ timestamp: ts(i), duration_ms }),
+    );
+    const result = detectLatencyAnomaly(events, "checkout-service", {
+      windowMs: WINDOW_MS,
+      useRobustStats: false,
+    });
+
+    expect(result.severity).toBe(severity);
+    expect(result.is_anomalous).toBe(severity === "high");
+  });
+
   it("detects a duration_ms spike for a service", () => {
     const events: Event[] = [
       makeEvent({ service: "checkout", duration_ms: 100, timestamp: ts(0) }),

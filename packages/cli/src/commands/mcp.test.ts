@@ -1,11 +1,12 @@
-import { describe, it, expect, afterEach } from "vitest";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { describe, it, expect, afterEach, vi } from "vitest";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { SqliteStore } from "@obyflow/core";
+import { SqliteStore, DEFAULT_REDACTION_CONFIG, type RedactionConfig } from "@obyflow/core";
 import { createMcpServer } from "./mcp.js";
+import { runCli } from "../cli.js";
 
 async function connect(dbPath: string): Promise<Client> {
   const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
@@ -61,6 +62,156 @@ describe("obyflow mcp", () => {
     const body = JSON.parse(textOf(result));
     expect(body.trace_id).toBe("t1");
     expect(body.events[0].attributes.message).toBe("payment gateway timeout");
+  });
+
+  it.each([true, false])("honors configured redaction throughout investigation evidence (enabled=%s)", async (enabled) => {
+    dir = mkdtempSync(join(tmpdir(), "obyflow-cli-mcp-"));
+    const dbPath = join(dir, "obyflow.db");
+    const redaction: RedactionConfig = {
+      enabled, fields: ["apiToken", "chain_name", "privateMarker"], applied_at: "evidence",
+    };
+    writeFileSync(join(dir, "obyflow.config.json"), JSON.stringify({
+      project: { name: "test" }, storage: {}, llm: {}, redaction,
+    }));
+    const store = new SqliteStore(dbPath, redaction);
+    const now = Date.now();
+    const event = {
+      request_id: null, service: "checkout-api", host: null, container: null,
+      deployment_id: null, duration_ms: 25, severity: "error" as const,
+    };
+    store.insertMany([
+      {
+        ...event, id: "previous", type: "error", trace_id: "previous",
+        timestamp: new Date(now - 60_000).toISOString(), attributes: {},
+        resource_attributes: { feature_flags: { rollout: "old", api_token: "synthetic-old-secret" } },
+      },
+      {
+        ...event, id: "current", type: "chain", trace_id: "current",
+        timestamp: new Date(now).toISOString(),
+        attributes: { framework: "custom", run_id: "run", chain_name: "synthetic-step-secret",
+          status: "error", output_preview: "privateMarker=synthetic-preview-secret" },
+        resource_attributes: { feature_flags: { rollout: "new", api_token: "synthetic-new-secret" } },
+      },
+      {
+        ...event, id: "metric", type: "metric", trace_id: "current",
+        timestamp: new Date(now).toISOString(),
+        attributes: { name: "privateMarker=synthetic-metric-secret", value: 8 },
+      },
+    ]);
+    store.recordTelemetryFailure({
+      service: "checkout-api", operation: "write", timestamp: new Date(now).toISOString(),
+      reason: "write failed: privateMarker=synthetic-failure-secret",
+    });
+    store.recordIncident({
+      traceId: "older", windowStart: new Date(now - 90_000).toISOString(),
+      windowEnd: new Date(now - 80_000).toISOString(), services: ["checkout-api"],
+      fingerprint: JSON.stringify({ services: ["checkout-api"], anomaly_types: [],
+        change_types: ["checkout-api:feature_flag"], error_signatures: [] }),
+      summary: "older failure: privateMarker=synthetic-summary-secret",
+    });
+    store.resolveIncident({
+      traceId: "older", status: "resolved", notes: "privateMarker=synthetic-notes-secret",
+      appliedRecommendation: "privateMarker=synthetic-recommendation-secret",
+    });
+    store.close();
+    const before = readFileSync(dbPath);
+
+    const client = await connect(dbPath);
+    const result = await client.callTool({ name: "investigate_trace", arguments: { trace_id: "current" } });
+    expect(result.isError).toBeFalsy();
+    const text = textOf(result);
+    const body = JSON.parse(text);
+    expect(body.evidence.redaction_applied).toBe(enabled);
+    const secrets = ["old", "new", "step", "preview", "metric", "failure", "summary", "notes", "recommendation"];
+    const visibleSecrets = secrets.filter((secret) => text.includes(`synthetic-${secret}-secret`));
+    expect(visibleSecrets).toEqual(enabled ? [] : secrets);
+    expect(body.evidence.what_changed).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        type: "feature_flag",
+        from_value: JSON.stringify({ api_token: enabled ? "[REDACTED]" : "synthetic-old-secret", rollout: "old" }),
+        to_value: JSON.stringify({ api_token: enabled ? "[REDACTED]" : "synthetic-new-secret", rollout: "new" }),
+      }),
+    ]));
+    expect(body.evidence.telemetry_health.recent_failures).toHaveLength(1);
+    expect(body.evidence.telemetry_health.recent_failures[0].reason).toContain("write failed:");
+    expect(body.evidence.chain_step_diagnosis.signals).toHaveLength(1);
+    expect(body.evidence.similar_historical_incidents).toHaveLength(1);
+    expect(text).toContain("checkout-api");
+    expect(readFileSync(dbPath).equals(before)).toBe(true);
+    await client.close();
+  });
+
+  it("matches CLI-recorded incident history from MCP without revealing private chain labels", async () => {
+    dir = mkdtempSync(join(tmpdir(), "obyflow-cli-mcp-history-"));
+    const dbPath = join(dir, "obyflow.db");
+    const redaction: RedactionConfig = { enabled: true, fields: ["chain_name"], applied_at: "evidence" };
+    writeFileSync(join(dir, "obyflow.config.json"), JSON.stringify({
+      project: { name: "test" }, storage: {}, llm: {}, redaction,
+    }));
+    const store = new SqliteStore(dbPath, redaction);
+    const now = Date.now();
+    for (const [id, name, minute] of [["old-other", "synthetic-private-chain-b", -40],
+      ["old-same", "synthetic-private-chain-a", -20], ["current", "synthetic-private-chain-a", 0]] as const) {
+      store.insert({ id, trace_id: id, type: "chain", service: "checkout-api", request_id: null,
+        host: null, container: null, deployment_id: null, duration_ms: 25, severity: "error",
+        timestamp: new Date(now + minute * 60_000).toISOString(),
+        attributes: { chain_name: name, status: "error", run_id: id } });
+    }
+    store.close();
+    const output = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      for (const id of ["old-other", "old-same"]) {
+        await runCli(["node", "obyflow", "investigate", id, "--db", dbPath, "--cwd", dir, "--no-llm"]);
+        await runCli(["node", "obyflow", "incident", "resolve", id, "--status", "resolved", "--db", dbPath,
+          "--notes", `chain_name=synthetic-private-notes-${id}`]);
+      }
+    } finally {
+      output.mockRestore();
+    }
+    const before = readFileSync(dbPath);
+    const client = await connect(dbPath);
+    try {
+      const result = await client.callTool({ name: "investigate_trace", arguments: { trace_id: "current" } });
+      expect(result.isError).toBeFalsy();
+      const text = textOf(result);
+      const matches = JSON.parse(text).evidence.similar_historical_incidents;
+      expect(matches.map(({ trace_id, similarity }: { trace_id: string; similarity: number }) => ({ trace_id, similarity })))
+        .toEqual([{ trace_id: "old-same", similarity: 1 }, { trace_id: "old-other", similarity: 0.333 }]);
+      expect(matches[0]?.shared_tokens).toContain('err:checkout-api:chain:Chain step "[REDACTED]" failed');
+      expect(matches[0]?.resolution_notes).toContain("[REDACTED]");
+      expect(text).not.toContain("synthetic-private-");
+      expect(readFileSync(dbPath).equals(before)).toBe(true);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("masks the exact #229 reproduction with default fields", async () => {
+    dir = mkdtempSync(join(tmpdir(), "obyflow-cli-mcp-"));
+    const dbPath = join(dir, "obyflow.db");
+    const redaction: RedactionConfig = { ...DEFAULT_REDACTION_CONFIG, applied_at: "evidence" };
+    writeFileSync(join(dir, "obyflow.config.json"), JSON.stringify({
+      project: { name: "test" }, storage: {}, llm: {}, redaction,
+    }));
+    const store = new SqliteStore(dbPath, redaction);
+    store.insert({
+      id: "exact", type: "error", trace_id: "exact", request_id: null,
+      service: "checkout-api", host: null, container: null, deployment_id: null,
+      timestamp: new Date().toISOString(), duration_ms: null, severity: "error",
+      attributes: {}, resource_attributes: { feature_flags: { api_token: "abc123" } },
+    });
+    store.close();
+    const before = readFileSync(dbPath);
+    const client = await connect(dbPath);
+    const response = await client.callTool({ name: "investigate_trace", arguments: { trace_id: "exact" } });
+    const text = textOf(response);
+    expect(response.isError).toBeFalsy();
+    expect(text).not.toContain("abc123");
+    expect(JSON.parse(text).evidence.what_changed).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: "feature_flag", to_value: '{"api_token":"[REDACTED]"}' }),
+    ]));
+    expect(readFileSync(dbPath).equals(before)).toBe(true);
+    await client.close();
   });
 
   it("investigates the worst trace even when its errors are older than 500 newer errors", async () => {
