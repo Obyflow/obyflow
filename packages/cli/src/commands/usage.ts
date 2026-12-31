@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { Command } from "commander";
+import { Command, InvalidArgumentError } from "commander";
 import chalk from "chalk";
 import { z } from "zod";
 import { ConfigValidationError, configExists, resolveConfigPath, rowToEvent } from "@obyflow/core";
@@ -46,10 +46,10 @@ interface UsageCommandOptions {
   service?: string;
   since?: string;
   limit?: number;
+  format: "table" | "json";
 }
 
-interface UsageRow {
-  service: string;
+interface UsageTotals {
   calls: number;
   inputTokens: number;
   outputTokens: number;
@@ -58,11 +58,22 @@ interface UsageRow {
   hasUnknownCost: boolean;
 }
 
+interface UsageRow extends UsageTotals {
+  service: string;
+}
+
+function parseFormat(value: string): UsageCommandOptions["format"] {
+  if (value !== "table" && value !== "json") {
+    throw new InvalidArgumentError("Format must be table or json.");
+  }
+  return value;
+}
+
 function formatTokens(n: number): string {
   return n.toLocaleString("en-US");
 }
 
-function formatCost(row: UsageRow): string {
+function formatCost(row: UsageTotals): string {
   if (row.costUsd === 0 && row.hasUnknownCost) return "—";
   const suffix = row.hasUnknownCost ? "+" : "";
   return `$${row.costUsd.toFixed(4)}${suffix}`;
@@ -87,6 +98,7 @@ export function registerUsageCommand(program: Command): void {
     .option("--service <name>", "filter by service name")
     .option("--since <window>", "time window, e.g. 15m, 2h, 1d", parseTimeWindowOption)
     .option("--limit <n>", "count only the newest n matching calls (default: all)", parseLimit)
+    .option("--format <format>", "table | json", parseFormat, "table")
     .action((options: UsageCommandOptions) => {
       const configPath = resolveConfigPath(options.cwd, options.config);
       const hasConfig = configExists(configPath);
@@ -155,30 +167,34 @@ export function registerUsageCommand(program: Command): void {
           (a, b) => b.totalTokens - a.totalTokens,
         );
 
+        const totals = usageRows.reduce<UsageTotals>(
+          (acc, r) => {
+            acc.calls += r.calls;
+            acc.inputTokens += r.inputTokens;
+            acc.outputTokens += r.outputTokens;
+            acc.totalTokens += r.totalTokens;
+            acc.costUsd += r.costUsd;
+            acc.hasUnknownCost = acc.hasUnknownCost || r.hasUnknownCost;
+            return acc;
+          },
+          {
+            calls: 0,
+            inputTokens: 0,
+            outputTokens: 0,
+            totalTokens: 0,
+            costUsd: 0,
+            hasUnknownCost: false,
+          },
+        );
+
+        if (options.format === "json") {
+          console.log(JSON.stringify({ services: usageRows, totals, truncated }, null, 2));
+          return;
+        }
+
         console.log(renderTable(usageRows, columns));
 
         if (usageRows.length > 0) {
-          const totals = usageRows.reduce(
-            (acc, r) => {
-              acc.calls += r.calls;
-              acc.inputTokens += r.inputTokens;
-              acc.outputTokens += r.outputTokens;
-              acc.totalTokens += r.totalTokens;
-              acc.costUsd += r.costUsd;
-              acc.hasUnknownCost = acc.hasUnknownCost || r.hasUnknownCost;
-              return acc;
-            },
-            {
-              service: "",
-              calls: 0,
-              inputTokens: 0,
-              outputTokens: 0,
-              totalTokens: 0,
-              costUsd: 0,
-              hasUnknownCost: false,
-            } as UsageRow,
-          );
-
           console.log(
             chalk.dim(
               `\n${totals.calls} llm_call event(s) across ${usageRows.length} service(s)  ·  ${formatTokens(totals.totalTokens)} tokens  ·  est. cost ${formatCost(totals)}`,

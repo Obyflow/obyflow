@@ -294,6 +294,16 @@ describe("diagnoseChainSteps", () => {
     expect(result.signals[0].severity).toBe("high");
   });
 
+  it("ignores small timing changes against a flat step baseline", () => {
+    const step = (duration_ms: number) =>
+      makeEvent({ duration_ms, attributes: { chain_name: "lookup", status: "success" } });
+    const result = diagnoseChainSteps(
+      { chains: [step(101)], tool_calls: [], llm_calls: [] },
+      [step(100), step(100), step(100)],
+    );
+    expect(result.signals).toHaveLength(0);
+  });
+
   it("does not flag a duration regression without enough historical samples", () => {
     const historicalEvents: Event[] = [
       makeEvent({

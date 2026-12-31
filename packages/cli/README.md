@@ -53,6 +53,7 @@ npx obyflow errors                               # list error/critical severity 
 npx obyflow services                             # list observed services with event/error counts
 npx obyflow usage                                # summarize tokens and estimated cost for all matching calls by service
 npx obyflow usage --since 1h --limit 500         # newest 500 calls in the last hour; reports if older calls were omitted
+npx obyflow usage --format json                  # machine-readable per-service and overall totals
 npx obyflow investigate <traceId>                # AI-assisted root-cause investigation
 npx obyflow investigate --since 1h               # investigate the worst incident in a time window
 npx obyflow ask "why did checkout fail today?"
@@ -64,6 +65,13 @@ npx obyflow prune --older-than 30d --yes          # delete old events and teleme
 npx obyflow config list                          # show the current config
 npx obyflow mcp --db obyflow.db                  # run an MCP server for your coding agent
 ```
+
+The JSON usage report contains `services`, `totals`, and `truncated` (true when
+`--limit` omitted older matching calls). Service and overall totals include
+`calls`, `inputTokens`, `outputTokens`, `totalTokens`, `costUsd` (unrounded,
+known costs only), and `hasUnknownCost` (true if any counted calls are unpriced).
+Each service row also includes its `service` name. Even an empty report has
+an empty services array and zero totals. The default format is unchanged.
 
 The read commands (`traces`, `logs`, `metrics`, `errors`, `usage`, `export`) accept `--db <path>`, `--service <name>`, and `--since <window>` (e.g. `15m`, `2h`, `1d`); `traces`/`logs`/`metrics`/`errors` also support `--detail` and `--watch [seconds]`. Run `npx obyflow <command> --help` for the full flag list on any command.
 

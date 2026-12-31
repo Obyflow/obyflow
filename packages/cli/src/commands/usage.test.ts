@@ -274,6 +274,74 @@ describe("obyflow usage", () => {
     expect(output).toContain("cost is a partial estimate");
   });
 
+  it("outputs one JSON document with full-precision costs and price completeness", async () => {
+    dir = mkdtempSync(join(tmpdir(), "obyflow-cli-usage-"));
+    const dbPath = join(dir, "test.db");
+    seedLlmCalls(dbPath, [
+      { service: "mixed", model: "gpt-4o-mini", promptTokens: 200, completionTokens: 30 },
+      { service: "mixed", model: "unknown", promptTokens: 200, completionTokens: 30 },
+      { service: "unpriced", model: "unknown", promptTokens: 100, completionTokens: 10 },
+    ]);
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    await buildProgram().parseAsync(["usage", "--db", dbPath, "--format", "json"], { from: "user" });
+
+    expect(log).toHaveBeenCalledTimes(1);
+    const result = JSON.parse(String(log.mock.calls[0]?.[0]));
+    expect(result.truncated).toBe(false);
+    expect(result.services).toEqual([
+      { service: "mixed", calls: 2, inputTokens: 400, outputTokens: 60, totalTokens: 460,
+        costUsd: expect.closeTo(0.000048, 10), hasUnknownCost: true },
+      { service: "unpriced", calls: 1, inputTokens: 100, outputTokens: 10, totalTokens: 110,
+        costUsd: 0, hasUnknownCost: true },
+    ]);
+    expect(result.totals).toEqual({
+      calls: 3, inputTokens: 500, outputTokens: 70, totalTokens: 570,
+      costUsd: expect.closeTo(0.000048, 10), hasUnknownCost: true,
+    });
+  });
+
+  it("reports JSON truncation and uses the same service filter", async () => {
+    dir = mkdtempSync(join(tmpdir(), "obyflow-cli-usage-"));
+    const dbPath = join(dir, "test.db");
+    seedLlmCalls(dbPath, [
+      { service: "other", model: "gpt-4o-mini", promptTokens: 300, completionTokens: 0 },
+      { service: "api", model: "gpt-4o-mini", promptTokens: 100, completionTokens: 0 },
+      { service: "api", model: "gpt-4o-mini", promptTokens: 200, completionTokens: 0 },
+    ]);
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    await buildProgram().parseAsync(
+      ["usage", "--db", dbPath, "--service", "api", "--limit", "1", "--format", "json"], { from: "user" },
+    );
+    expect(log).toHaveBeenCalledTimes(1);
+    const result = JSON.parse(String(log.mock.calls[0]?.[0]));
+    expect(result.truncated).toBe(true);
+    expect(result.services).toHaveLength(1);
+    expect(result.services[0]).toMatchObject({ service: "api", calls: 1, totalTokens: 100, hasUnknownCost: false });
+    expect(result.totals).toMatchObject({ calls: 1, totalTokens: 100 });
+  });
+
+  it("outputs valid JSON with zero totals for an empty database", async () => {
+    dir = mkdtempSync(join(tmpdir(), "obyflow-cli-usage-"));
+    const dbPath = join(dir, "test.db");
+    seedLlmCalls(dbPath, []);
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    await buildProgram().parseAsync(["usage", "--db", dbPath, "--format", "json"], { from: "user" });
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String(log.mock.calls[0]?.[0]))).toEqual({
+      services: [],
+      totals: { calls: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0, hasUnknownCost: false },
+      truncated: false,
+    });
+  });
+
+  it("rejects unsupported formats before opening the database", async () => {
+    dir = mkdtempSync(join(tmpdir(), "obyflow-cli-usage-"));
+    const dbPath = join(dir, "missing.db");
+    await expect(buildProgram().parseAsync(["usage", "--db", dbPath, "--format", "csv"], { from: "user" }))
+      .rejects.toMatchObject({ code: "commander.invalidArgument", message: expect.stringContaining("table or json") });
+    expect(existsSync(dbPath)).toBe(false);
+  });
+
   it("prints a no-results message when there are no llm_call events", async () => {
     dir = mkdtempSync(join(tmpdir(), "obyflow-cli-usage-"));
     const dbPath = join(dir, "test.db");

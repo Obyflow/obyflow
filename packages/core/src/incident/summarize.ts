@@ -1,6 +1,6 @@
 import { SqliteStore } from "../storage/sqlite-store.js";
-import { investigateTrace, InvestigateOptions } from "../investigation/investigate.js";
-import { EvidenceObject, EvidenceItem } from "../evidence/build-evidence.js";
+import { investigateTraceWithIdentity, InvestigateOptions } from "../investigation/investigate.js";
+import { EvidenceObject, EvidenceItem, IncidentIdentity } from "../evidence/build-evidence.js";
 import { AnomalyResult } from "../anomaly/baseline.js";
 import { RetrievalSignal } from "../evidence/retrieval-diagnosis.js";
 import { ChainStepSignal, ChainStepNode } from "../evidence/chain-diagnosis.js";
@@ -10,12 +10,12 @@ import { ChangeEvent } from "../change/what-changed.js";
 import { ConfidenceAssessment, assessConfidence } from "../confidence/confidence.js";
 import { TimeWindow } from "../correlation/join-keys.js";
 import {
-  computeFingerprint,
-  findSimilarIncidents,
+  matchIncidentEvidence,
   buildIncidentSummaryLine,
   recordIncidentFingerprint,
   shouldRecordIncident,
 } from "./memory.js";
+import { DEFAULT_REDACTION_CONFIG } from "../evidence/redact.js";
 
 export interface IncidentSummaryOptions extends InvestigateOptions {
   maxTraces?: number;
@@ -108,6 +108,7 @@ export function summarizeIncident(
   const deploymentIds = new Set<string>();
   const evidenceItems: EvidenceItem[] = [];
   const anomalies: AnomalyResult[] = [];
+  const identity: IncidentIdentity = { anomalies: [], reasons: new Map() };
   const retrievalSignals: RetrievalSignal[] = [];
   const chainStepSignals: ChainStepSignal[] = [];
   const chainStepTree: ChainStepNode[] = [];
@@ -128,7 +129,7 @@ export function summarizeIncident(
   let redactionApplied = false;
 
   for (const traceId of traceIds) {
-    const result = investigateTrace(store, traceId, options);
+    const { result, identity: traceIdentity } = investigateTraceWithIdentity(store, traceId, options);
     for (const s of result.trace.services) services.add(s);
     for (const d of result.trace.deployment_ids) deploymentIds.add(d);
     if (windowStart === null || result.trace.window.start < windowStart) {
@@ -146,6 +147,8 @@ export function summarizeIncident(
     vectorOpCount += result.evidence.summary.vector_op_count;
     evidenceItems.push(...result.evidence.evidence);
     anomalies.push(...result.anomalies);
+    identity.anomalies.push(...traceIdentity.anomalies);
+    for (const [eventId, reason] of traceIdentity.reasons) identity.reasons.set(eventId, reason);
     retrievalSignals.push(...result.evidence.retrieval_diagnosis.signals);
     chainStepSignals.push(...result.evidence.chain_step_diagnosis.signals);
     chainStepTree.push(...result.evidence.chain_step_diagnosis.step_tree);
@@ -219,19 +222,16 @@ export function summarizeIncident(
     },
     what_changed: Array.from(
       new Map(
-        whatChanged.map((c) => [`${c.service}|${c.to_deployment_id}|${c.detected_at}`, c]),
+        whatChanged.map((c) => [`${c.service}|${c.type}|${c.to_deployment_id}|${c.detected_at}`, c]),
       ).values(),
     ).sort((a, b) => b.relevance_score - a.relevance_score),
     similar_historical_incidents: [],
   };
 
   const syntheticTraceId = `incident:${sinceIso}`;
-  const fingerprint = computeFingerprint(evidence);
-  evidence.similar_historical_incidents = findSimilarIncidents(
-    store,
-    fingerprint,
-    syntheticTraceId,
-  );
+  const redaction = options.evidenceOptions?.redactionConfig ?? DEFAULT_REDACTION_CONFIG;
+  const { fingerprint, incidents } = matchIncidentEvidence(store, evidence, identity, syntheticTraceId, redaction);
+  evidence.similar_historical_incidents = incidents;
   if (options.recordIncident !== false && shouldRecordIncident(evidence)) {
     recordIncidentFingerprint(
       store,
