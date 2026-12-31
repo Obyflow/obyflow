@@ -436,6 +436,27 @@ describe("investigateTrace", () => {
       attributes: { name: "queue_depth", value },
     });
 
+    it("keeps a 1 ms change out of incidents even when another request spikes", () => {
+      store = new SqliteStore(":memory:");
+      store.insertMany([
+        ...[-15, -10, -5].map((minute) =>
+          makeEvent({ timestamp: at(minute), duration_ms: 100 }),
+        ),
+        makeEvent({ trace_id: "healthy", timestamp: at(0), duration_ms: 101 }),
+      ]);
+      const latency = (traceId: string) =>
+        investigateTrace(store, traceId).anomalies.find((a) => a.metric === "duration_ms");
+
+      expect(latency("healthy")).toMatchObject({ severity: "none", is_anomalous: false });
+      expect(store.getRecentIncidents()).toHaveLength(0);
+
+      store.insert(makeEvent({ trace_id: "slow", timestamp: at(0), duration_ms: 9000 }));
+      expect(latency("healthy")?.is_anomalous).toBe(true);
+      expect(store.getRecentIncidents()).toHaveLength(0);
+      expect(latency("slow")?.severity).toBe("high");
+      expect(store.getRecentIncidents().map((i) => i.trace_id)).toEqual(["slow"]);
+    });
+
     it.each<{ metric: string; normal: Partial<Event>[]; healthy: Partial<Event>; bad: Partial<Event> }>([
       {
         metric: "error_rate",
