@@ -186,8 +186,8 @@ def test_anthropic_stream(handle):
 
 def test_gemini_sync_and_async_stream(handle):
     def stream(**_):
-        yield NS(candidates=[NS(content=NS(parts=[NS(text="private")]))], usage_metadata=NS(prompt_token_count=9))
-        yield NS(candidates=[NS(finish_reason="STOP")], usage_metadata=NS(candidates_token_count=4))
+        yield NS(candidates=[NS(content=NS(parts=[NS(text="private")]))], usage_metadata=NS(prompt_token_count=9, thoughts_token_count=100, candidates_token_count=1))
+        yield NS(candidates=[NS(finish_reason="STOP")], usage_metadata=NS(candidates_token_count=4, thoughts_token_count=None))
     async def async_stream(**_):
         yield NS(candidates=[NS(content=NS(parts=[NS(text="private")]))], usage_metadata=NS(prompt_token_count=7))
     async def generate(**_):
@@ -206,7 +206,7 @@ def test_gemini_sync_and_async_stream(handle):
     rows = events(handle)
     assert len(rows) == 3
     assert rows[0].attributes["prompt_tokens"] == 9
-    assert rows[0].attributes["completion_tokens"] == 4
+    assert rows[0].attributes["completion_tokens"] == 104
     assert rows[0].attributes["time_to_first_token_ms"] is not None
     assert rows[1].attributes["completion_tokens"] == 2
     assert rows[2].attributes["status"] == "aborted"
@@ -496,6 +496,8 @@ def test_real_openai_native_stream_and_parse_helpers(handle):
                 dict(base, choices=[{"index": 0, "delta": {}, "finish_reason": "stop"}]),
                 dict(base, choices=[], usage={"prompt_tokens": 1200, "completion_tokens": 300, "total_tokens": 1500}),
             ]
+            if json.loads(request.content)["model"] == "limited":
+                chunks[1]["choices"][0]["finish_reason"] = "length"
             return httpx2.Response(200, text="".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks)
                                    + "data: [DONE]\n\n", headers={"content-type": "text/event-stream"})
         return httpx2.Response(200, json={
@@ -524,10 +526,27 @@ def test_real_openai_native_stream_and_parse_helpers(handle):
                 assert (await sdk.chat.completions.parse(**params)).choices[0].message.content == "hi"
                 async with sdk.chat.completions.stream(**params) as stream:
                     assert (await stream.get_final_completion()).choices[0].message.content == "hi"
+                async with sdk.chat.completions.stream(**params) as stream:
+                    await stream.__anext__()
+                    iterator = stream._raw_stream._target._iterator
+                assert iterator.ag_frame is None
+                with pytest.raises(openai.LengthFinishReasonError):
+                    async with sdk.chat.completions.stream(
+                        **{**params, "model": "limited"}, response_format=Answer
+                    ) as stream:
+                        await stream.get_final_completion()
+
+    from pydantic import BaseModel
+
+    class Answer(BaseModel):
+        value: str
+
     asyncio.run(run())
     attrs = [event.attributes for event in events(handle)]
-    assert [attr["status"] for attr in attrs] == ["success", "success", "aborted", "success", "success"]
-    for attr in attrs[:2] + attrs[3:]:
+    assert [attr["status"] for attr in attrs] == [
+        "success", "success", "aborted", "success", "success", "aborted", "error",
+    ]
+    for attr in attrs[:2] + attrs[3:5]:
         assert attr["prompt_tokens"] == 1200
         assert attr["completion_tokens"] == 300
 
@@ -675,3 +694,218 @@ def test_invalid_gemini_response_role_discards_candidate(handle):
     with with_trace_context(TraceContext("trace", "request")):
         list(sdk.models.generate_content_stream())
     assert events(handle)[0].attributes["response_text"] == "valid answer"
+
+def test_gemini_parts_preserve_secret_boundaries(handle):
+    client = handle.instrument.gemini(NS(models=NS(generate_content=lambda **_: NS())), capture_content=True)
+    with with_trace_context(TraceContext("trace", "request")):
+        for parts in (["Headers", "Bearer syntheticcanary"], ["Order 7", "4242424242424242"]):
+            client.models.generate_content(model="gemini", contents=parts)
+    assert [e.attributes["prompt_text"] for e in events(handle)] == ["[REDACTED]"] * 2
+
+
+def test_joined_gemini_stream_credentials(handle):
+    def stream(**_):
+        for text in ["Headers", "Bear", "er syntheticcanary", " Order 7", "42424242", "42424242"]:
+            yield NS(candidates=[NS(index=0, content=NS(role="model", parts=[NS(text=text)]))])
+
+    client = handle.instrument.gemini(NS(models=NS(generate_content_stream=stream)), capture_content=True)
+    with with_trace_context(TraceContext("trace", "request")):
+        list(client.models.generate_content_stream(model="gemini"))
+    assert events(handle)[0].attributes["response_text"] == "Headers[REDACTED] Order [REDACTED]"
+
+
+@pytest.mark.parametrize("body_error", [ValueError, asyncio.CancelledError, None])
+def test_async_helper_close_error_precedence(handle, body_error):
+    openai = pytest.importorskip("openai")
+    http = pytest.importorskip("httpx2")
+
+    closed = []
+
+    async def fail_close():
+        closed.append(True)
+        raise OSError("cleanup")
+
+    async def run():
+        transport = http.MockTransport(lambda _: http.Response(
+            200, text="data: [DONE]\n\n", headers={"content-type": "text/event-stream"}))
+        async with openai.AsyncOpenAI(api_key="test", http_client=http.AsyncClient(transport=transport)) as native:
+            sdk = handle.instrument.openai(native)
+            with pytest.raises(body_error or OSError, match="body" if body_error else "cleanup"):
+                async with sdk.chat.completions.stream(model="gpt-test", messages=[]) as stream:
+                    stream._raw_stream._target.close = fail_close
+                    if body_error:
+                        raise body_error("body")
+
+    with with_trace_context(TraceContext("trace", "request")):
+        asyncio.run(run())
+    assert len(events(handle)) == 1
+    assert closed == [True]
+
+
+def test_gemini_capture_at_every_boundary(handle):
+    def stream(contents, **_):
+        for text in contents:
+            yield NS(candidates=[NS(index=0, content=NS(role="model", parts=[NS(text=text)]))])
+
+    sdk = handle.instrument.gemini(NS(models=NS(generate_content_stream=stream)), capture_content=True)
+    expected = []
+    with with_trace_context(TraceContext("trace", "request")):
+        for text, masked in [
+            ("1password=CANARY", "1password=[REDACTED]"),
+            ("1000000074111 1111 1111 1111", "[REDACTED]"),
+            ('{"password":\n "CANARY"}', '{"password":\n "[REDACTED]"}'),
+        ]:
+            for split in range(1, len(text)):
+                list(sdk.models.generate_content_stream(model="gemini", contents=[text[:split], text[split:]]))
+                expected.append(masked)
+        parts = ["unsent draft"]
+        pending = sdk.models.generate_content_stream(model="gemini", contents=parts)
+        parts[:] = ["before", "[REDACTED]", "after"]
+        list(pending)
+        expected.append("before[REDACTED]after")
+    rows = events(handle)
+    assert [e.attributes["response_text"] for e in rows] == expected
+    assert rows[-1].attributes["prompt_text"] == expected[-1]
+    assert all("CANARY" not in str(e.attributes) for e in rows)
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_validation_after_drain(handle, use_async, monkeypatch):
+    clock = NS(now=10.0)
+    monkeypatch.setattr("obyflow.instrumentation.openai_chat.time", NS(monotonic=lambda: clock.now))
+    openai = pytest.importorskip("openai")
+    http = pytest.importorskip("httpx2")
+    pydantic = pytest.importorskip("pydantic")
+
+    class Answer(pydantic.BaseModel):
+        value: str
+
+    chunk = {"id": "c1", "object": "chat.completion.chunk", "created": 0, "model": "test",
+             "choices": [{"index": 0, "delta": {"role": "assistant", "content": "{}"}}]}
+    transport = http.MockTransport(lambda _: http.Response(
+        200, text=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n", headers={"content-type": "text/event-stream"}))
+
+    def manager(native):
+        return handle.instrument.openai(native).chat.completions.stream(
+            model="test", messages=[], response_format=Answer)
+
+    async def run():
+        async with (
+            openai.AsyncOpenAI(api_key="test", http_client=http.AsyncClient(transport=transport)) as native,
+            manager(native) as stream,
+        ):
+            _ = [event async for event in stream]
+            clock.now += 20
+            await stream.get_final_completion()
+
+    with with_trace_context(TraceContext("trace", "request")), pytest.raises(pydantic.ValidationError):
+        if use_async:
+            asyncio.run(run())
+        else:
+            with (
+                openai.OpenAI(api_key="test", http_client=http.Client(transport=transport)) as native,
+                manager(native) as stream,
+            ):
+                list(stream)
+                clock.now += 20
+                stream.get_final_completion()
+    assert [e.attributes["status"] for e in events(handle)] == ["error"]
+    assert events(handle)[0].duration_ms == 0
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_raw_sse_observed_while_streaming(handle, failed):
+    openai = pytest.importorskip("openai")
+    httpx2 = pytest.importorskip("httpx2")
+    first = 'data: {"choices":[{"delta":{"content":"hello"}}]}\n\n'
+    last = ('data: {"error":{"message":"failed","type":"server_error"}}\n\n'
+            if failed else 'data: {"usage":{"prompt_tokens":12,"completion_tokens":3}}\n\n')
+    transport = httpx2.MockTransport(lambda _: httpx2.Response(
+        200, text=first + last + 'data: [DONE]\n\n',
+        headers={"content-type": "text/event-stream"},
+    ))
+    with openai.OpenAI(api_key="test", http_client=httpx2.Client(transport=transport)) as client:
+        wrapped = handle.instrument.openai(client)
+        with (
+            with_trace_context(TraceContext("trace", "request")),
+            wrapped.chat.completions.with_streaming_response.create(
+                model="gpt-test", messages=[], stream=True
+            ) as response,
+        ):
+            lines = response.iter_lines()
+            next(lines)
+            next(lines)
+            assert response.call.first_token is not None
+            list(lines)
+    row = events(handle)[0]
+    assert row.attributes["status"] == ("error" if failed else "success")
+    assert row.attributes["time_to_first_token_ms"] is not None
+    if not failed:
+        assert row.attributes["prompt_tokens"] == 12
+        assert row.attributes["completion_tokens"] == 3
+
+
+def test_async_raw_sse_error(handle):
+    openai = pytest.importorskip("openai")
+    httpx2 = pytest.importorskip("httpx2")
+    transport = httpx2.MockTransport(lambda _: httpx2.Response(
+        200, text='data: {"error":{"message":"failed"}}\n\n',
+        headers={"content-type": "text/event-stream"},
+    ))
+
+    async def run():
+        async with openai.AsyncOpenAI(
+            api_key="test", http_client=httpx2.AsyncClient(transport=transport)
+        ) as client:
+            wrapped = handle.instrument.openai(client)
+            with with_trace_context(TraceContext("trace", "request")):
+                async with wrapped.chat.completions.with_streaming_response.create(
+                    model="gpt-test", messages=[], stream=True
+                ) as response:
+                    assert [line async for line in response.iter_lines()]
+
+    asyncio.run(run())
+    assert events(handle)[0].attributes["status"] == "error"
+
+
+@pytest.mark.parametrize("failed", [False, True])
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_buffered_raw_sse_status(handle, failed, asynchronous):
+    openai = pytest.importorskip("openai")
+    httpx2 = pytest.importorskip("httpx2")
+    body = ('data: {"error":{"message":"failed"}}\n\n' if failed else
+            'data: {"choices":[{"delta":{"content":"hello"}}]}\n\n'
+            'data: {"usage":{"prompt_tokens":12,"completion_tokens":3}}\n\n')
+    transport = httpx2.MockTransport(lambda _: httpx2.Response(
+        200, text=body, headers={"content-type": "text/event-stream"},
+    ))
+
+    async def run_async():
+        async with openai.AsyncOpenAI(
+            api_key="test", http_client=httpx2.AsyncClient(transport=transport)
+        ) as client:
+            wrapped = handle.instrument.openai(client)
+            with with_trace_context(TraceContext("trace", "request")):
+                async with wrapped.chat.completions.with_streaming_response.create(
+                    model="gpt-test", messages=[], stream=True
+                ) as response:
+                    assert await response.read() == body.encode()
+
+    if asynchronous:
+        asyncio.run(run_async())
+    else:
+        with openai.OpenAI(api_key="test", http_client=httpx2.Client(transport=transport)) as client:
+            wrapped = handle.instrument.openai(client)
+            with (
+                with_trace_context(TraceContext("trace", "request")),
+                wrapped.chat.completions.with_streaming_response.create(
+                    model="gpt-test", messages=[], stream=True
+                ) as response,
+            ):
+                assert response.read() == body.encode()
+    row = events(handle)[0]
+    assert row.attributes["status"] == ("error" if failed else "success")
+    assert row.attributes["time_to_first_token_ms"] is None
+    if not failed:
+        assert row.attributes["prompt_tokens"] == 12
+        assert row.attributes["completion_tokens"] == 3

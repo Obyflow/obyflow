@@ -46,22 +46,39 @@ function geminiPart(value: unknown): string {
   return text(field(value, "text"));
 }
 
-function geminiContent(value: unknown): string {
+function geminiParts(parts: unknown[]): string | null {
+  const texts = parts.map(geminiPart).filter(Boolean);
+  // Concatenation can hide a standalone credential at a part boundary.
+  if (texts.length > 1 && texts.some(part =>
+    redactAttributes({ prompt_text: part }, DEFAULT_REDACTION_CONFIG).prompt_text !== part)) return null;
+  return texts.join("");
+}
+
+function geminiContent(value: unknown): string | null {
   if (typeof value === "string") return value;
-  if (Array.isArray(value)) return value.map(geminiPart).join("");
+  if (Array.isArray(value)) return geminiParts(value);
   const role = field(value, "role");
   if (role !== undefined && !["user", "model"].includes(role)) return "";
   const parts = field(value, "parts");
-  return Array.isArray(parts) ? parts.map(geminiPart).join("") : geminiPart(value);
+  return Array.isArray(parts) ? geminiParts(parts) : geminiPart(value);
 }
 
 function promptText(provider: Provider, payload: unknown): string {
   if (provider === "gemini") {
     const contents = field(payload, "contents");
     if (Array.isArray(contents) && contents.some(item => Array.isArray(field(item, "parts")))) {
-      return contents.map(geminiContent).filter(Boolean).join("\n");
+      const turns: string[] = [];
+      let previousModel = false;
+      for (const item of contents) {
+        const model = field(item, "role") === "model";
+        const text = geminiContent(item) ?? "[REDACTED]";
+        if (model && previousModel && turns.length) turns[turns.length - 1] += text;
+        else turns.push(text);
+        previousModel = model;
+      }
+      return turns.filter(Boolean).join("\n");
     }
-    return geminiContent(contents);
+    return geminiContent(contents) ?? "[REDACTED]";
   }
   const messages = field(payload, "messages");
   if (!Array.isArray(messages)) return "";
@@ -94,6 +111,22 @@ function instrumentMethod(
     const parent = getActiveSpanId();
     let model = field(args[0], "model") || "unknown";
     let usage: unknown;
+    const parts = new Map<string, number>();
+    function updateParts(source: unknown, keys: string[]) {
+      for (const key of keys) {
+        const value = field(source, key);
+        if (typeof value === "number") parts.set(key, value);
+      }
+    }
+    function inputTokens() {
+      if (provider === "anthropic") return totalParts();
+      const prompt = field(usage, "prompt_tokens");
+      const tools = field(usage, "toolInput");
+      return provider === "gemini" && tools != null ? (prompt ?? 0) + tools : prompt ?? null;
+    }
+    function totalParts() {
+      return parts.size ? [...parts.values()].reduce((sum, value) => sum + value, 0) : null;
+    }
     let reason: string | null = null;
     let firstToken: number | null = null;
     let done = false;
@@ -181,7 +214,9 @@ function instrumentMethod(
           const content = field(candidate, "content");
           const role = field(content, "role");
           if (role !== undefined && role !== "model") exclude(index);
-          append(index, geminiContent(content));
+          const part = geminiContent(content);
+          if (part === null) exclude(index);
+          else append(index, part);
         });
       } else {
         const type = field(result, "type");
@@ -219,12 +254,15 @@ function instrumentMethod(
       model = field(result, "model") || field(message, "model") || field(result, "modelVersion") || model;
       const nextUsage = field(result, "usage") ?? field(message, "usage");
       const geminiUsage = field(result, "usageMetadata");
+      if (provider === "anthropic") updateParts(nextUsage, ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"]);
+      if (provider === "gemini") updateParts(geminiUsage, ["candidatesTokenCount", "thoughtsTokenCount"]);
       if (nextUsage) usage = {
         ...(usage as object), ...nextUsage,
         prompt_tokens: field(nextUsage, "prompt_tokens") ?? field(nextUsage, "input_tokens") ?? field(usage, "prompt_tokens"),
         completion_tokens: field(nextUsage, "completion_tokens") ?? field(nextUsage, "output_tokens") ?? field(usage, "completion_tokens"),
       };
       if (geminiUsage) usage = {
+        toolInput: field(geminiUsage, "toolUsePromptTokenCount") ?? field(usage, "toolInput"),
         prompt_tokens: field(geminiUsage, "promptTokenCount") ?? field(usage, "prompt_tokens"),
         completion_tokens: field(geminiUsage, "candidatesTokenCount") ?? field(usage, "completion_tokens"),
       };
@@ -277,7 +315,7 @@ function instrumentMethod(
           if (prompt && prompt.length <= MAX_CAPTURE) {
             Object.assign(captured, redactAttributes({ prompt_text: prompt }, redaction));
           }
-          if (responseLength > 0 && !responseOverflow) {
+          if (status === "success" && responseLength > 0 && !responseOverflow) {
             // Redact each independent completion before joining; interleaved
             // choices can otherwise break a sensitive token's continuity.
             captured.response_text = [...responses.entries()].sort(([a], [b]) => a - b)
@@ -292,8 +330,8 @@ function instrumentMethod(
           timestamp: new Date().toISOString(), duration_ms: elapsed,
           severity: status === "error" ? "error" : null,
           attributes: {
-            provider, model, prompt_tokens: field(usage, "prompt_tokens") ?? null,
-            completion_tokens: field(usage, "completion_tokens") ?? null,
+            provider, model, prompt_tokens: inputTokens(),
+            completion_tokens: provider === "gemini" ? totalParts() : field(usage, "completion_tokens") ?? null,
             latency_ms: elapsed, stop_reason: reason, status, time_to_first_token_ms: firstToken,
             ...captured,
           },
@@ -413,8 +451,70 @@ function instrumentMethod(
               try {
                 const raw = await target.asResponse();
                 if (!resolved && !done) {
-                  if (streaming || raw.bodyUsed) {
-                    finish("success");
+                  if (streaming && raw.body && !raw.bodyUsed) {
+                    const reader = raw.body.getReader();
+                    const decoder = new TextDecoder();
+                    let pending = "";
+                    let dataLines: string[] = [];
+                    let telemetryError = false;
+                    streamSignal = requestSignal;
+                    if (streamSignal?.aborted) onAbort();
+                    else streamSignal?.addEventListener("abort", onAbort, { once: true });
+                    const consume = (line: string) => {
+                      line = line.replace(/\r$/, "");
+                      if (line.startsWith("data:")) {
+                        dataLines.push(line.slice(5).replace(/^ /, ""));
+                        if (dataLines.join("\n").length > 1048576) {
+                          telemetryError = true;
+                          dataLines = [];
+                        }
+                      } else if (!line && dataLines.length) {
+                        const data = dataLines.join("\n");
+                        dataLines = [];
+                        if (data === "[DONE]") return;
+                        try {
+                          const event = JSON.parse(data);
+                          if (event?.error) telemetryError = true;
+                          else observe(event);
+                        } catch { telemetryError = true; }
+                      }
+                    };
+                    const body = new ReadableStream<Uint8Array>({
+                      async pull(controller) {
+                        try {
+                          const chunk = await reader.read();
+                          if (chunk.done) {
+                            pending += decoder.decode();
+                            consume(pending);
+                            consume("");
+                            finish(requestSignal?.aborted ? "aborted" : telemetryError ? "error" : "success");
+                            controller.close();
+                            return;
+                          }
+                          pending += decoder.decode(chunk.value, { stream: true });
+                          if (pending.length > 1048576) { telemetryError = true; pending = ""; dataLines = []; }
+                          const lines = pending.split("\n");
+                          pending = lines.pop() ?? "";
+                          for (const line of lines) consume(line);
+                          controller.enqueue(chunk.value);
+                        } catch (error) {
+                          finish(requestSignal?.aborted || isAbortError(error, requestSignal) ? "aborted" : "error");
+                          controller.error(error);
+                          void reader.cancel().catch(() => {});
+                        }
+                      },
+                      async cancel(reason) {
+                        finish("aborted");
+                        await reader.cancel(reason);
+                      },
+                    });
+                    const observed = new Response(body, { status: raw.status, statusText: raw.statusText, headers: raw.headers });
+                    for (const key of ["url", "redirected", "type"] as const) {
+                      Object.defineProperty(observed, key, { value: raw[key] });
+                    }
+                    return observed;
+                  } else if (streaming || raw.bodyUsed) {
+                    finish("aborted");
                   } else {
                     // Read only a clone, keeping raw headers and body available to the caller.
                     void raw.clone().json().then((body: unknown) => {
@@ -498,7 +598,7 @@ export function instrumentOpenAI<T extends Resource>(client: T, options: Options
 
 export function instrumentAnthropic<T extends { messages: object }>(client: T, options: Options, capture: ChatCaptureOptions = {}): T {
   if (instrumentedClients.has(client)) return client;
-  const wrapped = replaceResource(client, "messages", wrapMethods(client.messages, ["create"], options, "anthropic", capture));
+  const wrapped = replaceResource(client, "messages", wrapMethods(client.messages, ["create", "parse"], options, "anthropic", capture));
   const proxy = new Proxy(wrapped, {
     get(target, prop, receiver) {
       if (prop === "withOptions" && typeof Reflect.get(client, prop, client) === "function") {
@@ -513,7 +613,58 @@ export function instrumentAnthropic<T extends { messages: object }>(client: T, o
 
 export function instrumentGemini<T extends { models: object }>(client: T, options: Options, capture: ChatCaptureOptions = {}): T {
   if (instrumentedClients.has(client)) return client;
-  const wrapped = replaceResource(client, "models", wrapMethods(client.models, ["generateContent", "generateContentStream"], options, "gemini", capture));
+  const models = wrapMethods(client.models, ["generateContent", "generateContentStream"], options, "gemini", capture);
+  let wrapped = replaceResource(client, "models", models);
+  const chats = field(client, "chats");
+  if (typeof chats?.create === "function") {
+    const create = (...args: unknown[]) => {
+      const session = chats.create(...args);
+      // Google stores its own models reference on each new chat.
+      if (session && session.modelsModule === client.models) {
+        Reflect.set(session, "modelsModule", models);
+        // Returning an unstarted chat generator skips Google's inner iteration.
+        const process = session.processStreamResponse;
+        if (typeof process === "function") {
+          Reflect.set(session, "processStreamResponse", (inner: AsyncGenerator, ...rest: unknown[]) => {
+            const outer: AsyncGenerator = process.call(session, inner, ...rest);
+            let started = false;
+            const next = outer.next.bind(outer);
+            const close = outer.return.bind(outer);
+            outer.next = (...values) => {
+              started = true;
+              return next(...values);
+            };
+            outer.return = async value => {
+              const unopened = !started;
+              started = true;
+              const result = close(value);
+              if (unopened) await inner.return(undefined);
+              return result;
+            };
+            const fail = outer.throw.bind(outer);
+            outer.throw = error => {
+              const unopened = !started;
+              started = true;
+              const result = fail(error);
+              if (unopened) return result.catch(async reason => {
+                try {
+                  // Consumer termination matches the SDK’s post-pull return path.
+                  await inner.return(undefined);
+                } catch {
+                  // Preserve the native generator's rejection.
+                }
+                throw reason;
+              });
+              return result;
+            };
+            return outer;
+          });
+        }
+      }
+      return session;
+    };
+    wrapped = replaceResource(wrapped, "chats", replaceResource(chats, "create", create));
+  }
   instrumentedClients.add(wrapped);
   return wrapped;
 }

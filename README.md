@@ -195,8 +195,8 @@ so use it only when the OpenAI client is wrapped. The Node wrapper also supports
 `parse()`, `stream()`, `runTools()`, `withOptions()` and `withResponse()`.
 `asResponse()` returns the raw response without consuming its body. For raw
 non-streaming JSON responses, usage is read from a clone asynchronously. Raw
-streaming responses record HTTP completion with unavailable token usage and TTFT;
-use the SDK stream interface for stream lifecycle and token telemetry.
+streaming responses are observed through a pass-through stream for usage and TTFT.
+Cancelling the raw response body cancels the underlying reader and records an abort.
 
 ### Anthropic and Gemini
 
@@ -209,6 +209,11 @@ const gemini = obyflow.instrument.gemini(new GoogleGenAI({ apiKey: process.env.G
 // Use claude.messages.create(...) or gemini.models.generateContent(...).
 // Streaming uses messages.create({ ..., stream: true }) or models.generateContentStream(...).
 ```
+
+Gemini chat sessions created with `gemini.chats.create()` also record
+`sendMessage()` and `sendMessageStream()`. Anthropic input totals include cache
+reads and writes. Gemini input includes tool results and output includes thinking tokens. Embedded card
+and SSN scanning applies to captured `prompt_text` and `response_text` only.
 
 Consume streams fully or stop iteration to record completion or abortion. Usage and time to first token are recorded for streams when available (TTFT is
 null for non-streaming calls). These wrappers exclude prompt and response text

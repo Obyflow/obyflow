@@ -89,9 +89,15 @@ gemini = handle.instrument.gemini(genai.Client())
 # Streaming uses messages.create(..., stream=True) or models.generate_content_stream(...).
 ```
 
-For Anthropic, use the direct `messages.create()` API for streaming; the native
-Anthropic stream manager is not instrumented in Python. The Gemini asynchronous
-client is available through `gemini.aio`. Fully consume or
+Anthropic supports both `messages.create(stream=True, ...)` and the native
+`messages.stream()` context manager, including `text_stream` and
+`get_final_message()`. Gemini chat sessions created with `gemini.chats.create()`
+or `gemini.aio.chats.create()` record `send_message()` and `send_message_stream()`.
+Anthropic input totals include cache reads and writes. Gemini input includes tool results and output totals
+include thinking tokens. Embedded card and SSN scanning applies to captured
+`prompt_text` and `response_text` only.
+
+Fully consume or
 explicitly close streams to record their outcome. Usage and time to first token are
 recorded when supplied by the provider (TTFT is null for non-streaming calls). Prompt
 and response text are excluded by default. To avoid duplicate LangChain events for

@@ -73,8 +73,8 @@ describe("Anthropic and Gemini instrumentation", () => {
     const { instrumentGemini } = await import("./openai-chat.js");
     const store = new SqliteStore(":memory:");
     async function* stream() {
-      yield { candidates: [{ content: { parts: [{ text: "private" }] } }], usageMetadata: { promptTokenCount: 9 } };
-      yield { candidates: [{ finishReason: "STOP" }], usageMetadata: { candidatesTokenCount: 4 } };
+      yield { candidates: [{ content: { parts: [{ text: "private" }] } }], usageMetadata: { promptTokenCount: 9, thoughtsTokenCount: 100, candidatesTokenCount: 1 } };
+      yield { candidates: [{ finishReason: "STOP" }], usageMetadata: { candidatesTokenCount: 4, thoughtsTokenCount: null } };
     }
     const client = instrumentGemini({ models: {
       generateContent: async () => ({ modelVersion: "gemini-test", usageMetadata: { promptTokenCount: 3, candidatesTokenCount: 2 } }),
@@ -87,7 +87,7 @@ describe("Anthropic and Gemini instrumentation", () => {
     const rows = store.getByTraceId("trace");
     expect(rows).toHaveLength(2);
     expect(JSON.parse(rows[0].attributes)).toMatchObject({ provider: "gemini", prompt_tokens: 3, completion_tokens: 2 });
-    expect(JSON.parse(rows[1].attributes)).toMatchObject({ provider: "gemini", prompt_tokens: 9, completion_tokens: 4, stop_reason: "STOP" });
+    expect(JSON.parse(rows[1].attributes)).toMatchObject({ provider: "gemini", prompt_tokens: 9, completion_tokens: 104, stop_reason: "STOP" });
     store.close();
   });
 });
