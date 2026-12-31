@@ -35,6 +35,8 @@ export interface VectorOpDetails {
   result_count?: number | null;
   similarity_scores?: number[] | null;
   latency_ms?: number | null;
+  severity?: "debug" | "info" | "warn" | "error" | "critical" | null;
+  error_message?: string | null;
 }
 
 export interface EmbeddingDetails {

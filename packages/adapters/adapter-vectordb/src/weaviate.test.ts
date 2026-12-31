@@ -105,7 +105,11 @@ describe("instrumentWeaviateClient", () => {
     }));
   });
 
-  it.each(["query", "upsert", "delete"] as const)("propagates %s errors without emitting a success event", async (method) => {
+  it.each([
+    ["query", "query"],
+    ["upsert", "upsert"],
+    ["delete", "delete"],
+  ] as const)("propagates %s errors and emits an error event", async (method, operation) => {
     const emit = vi.fn();
     const error = new Error("unavailable");
     const methods = { query: vi.fn(), upsert: vi.fn(), delete: vi.fn() };
@@ -114,7 +118,16 @@ describe("instrumentWeaviateClient", () => {
 
     await expect(client[method]({ className: "Docs" })).rejects.toBe(error);
     expect(original).toHaveBeenCalledOnce();
-    expect(emit).not.toHaveBeenCalled();
+    expect(emit).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      type: "vector_op",
+      severity: "error",
+      attributes: expect.objectContaining({
+        operation,
+        db_provider: "weaviate",
+        collection: "Docs",
+        error_message: "unavailable",
+      }),
+    }));
   });
 
   it("converts distance-only results to higher-is-better similarity scores for retrieval diagnosis", async () => {

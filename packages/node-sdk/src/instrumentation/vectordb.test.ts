@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
 import { SqliteStore, rowToEvent } from "@obyflow/core";
-import { instrumentMilvus, instrumentPinecone, instrumentOpenAIEmbeddings } from "./vectordb.js";
+import { instrumentMilvus, instrumentPinecone, instrumentQdrant, instrumentOpenAIEmbeddings } from "./vectordb.js";
 import { runWithTraceContext } from "../context.js";
 
 describe("node-sdk vectordb instrumentation", () => {
@@ -119,5 +119,73 @@ describe("node-sdk vectordb instrumentation", () => {
     expect(failures).toHaveLength(1);
     expect(failures[0].operation).toBe("vectordb.insert");
     expect(failures[0].reason).toBe("disk full");
+  });
+
+  it("stores a vector_op event with error severity when a qdrant search fails", async () => {
+    const store = new SqliteStore(":memory:");
+    const boom = new Error("connection refused");
+    const client = {
+      search: vi.fn().mockRejectedValue(boom),
+    };
+
+    instrumentQdrant(client, { service: "svc", store });
+
+    await runWithTraceContext({ traceId: "trace-err", requestId: "req-err" }, async () => {
+      await expect(client.search("docs", { vector: [1], limit: 1 })).rejects.toBe(boom);
+    });
+
+    const rows = store.getByTraceId("trace-err");
+    expect(rows).toHaveLength(1);
+    expect(rows[0].type).toBe("vector_op");
+    expect(rows[0].severity).toBe("error");
+    const attrs = JSON.parse(rows[0].attributes);
+    expect(attrs.db_provider).toBe("qdrant");
+    expect(attrs.operation).toBe("query");
+    expect(attrs.collection).toBe("docs");
+    expect(attrs.error_message).toBe("connection refused");
+  });
+
+  it.each([
+    ["a zero limit", { limit: 0 }],
+    ["a negative limit", { limit: -1 }],
+    ["a limit that is a string", { limit: "5" }],
+    ["an array filter", { limit: 5, filter: [{ key: "lang" }] }],
+  ])("stores a failed search with %s and drops only the invalid field", async (_name, params) => {
+    const store = new SqliteStore(":memory:");
+    const boom = new Error("bad request");
+    const client = { search: vi.fn().mockRejectedValue(boom) };
+
+    instrumentQdrant(client, { service: "svc", store });
+
+    await runWithTraceContext({ traceId: "trace-bad", requestId: "req-bad" }, async () => {
+      await expect(client.search("docs", { vector: [1], ...params })).rejects.toBe(boom);
+    });
+
+    expect(store.getTelemetryFailures()).toEqual([]);
+    const rows = store.getByTraceId("trace-bad");
+    expect(rows).toHaveLength(1);
+    expect(rows[0].severity).toBe("error");
+    const attrs = JSON.parse(rows[0].attributes);
+    expect(attrs.collection).toBe("docs");
+    expect(attrs.top_k).toBe(params.limit === 5 ? 5 : null);
+    expect(attrs.filter).toBeNull();
+    expect(attrs.error_message).toBe("bad request");
+  });
+
+  it("keeps a valid filter when the limit of a failed search is invalid", async () => {
+    const store = new SqliteStore(":memory:");
+    const boom = new Error("bad request");
+    const client = { search: vi.fn().mockRejectedValue(boom) };
+    const filter = { must: [{ key: "lang", match: { value: "en" } }] };
+
+    instrumentQdrant(client, { service: "svc", store });
+
+    await runWithTraceContext({ traceId: "trace-keep", requestId: "req-keep" }, async () => {
+      await expect(client.search("docs", { vector: [1], limit: 0, filter })).rejects.toBe(boom);
+    });
+
+    const attrs = JSON.parse(store.getByTraceId("trace-keep")[0].attributes);
+    expect(attrs.top_k).toBeNull();
+    expect(attrs.filter).toEqual(filter);
   });
 });
