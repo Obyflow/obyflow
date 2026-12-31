@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { resolve } from "node:path";
 import { SqliteStore, rowToEvent } from "@obyflow/core";
 import { validateEvent } from "@obyflow/core";
 import type { Event, EventType } from "@obyflow/core";
@@ -90,9 +91,12 @@ function openStore(options: ObyflowStartOptions, redaction: RedactionConfig): Sq
       redaction,
     });
   }
-  // No other connection can open, or lock, an in-memory database.
-  if (dbPath === ":memory:") return new SqliteStore(dbPath, redaction);
-  return new LocalStore(dbPath, options.service, redaction);
+  // SQLite ignores spaces around the path, and an empty path means a private temporary database.
+  // The worker thread could not open the same temporary or in-memory database.
+  const path = dbPath.trim();
+  if (path === "" || path === ":memory:") return new SqliteStore(path, redaction);
+  // The worker opens the file later, when the working directory may have changed.
+  return new LocalStore(resolve(path), options.service, redaction);
 }
 
 export function start(options: ObyflowStartOptions): ObyflowHandle {

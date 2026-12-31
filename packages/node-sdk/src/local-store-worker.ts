@@ -22,5 +22,6 @@ parentPort?.on("message", (message: WriteRequest | "close") => {
     return;
   }
   store?.close();
-  parentPort?.close();
+  // Ends only this thread, even if something else in it, such as a preloaded module, is still active.
+  process.exit();
 });

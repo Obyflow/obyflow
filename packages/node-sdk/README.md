@@ -64,10 +64,12 @@ await obyflow.stop();
 Events are written from a background thread. Await `stop()` before the process exits, also when it is ended by a signal, or the events still in memory are lost:
 
 ```ts
-process.on("SIGTERM", async () => {
-  await obyflow.stop();
-  process.exit(0);
-});
+for (const signal of ["SIGINT", "SIGTERM"]) {
+  process.on(signal, async () => {
+    await obyflow.stop();
+    process.exit(0);
+  });
+}
 ```
 
 If the database stays locked by another process, `stop()` gives up after 5 seconds and prints a warning with the number of lost events.

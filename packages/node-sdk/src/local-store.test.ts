@@ -1,11 +1,11 @@
 import http from "node:http";
-import { mkdtempSync, rmSync, writeSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import type { AddressInfo } from "node:net";
-import type { Worker } from "node:worker_threads";
+import { Worker } from "node:worker_threads";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_REDACTION_CONFIG, SqliteStore, type Event } from "@obyflow/core";
 import { LocalStore, type LocalStoreSettings } from "./local-store.js";
@@ -70,6 +70,7 @@ describe("LocalStore", () => {
     await store?.shutdown();
     store = undefined;
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
     rmSync(dir, { recursive: true, force: true });
   });
 
@@ -329,13 +330,68 @@ describe("LocalStore", () => {
 
   it("keeps saving events if the worker thread cannot start", async () => {
     const s = open();
-    (s as unknown as { startWorker: () => Worker }).startWorker = () => {
+    (s as unknown as { createWorker: () => Worker }).createWorker = () => {
       throw new Error("threads are not allowed");
     };
     s.insert(event("a"));
     await eventually(() => saved().events.length === 1);
     expect(s.getTelemetryFailures()[0].reason).toContain("threads are not allowed");
     expect(warnings).toEqual([expect.stringContaining("threads are not allowed")]);
+  });
+
+  it("stops when a module preloaded with NODE_OPTIONS keeps running", async () => {
+    const preload = join(dir, "preload.cjs");
+    writeFileSync(preload, "setInterval(() => {}, 1000);");
+    vi.stubEnv("NODE_OPTIONS", `--require "${preload.replaceAll("\\", "/")}"`);
+    const s = open();
+    s.insert(event("a"));
+    await eventually(() => saved().events.length === 1);
+    const started = Date.now();
+    await s.shutdown();
+    expect(Date.now() - started).toBeLessThan(900);
+  });
+
+  it("limits how long stop waits for a worker that does not answer", async () => {
+    const s = open({ shutdownTimeoutMs: 100 });
+    (s as unknown as { createWorker: () => Worker }).createWorker = () =>
+      new Worker("setInterval(() => {}, 1000);", { eval: true });
+    await lock();
+    s.insert(event("a"));
+    const started = Date.now();
+    await s.shutdown();
+    expect(Date.now() - started).toBeLessThan(3000);
+    expect(s.droppedEvents).toBe(1);
+    expect(warnings).toContain(`1 event(s) were lost because ${dbPath} could not be written.`);
+  });
+
+  it("keeps using the same file after the working directory changes", async () => {
+    const original = process.cwd();
+    const other = mkdtempSync(join(tmpdir(), "obyflow-other-"));
+    process.chdir(dir);
+    const handle = start({ service: "api", dbPath: "obyflow.db" });
+    try {
+      process.chdir(other);
+      handle.store.insert(event("a"));
+      // Reads the file, because a query on the store would write the event itself.
+      await eventually(() => saved().events.length === 1);
+      expect(handle.getTrace("trace-1").map((e) => e.id)).toEqual(["a"]);
+      expect(existsSync(join(other, "obyflow.db"))).toBe(false);
+    } finally {
+      process.chdir(original);
+      await handle.stop();
+      _resetHttpInstrumentationForTests();
+      rmSync(other, { recursive: true, force: true });
+    }
+  });
+
+  it.each(["", "  ", " :memory: "])("keeps events in a temporary database for the path %j", async (path) => {
+    const handle = start({ service: "api", dbPath: path });
+    handle.store.insert(event("a"));
+    // Long enough for a worker thread to take the event, if there were one.
+    await wait(500);
+    expect(handle.getTrace("trace-1")).toHaveLength(1);
+    await handle.stop();
+    _resetHttpInstrumentationForTests();
   });
 
   it("is used for a database file but not for an in-memory database", async () => {

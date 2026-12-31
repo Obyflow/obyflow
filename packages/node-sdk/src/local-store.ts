@@ -16,6 +16,8 @@ const MAX_RETRY_DELAY_MS = 5000;
 const INLINE_BUSY_TIMEOUT_MS = 50;
 const EXIT_BUSY_TIMEOUT_MS = 1000;
 const WRITER_STOPPED = "WRITER_STOPPED";
+/** How long stop() waits for the worker beyond the lock timeout before it ends the thread. */
+const WORKER_GRACE_MS = 1000;
 
 export interface LocalStoreSettings {
   flushIntervalMs?: number;
@@ -153,9 +155,11 @@ export class LocalStore extends SqliteStore {
     this.flushInline(INLINE_BUSY_TIMEOUT_MS);
     if (this.hasQueued()) {
       // The write in progress is still awaited after this, so that the drop count is exact.
+      let limit: NodeJS.Timeout | undefined;
       const deadline = setTimeout(() => {
         this.outOfTime = true;
         this.wake?.();
+        limit = this.limitWorker();
       }, this.settings.shutdownTimeoutMs);
       this.wake?.();
       const drained = this.drain();
@@ -163,6 +167,7 @@ export class LocalStore extends SqliteStore {
       this.worker?.ref();
       await drained;
       clearTimeout(deadline);
+      clearTimeout(limit);
     }
     const loss = this.release();
     if (loss) {
@@ -175,8 +180,18 @@ export class LocalStore extends SqliteStore {
       worker.ref();
       const exited = new Promise<void>((resolve) => worker.once("exit", () => resolve()));
       worker.postMessage("close");
+      const limit = this.limitWorker();
       await exited;
+      clearTimeout(limit);
     }
+  }
+
+  /** Ends the worker if it does not answer in time, which also ends any wait for its reply. */
+  private limitWorker(): NodeJS.Timeout {
+    return setTimeout(() => {
+      this.workerError = "it did not answer in time";
+      void this.worker?.terminate();
+    }, this.settings.busyTimeoutMs + WORKER_GRACE_MS);
   }
 
   /** Closes the store. Returns a message if events were lost that the database has no record of. */
@@ -324,17 +339,24 @@ export class LocalStore extends SqliteStore {
     });
   }
 
-  private startWorker(): Worker {
+  private createWorker(): Worker {
     // The worker sits next to this file: .js when built, .ts when tests run from source.
     const extension = extname(new URL(import.meta.url).pathname);
-    const worker = new Worker(new URL(`./local-store-worker${extension}`, import.meta.url), {
+    return new Worker(new URL(`./local-store-worker${extension}`, import.meta.url), {
       workerData: {
         dbPath: this.dbPath,
         redaction: this.redactionConfig,
         busyTimeoutMs: this.settings.busyTimeoutMs,
       } satisfies LocalStoreWorkerData,
       execArgv: [],
+      // Modules that the application preloads must not run again here. Yarn Plug'n'Play is the
+      // exception, because without its own preload the worker cannot find its imports.
+      env: process.versions.pnp ? process.env : { ...process.env, NODE_OPTIONS: "" },
     });
+  }
+
+  private startWorker(): Worker {
+    const worker = this.createWorker();
     worker.on("message", (reply: WriteReply) => this.onReply?.(reply));
     worker.on("error", (err) => (this.workerError = String(err)));
     worker.on("exit", () => {
