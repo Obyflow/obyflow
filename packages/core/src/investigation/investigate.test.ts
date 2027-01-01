@@ -175,6 +175,24 @@ describe("investigateTrace", () => {
     );
   });
 
+  it("reports a rollback after a rolling deployment has finished", () => {
+    store = new SqliteStore(":memory:");
+    const versions = ["v1", "v2", "v1", "v2", "v2", "v2", "v2", "v1"];
+    store.insertMany(versions.map((version, index) =>
+      makeEvent({
+        id: `rollback-${index}`,
+        trace_id: `t${index}`,
+        service: "api",
+        deployment_id: version,
+        timestamp: new Date(Date.UTC(2027, 0, 1) + index * 10_000).toISOString(),
+      }),
+    ));
+
+    expect(investigateTrace(store, "t7").evidence.what_changed).toMatchObject([
+      { type: "deployment", from_value: "v2", to_value: "v1" },
+    ]);
+  });
+
   it("detects separate metric series and masks only emitted labels", () => {
     const redaction = { enabled: true, fields: ["username"], applied_at: "evidence" as const };
     store = new SqliteStore(":memory:", redaction);

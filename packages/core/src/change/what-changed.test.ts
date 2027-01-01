@@ -186,6 +186,14 @@ describe("concurrent releases", () => {
     expect(changes(history, onHost(0, "a"))).toEqual([]);
   });
 
+  it("keeps a quiet canary that still appears at its usual interval", () => {
+    const history = [
+      sample(-120, "a"), sample(-90, "b"), sample(-60, "a"),
+      sample(-40, "b"), sample(-30, "b"), sample(-20, "b"), sample(-10, "b"),
+    ];
+    expect(changes(history)).toEqual([]);
+  });
+
   it("keeps rollbacks after a single switch or expired overlap", () => {
     for (const history of [
       [sample(-4, "a"), sample(-3, "a"), sample(-2, "b"), sample(-1, "b")],

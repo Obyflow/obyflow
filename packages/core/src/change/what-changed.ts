@@ -102,6 +102,7 @@ function previousObservation(
   // before the trace. A single A -> B -> A may be a genuine rollback.
   let latest: Observation | null = null;
   let runs = 0;
+  let lastSeen = 0;
   let lastTime = beforeMs;
   for (const { event, time } of history) {
     if (latest && time < beforeMs - RECENT_CHANGE_WINDOW_MS) break;
@@ -115,7 +116,13 @@ function previousObservation(
     const expected = runs % 2 === 0 ? latest.value : current.value;
     if (value !== expected) continue;
     runs++;
-    if (runs === 4) return { event, value };
+    if (runs === 2) lastSeen = time;
+    if (runs === 4) {
+      // Allow one missed appearance at the observed cadence. A longer gap
+      // suggests the overlap ended and the returning value is a rollback.
+      const interval = lastSeen - time;
+      return beforeMs - lastSeen <= 2 * interval ? { event, value } : latest;
+    }
   }
   return latest;
 }
