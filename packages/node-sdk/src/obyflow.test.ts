@@ -1,5 +1,8 @@
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import http from "node:http";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { start } from "./obyflow.js";
 import { _resetHttpInstrumentationForTests } from "./instrumentation/http.js";
 
@@ -151,6 +154,34 @@ describe("obyflow.start() + http auto-instrumentation", () => {
     expect(fetched).toHaveLength(1);
 
     handle.stop();
+  });
+
+  it("keeps configured ingestion redaction when usage pricing is invalid", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "obyflow-sdk-pricing-"));
+    const marker = "synthetic-customer@example.invalid";
+    writeFileSync(join(dir, "obyflow.config.json"), JSON.stringify({
+      project: { name: "test" }, storage: {}, llm: {},
+      redaction: { enabled: true, fields: ["customerEmail"], applied_at: "ingestion" },
+      usage: { pricing: { custom: { inputUsdPerMillionTokens: "1", outputUsdPerMillionTokens: 1 } } },
+    }));
+    const cwd = vi.spyOn(process, "cwd").mockReturnValue(dir);
+    let handle: ReturnType<typeof start> | undefined;
+    try {
+      handle = start({ service: "test", dbPath: join(dir, "test.db") });
+      handle.emit({
+        type: "error", trace_id: "trace-private", request_id: null, service: "test",
+        host: null, container: null, deployment_id: null, duration_ms: null, severity: "error",
+        attributes: { message: "synthetic failure", customerEmail: marker },
+      });
+      const [event] = handle.getTrace("trace-private");
+      expect(event?.attributes.message).toBe("synthetic failure");
+      expect(JSON.stringify(event).includes(marker)).toBe(false);
+      expect(event?.attributes.customerEmail).toBe("[REDACTED]");
+    } finally {
+      await handle?.stop();
+      cwd.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("emit() rejects an invalid event instead of silently storing it", () => {
