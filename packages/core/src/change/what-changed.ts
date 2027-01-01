@@ -98,8 +98,10 @@ function previousObservation(
     }
   }
 
-  // Without instance history, require two interleaved runs of each value
-  // before the trace. A single A -> B -> A may be a genuine rollback.
+  // Read newest first, counting runs of latest, current, latest, current.
+  // A single switch can be a rollback. Treat two pairs as ongoing overlap
+  // only if the gap since the last current run is at most twice the interval
+  // between the two current runs.
   let latest: Observation | null = null;
   let runs = 0;
   let lastSeen = 0;
@@ -118,8 +120,6 @@ function previousObservation(
     runs++;
     if (runs === 2) lastSeen = time;
     if (runs === 4) {
-      // Allow one missed appearance at the observed cadence. A longer gap
-      // suggests the overlap ended and the returning value is a rollback.
       const interval = lastSeen - time;
       return beforeMs - lastSeen <= 2 * interval ? { event, value } : latest;
     }
