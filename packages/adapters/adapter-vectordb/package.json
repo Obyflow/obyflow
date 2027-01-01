@@ -1,6 +1,25 @@
 {
   "name": "@obyflow/adapter-vectordb",
-  "version": "1.3.0",
+  "version": "1.4.0",
+  "description": "Vector database and embedding instrumentation for Obyflow",
+  "keywords": [
+    "obyflow",
+    "observability",
+    "tracing",
+    "debugging",
+    "llm",
+    "llm-observability",
+    "instrumentation",
+    "rag",
+    "vector-database",
+    "pinecone",
+    "qdrant",
+    "weaviate",
+    "chroma",
+    "milvus",
+    "pgvector",
+    "embeddings"
+  ],
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -20,5 +39,14 @@
     "dist",
     "LICENSE",
     "README.md"
-  ]
+  ],
+  "homepage": "https://github.com/Obyflow/obyflow#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Obyflow/obyflow.git",
+    "directory": "packages/adapters/adapter-vectordb"
+  },
+  "bugs": {
+    "url": "https://github.com/Obyflow/obyflow/issues"
+  }
 }

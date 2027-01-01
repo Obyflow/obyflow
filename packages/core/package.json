@@ -1,6 +1,21 @@
 {
   "name": "@obyflow/core",
-  "version": "1.3.0",
+  "version": "1.4.0",
+  "description": "Event model, SQLite storage, correlation and investigation engine for Obyflow",
+  "keywords": [
+    "obyflow",
+    "observability",
+    "tracing",
+    "debugging",
+    "llm",
+    "llm-observability",
+    "root-cause-analysis",
+    "anomaly-detection",
+    "sqlite",
+    "opentelemetry",
+    "otlp",
+    "redaction"
+  ],
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",

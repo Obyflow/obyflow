@@ -2,6 +2,31 @@
 
 All notable changes to the `obyflow` CLI are documented in this file. This project follows [Semantic Versioning](https://semver.org/).
 
+## [1.4.0] - 2027-01-02
+
+This release also covers the `@obyflow/*` packages.
+
+### Added
+- Custom model pricing and JSON output for `obyflow usage`. (#310, #309)
+- Unauthenticated liveness endpoint on the collector. (#281)
+- Tracing of HTTPS servers and Node HTTP helpers. (#287)
+- LangGraph node names are recorded. (#247)
+- Package descriptions and search keywords.
+
+### Changed
+- The Node SDK writes local events from a worker thread, so a locked database no longer stalls the app. (#291)
+- Failed `investigate` and `ask` commands exit nonzero. (#226)
+- `config set` rejects unknown keys, and `config get` of an unknown key exits 1. (#202)
+
+### Fixed
+- Inbound and outbound HTTP recording and trace headers. (#267, #268, #285, #290, #308)
+- Trace investigation, trace ID prefixes, severity, latency and incident handling. (#241, #242, #245, #246, #279, #280, #286)
+- LangChain token counts, provider and trace grouping. (#244, #249, #250)
+- Vector database results, operators and errors. (#300, #301, #302)
+- Cost precision and model prices. (#282, #289)
+- Redaction, read-only MCP access and safer CLI output. (#239, #248, #255, #278, #314)
+- Non-finite values in stored events. (#266)
+
 ## [1.3.0] - 2026-12-28
 
 This release also covers the `@obyflow/*` packages.

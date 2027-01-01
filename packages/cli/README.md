@@ -4,6 +4,8 @@
 
 Obyflow captures structured events locally (SQLite, no external backend required), correlates them into traces, and uses an LLM of your choice to turn raw evidence into a plain-English investigation of what went wrong.
 
+Works with LangChain, LangGraph, Pinecone, Qdrant, Weaviate, Chroma, Milvus and pgvector. Instrument Node.js or Python apps.
+
 ```bash
 npx obyflow init                                # detect the project, write obyflow.config.json
 npx obyflow start                                # initialize local SQLite storage
@@ -49,6 +51,8 @@ npx obyflow config llm --provider anthropic      # pick an LLM provider for inve
 npx obyflow traces                               # list recent traces
 npx obyflow logs                                 # list log events
 npx obyflow metrics                              # list metric events
+npx obyflow latency --since 1h                   # p50, p90 and p95 per service and operation
+npx obyflow receive                              # collect traces and logs from other services
 npx obyflow errors                               # list error/critical severity events
 npx obyflow services                             # list observed services with event/error counts
 npx obyflow usage                                # summarize tokens and estimated cost for all matching calls by service
@@ -130,7 +134,7 @@ Let your coding agent investigate with its own model. No LLM provider, API key o
 }
 ```
 
-It provides `list_errors` and `investigate_trace`. Data returned by these tools is sent to your agent's model. See the [MCP guide](https://github.com/Obyflow/obyflow#use-with-a-coding-agent-mcp) for details.
+It provides `list_errors`, `investigate_trace` and `get_latency`. Data returned by these tools is sent to your agent's model. See the [MCP guide](https://github.com/Obyflow/obyflow#use-with-a-coding-agent-mcp) for details.
 
 ## Instrumenting your app
 

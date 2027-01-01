@@ -2,6 +2,19 @@
 
 All notable changes to `obyflow-python` are documented in this file. This project follows [Semantic Versioning](https://semver.org/).
 
+## [1.4.0] - 2027-01-02
+
+### Added
+- LangGraph node names are recorded. (#247)
+- Package keywords and classifiers.
+
+### Fixed
+- ASGI, WSGI and interrupted request recording. (#265, #287, #307)
+- LangChain token counts, provider, trace grouping and resource attributes. (#243, #244, #249, #250)
+- Vector database results, filters, operators, counts and errors. (#300, #301, #302, #313)
+- SQLite transaction safety and invalid numeric values. (#254, #263, #266)
+- Severity selection, step failure reasons and preview redaction. (#242, #246, #248)
+
 ## [1.3.0] - 2026-12-28
 
 ### Added
