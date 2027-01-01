@@ -168,6 +168,22 @@ handle = start(
 
 With an `endpoint`, events are sent in batches and are not stored locally, so `getTrace` returns nothing. The local database records only export failures. Events can be lost if the collector stays unavailable.
 
+Without an `endpoint`, the Node.js SDK writes to the local file from a background thread, so a locked database does not slow your app down. Events wait in memory until they are written, usually well under a second. This has two limits:
+
+- **Signals:** a process that is ended by a signal such as `SIGTERM`, or `SIGINT` from Ctrl+C, loses the events still in memory, unless you handle the signal and call `stop()` as shown below. `SIGKILL` cannot be handled.
+- **Long locks:** if the database stays locked, up to 10,000 events are kept, then the oldest are dropped. `stop()`, or a process that ends without calling it, waits up to 5 seconds for the lock, then drops what is left and prints a warning with the number of lost events.
+
+```ts
+const obyflow = start({ service: "checkout-api" });
+
+for (const signal of ["SIGINT", "SIGTERM"]) {
+  process.on(signal, async () => {
+    await obyflow.stop();
+    process.exit(0);
+  });
+}
+```
+
 Outbound requests carry the W3C `traceparent` header along with the `x-obyflow-*` headers.
 
 ### Application logs

@@ -33,6 +33,7 @@ export type {
   ResolveTraceIdOptions,
 } from "./storage/sqlite-store.js";
 export type {
+  BufferedRecords,
   EventRow,
   ServiceSummary,
   TelemetryFailureRow,

@@ -43,6 +43,34 @@ describe("SqliteStore", () => {
     expect(rows[0].id).toBe("evt_1");
   });
 
+  it("writes buffered records once, even when a batch is repeated", () => {
+    const failure = { id: "f1", timestamp: new Date().toISOString(), service: null, operation: "op", reason: "boom" };
+    const batch = { events: [makeEvent({ id: "a" }), makeEvent({ id: "b" })], telemetryFailures: [failure] };
+    expect(store.writeBuffered(batch, 10)).toEqual([]);
+    expect(store.writeBuffered(batch, 10)).toEqual([]);
+    expect(store.countAll()).toBe(2);
+    expect(store.getTelemetryFailureCount()).toBe(1);
+  });
+
+  it("reports a different buffered event that reuses an id, and keeps the first one", () => {
+    const first = makeEvent({ id: "a", duration_ms: 1, attributes: { password: "hunter2" } });
+    const second = { ...first, duration_ms: 2 };
+    expect(store.writeBuffered({ events: [first, second], telemetryFailures: [] }, 10)).toEqual([
+      "a different event with id a is already stored",
+    ]);
+    expect(store.getByTraceId("trace_1").map((row) => row.duration_ms)).toEqual([1]);
+    expect(store.writeBuffered({ events: [first], telemetryFailures: [] }, 10)).toEqual([]);
+  });
+
+  it("reports a buffered event that cannot be stored and writes the others", () => {
+    const bad = { ...makeEvent({ id: "bad" }), service: null as unknown as string };
+    const events = [makeEvent({ id: "a" }), bad, makeEvent({ id: "c" })];
+    const rejected = store.writeBuffered({ events, telemetryFailures: [] }, 10);
+    expect(rejected).toHaveLength(1);
+    expect(rejected[0]).toContain("events.service");
+    expect(store.countAll()).toBe(2);
+  });
+
   it("iterates only requested event types with the existing filters", () => {
     const timestamp = "2026-01-03T00:00:00.000Z";
     store.insertMany([

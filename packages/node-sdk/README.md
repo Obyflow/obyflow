@@ -58,8 +58,21 @@ const obyflow = start({
 
 obyflow.emit({ type: "custom", service: "checkout-api", attributes: { ... } });
 obyflow.getTrace(traceId);
-obyflow.stop();
+await obyflow.stop();
 ```
+
+Events are written from a background thread. Await `stop()` before the process exits, also when it is ended by a signal, or the events still in memory are lost:
+
+```ts
+for (const signal of ["SIGINT", "SIGTERM"]) {
+  process.on(signal, async () => {
+    await obyflow.stop();
+    process.exit(0);
+  });
+}
+```
+
+If the database stays locked by another process, `stop()` gives up after 5 seconds and prints a warning with the number of lost events.
 
 The same instrumentation helpers are also exported directly if you'd rather not go through `obyflow.instrument.*`: `instrumentOutboundHttp`, `instrumentLangChain`, `instrumentPinecone`/`Qdrant`/`Weaviate`/`Chroma`/`PgVector`/`Milvus`, `instrumentOpenAIEmbeddings`/`AnthropicEmbeddings`/`CohereEmbeddings`, plus trace-context helpers `runWithTraceContext`/`getActiveTraceId`/`getActiveRequestId` for manual instrumentation.
 

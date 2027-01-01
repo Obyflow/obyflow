@@ -48,6 +48,16 @@ CREATE INDEX IF NOT EXISTS idx_incidents_created_at ON incidents(created_at);
 CREATE INDEX IF NOT EXISTS idx_incidents_trace_id   ON incidents(trace_id);
 `;
 
+/** True when the record itself is at fault, rather than the database (locked, full, read-only). */
+function isInvalidRecordError(err: unknown): boolean {
+  return !(err instanceof Database.SqliteError) || err.code.startsWith("SQLITE_CONSTRAINT");
+}
+
+function isSameRecord(stored: EventRow, params: object): boolean {
+  const values = new Map<string, unknown>(Object.entries(params));
+  return Object.entries(stored).every(([column, value]) => values.get(column) === value);
+}
+
 function dedupeIncidentsByTraceId(db: DatabaseType): void {
   db.exec(`
     DELETE FROM incidents
@@ -115,6 +125,8 @@ function addMissingTablesAsTemporary(db: DatabaseType): void {
 export interface SqliteStoreOptions {
   /** Open an existing database without creating or migrating anything in it. */
   readonly?: boolean;
+  /** How long a statement waits for another connection's lock. Defaults to 5 seconds. */
+  busyTimeoutMs?: number;
 }
 
 export interface IncidentRow {
@@ -156,6 +168,12 @@ export interface TelemetryFailureRow {
   service: string | null;
   operation: string;
   reason: string;
+}
+
+/** Records held in memory until they can be written together. */
+export interface BufferedRecords {
+  events: Event[];
+  telemetryFailures: TelemetryFailureRow[];
 }
 
 export interface RecordTelemetryFailureInput {
@@ -286,7 +304,7 @@ export class SqliteStore {
       addMissingTablesAsTemporary(this.db);
       return;
     }
-    this.db = new Database(dbPath);
+    this.db = new Database(dbPath, { timeout: options.busyTimeoutMs ?? 5000 });
     this.db.pragma("journal_mode = WAL");
     this.db.exec(SCHEMA_SQL);
     migrateSpanColumns(this.db);
@@ -294,6 +312,14 @@ export class SqliteStore {
     this.db.exec(INCIDENTS_SCHEMA_SQL);
     migrateIncidentResolutionColumns(this.db);
     migrateIncidentTraceIdUnique(this.db);
+  }
+
+  /** Runs before each query, so that a subclass can first write records it holds in memory. */
+  protected beforeRead(): void {}
+
+  private get reader(): DatabaseType {
+    this.beforeRead();
+    return this.db;
   }
 
   private applyIngestionRedaction(event: Event): Event {
@@ -363,6 +389,54 @@ export class SqliteStore {
     return runAll(events);
   }
 
+  /**
+   * Writes all records in one transaction, or throws and writes none. Records that are
+   * already stored are skipped, so it is safe to repeat a batch. Returns the reason for
+   * each event that can never be stored, such as a different event with an id that is
+   * already used. Such an event does not affect the rest of the batch.
+   */
+  writeBuffered(records: BufferedRecords, busyTimeoutMs: number): string[] {
+    const previousTimeout = this.db.pragma("busy_timeout", { simple: true }) as number;
+    this.db.pragma(`busy_timeout = ${busyTimeoutMs}`);
+    try {
+      const insertEvent = this.db.prepare(`
+        INSERT INTO events (
+          id, type, trace_id, span_id, parent_span_id, request_id, service, host, container,
+          deployment_id, timestamp, duration_ms, attributes, resource_attributes, severity
+        ) VALUES (
+          @id, @type, @trace_id, @span_id, @parent_span_id, @request_id, @service, @host, @container,
+          @deployment_id, @timestamp, @duration_ms, @attributes, @resource_attributes, @severity
+        ) ON CONFLICT(id) DO NOTHING
+      `);
+      const findEvent = this.db.prepare(`SELECT * FROM events WHERE id = ?`);
+      const insertFailure = this.db.prepare(`
+        INSERT INTO telemetry_failures (id, timestamp, service, operation, reason)
+        VALUES (@id, @timestamp, @service, @operation, @reason)
+        ON CONFLICT(id) DO NOTHING
+      `);
+      const writeAll = this.db.transaction(() => {
+        const rejected: string[] = [];
+        for (const event of records.events) {
+          try {
+            const params = this.toInsertParams(event);
+            if (insertEvent.run(params).changes > 0) continue;
+            if (!isSameRecord(findEvent.get(event.id) as EventRow, params)) {
+              rejected.push(`a different event with id ${event.id} is already stored`);
+            }
+          } catch (err) {
+            if (!isInvalidRecordError(err)) throw err;
+            rejected.push(err instanceof Error ? err.message : String(err));
+          }
+        }
+        for (const failure of records.telemetryFailures) insertFailure.run(failure);
+        return rejected;
+      });
+      return writeAll.immediate();
+    } finally {
+      this.db.pragma(`busy_timeout = ${previousTimeout}`);
+    }
+  }
+
   recordTelemetryFailure(failure: RecordTelemetryFailureInput): void {
     try {
       const stmt = this.db.prepare(`
@@ -384,7 +458,7 @@ export class SqliteStore {
   getTelemetryFailureCount(filter: TelemetryFailureFilter = {}): number {
     const { conditions, params } = this.buildTelemetryFailureFilter(filter);
     const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
-    const row = this.db
+    const row = this.reader
       .prepare(`SELECT COUNT(*) as c FROM telemetry_failures ${where}`)
       .get(...params) as { c: number };
     return row.c;
@@ -394,7 +468,7 @@ export class SqliteStore {
     const { conditions, params } = this.buildTelemetryFailureFilter(filter);
     const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
     const limit = filter.limit ?? 20;
-    return this.db
+    return this.reader
       .prepare(
         `SELECT * FROM telemetry_failures ${where} ORDER BY timestamp DESC LIMIT ?`,
       )
@@ -422,7 +496,7 @@ export class SqliteStore {
   }
 
   getByTraceId(traceId: string): EventRow[] {
-    return this.db
+    return this.reader
       .prepare(`SELECT * FROM events WHERE trace_id = ? ORDER BY timestamp ASC`)
       .all(traceId) as EventRow[];
   }
@@ -438,7 +512,7 @@ export class SqliteStore {
     if (!prefix) return { status: "not_found" };
 
     const table = options.scope === "incidents" ? "incidents" : "events";
-    const exact = this.db
+    const exact = this.reader
       .prepare(`SELECT trace_id FROM ${table} WHERE trace_id = ? LIMIT 1`)
       .get(prefix) as { trace_id: string } | undefined;
     if (exact) {
@@ -466,32 +540,32 @@ export class SqliteStore {
   }
 
   getBySpanId(spanId: string): EventRow | undefined {
-    return this.db
+    return this.reader
       .prepare(`SELECT * FROM events WHERE span_id = ? LIMIT 1`)
       .get(spanId) as EventRow | undefined;
   }
 
   getByParentSpanId(parentSpanId: string): EventRow[] {
-    return this.db
+    return this.reader
       .prepare(`SELECT * FROM events WHERE parent_span_id = ? ORDER BY timestamp ASC`)
       .all(parentSpanId) as EventRow[];
   }
 
   getByService(service: string, sinceIso?: string): EventRow[] {
     if (sinceIso) {
-      return this.db
+      return this.reader
         .prepare(
           `SELECT * FROM events WHERE service = ? AND timestamp >= ? ORDER BY timestamp ASC`,
         )
         .all(service, sinceIso) as EventRow[];
     }
-    return this.db
+    return this.reader
       .prepare(`SELECT * FROM events WHERE service = ? ORDER BY timestamp ASC`)
       .all(service) as EventRow[];
   }
 
   getByServiceWindow(service: string, startIso: string, endIso: string): EventRow[] {
-    return this.db
+    return this.reader
       .prepare(
         `SELECT * FROM events WHERE service = ? AND timestamp >= ? AND timestamp <= ? ORDER BY timestamp ASC`,
       )
@@ -523,7 +597,7 @@ export class SqliteStore {
     const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
     const limit = filter.limit ?? 50;
 
-    return this.db
+    return this.reader
       .prepare(
         `SELECT * FROM events ${where} ORDER BY timestamp DESC LIMIT ?`,
       )
@@ -550,7 +624,7 @@ export class SqliteStore {
     const where = `WHERE ${conditions.join(" AND ")}`;
     const limit = filter.limit ?? 50;
 
-    return this.db
+    return this.reader
       .prepare(`SELECT * FROM events ${where} ORDER BY timestamp DESC LIMIT ?`)
       .all(...params, limit) as EventRow[];
   }
@@ -571,7 +645,7 @@ export class SqliteStore {
       params.push(service);
     }
 
-    const row = this.db.prepare(
+    const row = this.reader.prepare(
       `SELECT trace_id FROM events WHERE ${conditions.join(" AND ")}
        GROUP BY +trace_id
        ORDER BY COUNT(*) DESC, MAX(timestamp) DESC, trace_id ASC
@@ -581,7 +655,7 @@ export class SqliteStore {
   }
 
   getServices(): ServiceSummary[] {
-    return this.db
+    return this.reader
       .prepare(
         `SELECT
            service,
@@ -626,7 +700,7 @@ export class SqliteStore {
 
     const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
     const limitSql = filter.limit ? " LIMIT ?" : "";
-    const stmt = this.db.prepare(
+    const stmt = this.reader.prepare(
       `SELECT * FROM events ${where} ORDER BY timestamp ASC${limitSql}`,
     );
     if (filter.limit) params.push(filter.limit);
@@ -665,12 +739,12 @@ export class SqliteStore {
   }
 
   countAll(): number {
-    const row = this.db.prepare(`SELECT COUNT(*) as c FROM events`).get() as { c: number };
+    const row = this.reader.prepare(`SELECT COUNT(*) as c FROM events`).get() as { c: number };
     return row.c;
   }
 
   countOlderThan(beforeIso: string): number {
-    const row = this.db
+    const row = this.reader
       .prepare(`SELECT COUNT(*) as c FROM events WHERE ${BEFORE_PRUNE_CUTOFF_SQL}`)
       .get({ cutoff: beforeIso }) as { c: number };
     return row.c;
@@ -678,7 +752,7 @@ export class SqliteStore {
 
   /** Counts records using the same cutoff as pruneWithCounts, without deleting them. */
   countPrunableRecords(beforeIso: string): PruneCounts {
-    return this.db
+    return this.reader
       .prepare(`
         SELECT
           (SELECT COUNT(*) FROM events WHERE ${BEFORE_PRUNE_CUTOFF_SQL}) AS events,
@@ -688,7 +762,7 @@ export class SqliteStore {
   }
 
   oldestTimestamp(): string | null {
-    const row = this.db.prepare(`SELECT MIN(timestamp) as t FROM events`).get() as {
+    const row = this.reader.prepare(`SELECT MIN(timestamp) as t FROM events`).get() as {
       t: string | null;
     };
     return row.t;

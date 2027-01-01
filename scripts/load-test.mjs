@@ -44,6 +44,7 @@ async function measure() {
     seconds: (Date.now() - started) / 1000,
     p50: durations[Math.ceil(requests * 0.5) - 1],
     p95: durations[Math.ceil(requests * 0.95) - 1],
+    p99: durations[Math.ceil(requests * 0.99) - 1],
   };
 }
 
@@ -67,6 +68,28 @@ stored.close();
 console.log(`events per second, delivered: ${Math.round(requests / delivered)}`);
 console.log(`added p50: ${(instrumented.p50 - baseline.p50).toFixed(3)} ms`);
 console.log(`added p95: ${(instrumented.p95 - baseline.p95).toFixed(3)} ms`);
+
+// Local mode, while another process holds the write lock of the database for the whole run.
+const lockedDb = join(dir, "locked.db");
+const local = start({ service: "load", dbPath: lockedDb });
+const locker = spawn(process.execPath, [
+  "-e",
+  `const db = new (require("node:sqlite").DatabaseSync)(process.argv[1]);
+  db.exec("BEGIN IMMEDIATE");
+  console.log("locked");
+  setInterval(() => {}, 1000);`,
+  lockedDb,
+]);
+await new Promise((resolve) => locker.stdout.once("data", resolve));
+const contended = await measure();
+const unlocked = new Promise((resolve) => locker.once("exit", resolve));
+locker.kill("SIGKILL");
+await unlocked;
+await local.stop();
+const kept = new SqliteStore(lockedDb);
+console.log(`locked database, added p99: ${(contended.p99 - baseline.p99).toFixed(3)} ms`);
+console.log(`locked database, events stored: ${kept.countAll()}, dropped: ${local.store.droppedEvents}`);
+kept.close();
 
 agent.destroy();
 server.close();
