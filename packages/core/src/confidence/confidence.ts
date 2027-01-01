@@ -26,9 +26,12 @@ export function assessConfidence(evidence: EvidenceObject): ConfidenceAssessment
     0,
   );
   const correlatedServiceCount = evidence.summary.services.length;
-  const deploymentChangeCount = evidence.what_changed.filter(
-    (change) => change.type === "deployment" && change.from_value !== null,
-  ).length;
+  // Overlapping traces can observe the same rollout at different times.
+  const deploymentChangeCount = new Set(
+    evidence.what_changed
+      .filter((change) => change.type === "deployment" && change.from_value !== null)
+      .map((change) => JSON.stringify([change.service, change.from_value, change.to_value])),
+  ).size;
   const traceRelationshipEstablished =
     evidence.summary.correlation_strategy === "span_hierarchy";
 

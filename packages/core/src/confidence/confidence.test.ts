@@ -230,7 +230,7 @@ describe("assessConfidence", () => {
       to_deployment_id: "v2",
       from_value: "v1",
       to_value: "v2",
-      detected_at: evidence.summary.window.start,
+      detected_at: "2027-01-01T00:00:00.000Z",
       ms_before_incident_window: 0,
       correlated_anomaly_count: 0,
       relevance_score: 0,
@@ -248,6 +248,9 @@ describe("assessConfidence", () => {
     expect(changed.tier).toBe("MEDIUM");
     expect(changed.factors.deployment_correlated).toBe(true);
     expect(changed.reasons).toContain("evidence is correlated with 1 deployment change");
+
+    evidence.what_changed.push({ ...change, detected_at: "2027-01-01T00:00:01.000Z" });
+    expect(assessConfidence(evidence)).toEqual(changed);
 
     evidence.what_changed.push({ ...change, service: "payment-service" });
     const multiple = assessConfidence(evidence);
