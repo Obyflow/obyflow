@@ -14,7 +14,8 @@ const MAX_QUEUED_FAILURES = 1000;
 const MAX_RETRY_DELAY_MS = 5000;
 /** How long a write on the application's own thread may wait for a lock. */
 const INLINE_BUSY_TIMEOUT_MS = 50;
-const EXIT_BUSY_TIMEOUT_MS = 1000;
+/** How long the last write may wait if the process ends, or close() is called, without stop(). */
+const EXIT_BUSY_TIMEOUT_MS = 5000;
 const WRITER_STOPPED = "WRITER_STOPPED";
 /** How long stop() waits for the worker beyond the lock timeout before it ends the thread. */
 const WORKER_GRACE_MS = 1000;
@@ -40,6 +41,11 @@ export interface WriteRequest {
   telemetryFailures: TelemetryFailureRow[];
 }
 
+/** `drops` is the number of dropped events that the batch has a telemetry failure for. */
+interface Batch extends WriteRequest {
+  drops: number;
+}
+
 export type WriteReply = { rejected: string[] } | { error: string; code?: string };
 
 /**
@@ -51,8 +57,9 @@ export class LocalStore extends SqliteStore {
   private readonly settings: Required<LocalStoreSettings>;
   private events: string[] = [];
   private failures: TelemetryFailureRow[] = [];
-  private inFlight: WriteRequest | null = null;
+  private inFlight: Batch | null = null;
   private dropped = 0;
+  /** Dropped events that the database has no record of yet. */
   private unreportedDrops = 0;
   private draining: Promise<void> | null = null;
   private timer: NodeJS.Timeout | null = null;
@@ -103,7 +110,7 @@ export class LocalStore extends SqliteStore {
   }
 
   override insert(event: Event): void {
-    if (this.closed || this.stopping) throw new Error("The event store is stopped");
+    if (this.closed) throw new Error("The event store is stopped");
     this.events.push(JSON.stringify(event));
     if (this.events.length + (this.inFlight?.events.length ?? 0) > this.settings.queueLimit) {
       this.events.shift();
@@ -120,15 +127,19 @@ export class LocalStore extends SqliteStore {
 
   override recordTelemetryFailure(failure: RecordTelemetryFailureInput): void {
     if (this.closed) return;
-    this.failures.push({
+    this.failures.push(this.toFailureRow(failure));
+    if (this.failures.length > MAX_QUEUED_FAILURES) this.failures.shift();
+    this.scheduleFlush();
+  }
+
+  private toFailureRow(failure: RecordTelemetryFailureInput): TelemetryFailureRow {
+    return {
       id: randomUUID(),
       timestamp: failure.timestamp ?? new Date().toISOString(),
       service: failure.service ?? null,
       operation: failure.operation,
       reason: failure.reason,
-    });
-    if (this.failures.length > MAX_QUEUED_FAILURES) this.failures.shift();
-    this.scheduleFlush();
+    };
   }
 
   /** Keeps queries up to date with events that are still queued, unless the database is locked. */
@@ -159,7 +170,7 @@ export class LocalStore extends SqliteStore {
       const deadline = setTimeout(() => {
         this.outOfTime = true;
         this.wake?.();
-        limit = this.limitWorker();
+        if (this.worker) limit = this.limitWorker(this.worker);
       }, this.settings.shutdownTimeoutMs);
       this.wake?.();
       const drained = this.drain();
@@ -169,28 +180,31 @@ export class LocalStore extends SqliteStore {
       clearTimeout(deadline);
       clearTimeout(limit);
     }
+    const worker = this.worker;
+    if (worker) {
+      this.worker = null;
+      worker.ref();
+      const exited = new Promise<void>((resolve) => worker.once("exit", () => resolve()));
+      worker.postMessage("close");
+      const limit = this.limitWorker(worker);
+      await exited;
+      clearTimeout(limit);
+    }
+    // Events may have arrived during the waits above.
+    this.flushInline(INLINE_BUSY_TIMEOUT_MS);
     const loss = this.release();
     if (loss) {
       this.warnOnce(loss);
       // Lets the warning be printed even if the caller exits right after stop().
       await new Promise<void>((resolve) => process.nextTick(resolve));
     }
-    const worker = this.worker;
-    if (worker) {
-      worker.ref();
-      const exited = new Promise<void>((resolve) => worker.once("exit", () => resolve()));
-      worker.postMessage("close");
-      const limit = this.limitWorker();
-      await exited;
-      clearTimeout(limit);
-    }
   }
 
   /** Ends the worker if it does not answer in time, which also ends any wait for its reply. */
-  private limitWorker(): NodeJS.Timeout {
+  private limitWorker(worker: Worker): NodeJS.Timeout {
     return setTimeout(() => {
       this.workerError = "it did not answer in time";
-      void this.worker?.terminate();
+      void worker.terminate();
     }, this.settings.busyTimeoutMs + WORKER_GRACE_MS);
   }
 
@@ -235,7 +249,8 @@ export class LocalStore extends SqliteStore {
   }
 
   private scheduleFlush(): void {
-    if (this.draining) return;
+    // stop() writes everything that is left.
+    if (this.draining || this.stopping) return;
     if (this.events.length >= this.settings.batchSize) {
       void this.drain();
       return;
@@ -267,24 +282,25 @@ export class LocalStore extends SqliteStore {
         continue;
       }
       this.inFlight = null;
+      this.unreportedDrops -= batch.drops;
       attempt = 0;
       this.reportRejected(reply.rejected);
     }
   }
 
-  private takeBatch(): WriteRequest {
-    this.reportDrops();
+  private takeBatch(): Batch {
     return {
       events: this.events.splice(0, this.settings.batchSize),
-      telemetryFailures: this.failures.splice(0),
+      telemetryFailures: [...this.failures.splice(0), ...this.dropRecord(this.unreportedDrops)],
+      drops: this.unreportedDrops,
     };
   }
 
-  private reportDrops(): void {
-    if (this.unreportedDrops === 0) return;
-    const reason = `local queue full, dropped ${this.unreportedDrops} event(s)`;
-    this.unreportedDrops = 0;
-    this.recordTelemetryFailure({ operation: "local_store", service: this.service, reason });
+  /** Goes straight into a write, not into the queue of failures, where it could be pushed out. */
+  private dropRecord(count: number): TelemetryFailureRow[] {
+    if (count === 0) return [];
+    const reason = `local queue full, dropped ${count} event(s)`;
+    return [this.toFailureRow({ operation: "local_store", service: this.service, reason })];
   }
 
   private reportRejected(reasons: string[]): void {
@@ -296,9 +312,12 @@ export class LocalStore extends SqliteStore {
   /** Writes everything on the calling thread. Leaves the queue as it is if the database is locked. */
   private flushInline(busyTimeoutMs: number): void {
     while (!this.closed && this.hasQueued()) {
-      this.reportDrops();
       const events = [...(this.inFlight?.events ?? []), ...this.events];
-      const telemetryFailures = [...(this.inFlight?.telemetryFailures ?? []), ...this.failures];
+      const telemetryFailures = [
+        ...(this.inFlight?.telemetryFailures ?? []),
+        ...this.failures,
+        ...this.dropRecord(this.unreportedDrops - (this.inFlight?.drops ?? 0)),
+      ];
       const reply = this.writeInline({ events, telemetryFailures }, busyTimeoutMs);
       if ("error" in reply) {
         this.reportWriteError(reply);
@@ -307,6 +326,7 @@ export class LocalStore extends SqliteStore {
       this.inFlight = null;
       this.events = [];
       this.failures = [];
+      this.unreportedDrops = 0;
       this.reportRejected(reply.rejected);
     }
   }
@@ -360,6 +380,8 @@ export class LocalStore extends SqliteStore {
     worker.on("message", (reply: WriteReply) => this.onReply?.(reply));
     worker.on("error", (err) => (this.workerError = String(err)));
     worker.on("exit", () => {
+      // stop() has already taken the worker out of use.
+      if (this.worker !== worker) return;
       this.worker = null;
       if (this.closed) return;
       this.useMainThread();

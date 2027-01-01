@@ -171,7 +171,7 @@ With an `endpoint`, events are sent in batches and are not stored locally, so `g
 Without an `endpoint`, the Node.js SDK writes to the local file from a background thread, so a locked database does not slow your app down. Events wait in memory until they are written, usually well under a second. This has two limits:
 
 - **Signals:** a process that is ended by a signal such as `SIGTERM`, or `SIGINT` from Ctrl+C, loses the events still in memory, unless you handle the signal and call `stop()` as shown below. `SIGKILL` cannot be handled.
-- **Long locks:** if the database stays locked, up to 10,000 events are kept, then the oldest are dropped. `stop()` waits up to 5 seconds for the lock, then drops what is left and prints a warning with the number of lost events.
+- **Long locks:** if the database stays locked, up to 10,000 events are kept, then the oldest are dropped. `stop()`, or a process that ends without calling it, waits up to 5 seconds for the lock, then drops what is left and prints a warning with the number of lost events.
 
 ```ts
 const obyflow = start({ service: "checkout-api" });

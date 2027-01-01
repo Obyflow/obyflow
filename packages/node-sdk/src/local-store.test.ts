@@ -23,7 +23,7 @@ const LOCK_SCRIPT = `
   const db = new DatabaseSync(process.argv[1]);
   db.exec("BEGIN IMMEDIATE");
   console.log("locked");
-  setInterval(() => {}, 1000);
+  setTimeout(() => process.exit(), Number(process.argv[2]));
 `;
 
 let clock = Date.parse("2026-01-01T00:00:00.000Z");
@@ -84,15 +84,15 @@ describe("LocalStore", () => {
     return store;
   }
 
-  async function lock(): Promise<void> {
-    locker = spawn(process.execPath, ["-e", LOCK_SCRIPT, dbPath], {
+  async function lock(durationMs = 60_000): Promise<void> {
+    locker = spawn(process.execPath, ["-e", LOCK_SCRIPT, dbPath, String(durationMs)], {
       stdio: ["ignore", "pipe", "ignore"],
     });
     await once(locker.stdout!, "data");
   }
 
   async function unlock(): Promise<void> {
-    if (!locker) return;
+    if (!locker || locker.exitCode !== null) return;
     const exited = once(locker, "exit");
     locker.kill("SIGKILL");
     await exited;
@@ -182,6 +182,54 @@ describe("LocalStore", () => {
     });
   });
 
+  it("records every dropped event, however many queries and failures there are during the lock", async () => {
+    const s = open({ queueLimit: 1, flushIntervalMs: 60_000 });
+    await lock();
+    for (const id of ["a", "b", "c"]) {
+      s.insert(event(id));
+      s.countAll();
+    }
+    // As many as the queue of failures holds.
+    for (let i = 0; i < 1000; i += 1) s.recordTelemetryFailure({ operation: "test.op", reason: "boom" });
+    await unlock();
+    s.insert(event("d"));
+    await s.shutdown();
+    expect(s.droppedEvents).toBe(3);
+    const db = new SqliteStore(dbPath, undefined, { readonly: true });
+    const failures = db.getTelemetryFailures({ limit: 2000 }).map((row) => row.reason);
+    db.close();
+    expect(failures).toHaveLength(1001);
+    expect(failures.filter((reason) => reason !== "boom")).toEqual(["local queue full, dropped 3 event(s)"]);
+  });
+
+  it("records drops once when the worker writes them", async () => {
+    const s = open({ queueLimit: 1 });
+    await lock();
+    for (const id of ["a", "b", "c"]) s.insert(event(id));
+    await unlock();
+    await eventually(() => saved().events.length === 1);
+    s.insert(event("d"));
+    await eventually(() => saved().events.length === 2);
+    expect(saved().failures).toEqual(["local queue full, dropped 2 event(s)"]);
+  });
+
+  it("records drops once when a query writes a batch the worker also has", async () => {
+    // The long retry delay keeps the first batch waiting until the query writes it.
+    const s = open({ queueLimit: 2, retryBaseMs: 60_000 });
+    await lock();
+    for (const id of ["a", "b", "c"]) s.insert(event(id));
+    await wait(300);
+    s.insert(event("d"));
+    await unlock();
+    expect(s.countAll()).toBe(2);
+    await s.shutdown();
+    expect(s.droppedEvents).toBe(2);
+    expect(saved().failures).toEqual([
+      "local queue full, dropped 1 event(s)",
+      "local queue full, dropped 1 event(s)",
+    ]);
+  });
+
   it("includes queued events in queries", () => {
     const s = open({ flushIntervalMs: 60_000 });
     s.insert(event("a"));
@@ -225,6 +273,47 @@ describe("LocalStore", () => {
     expect(s.droppedEvents).toBe(0);
   });
 
+  it("saves events that arrive while stop is waiting", async () => {
+    const s = open();
+    s.insert(event("a"));
+    await eventually(() => saved().events.length === 1);
+    await lock();
+    s.insert(event("b"));
+    const stopped = s.shutdown();
+    s.insert(event("c"));
+    await wait(100);
+    s.insert(event("d"));
+    await unlock();
+    await stopped;
+    expect(saved().events).toEqual(["a", "b", "c", "d"]);
+    expect(s.droppedEvents).toBe(0);
+    expect(warnings).toEqual([]);
+  });
+
+  it("saves events that arrive while stop waits for the worker to end", async () => {
+    const s = open();
+    s.insert(event("a"));
+    await eventually(() => saved().events.length === 1);
+    const stopped = s.shutdown();
+    s.insert(event("b"));
+    await stopped;
+    expect(saved().events).toEqual(["a", "b"]);
+    expect(warnings).toEqual([]);
+  });
+
+  it("counts events that arrive while stop is waiting if they cannot be saved", async () => {
+    const s = open({ shutdownTimeoutMs: 200 });
+    await lock();
+    s.insert(event("a"));
+    const stopped = s.shutdown();
+    s.insert(event("b"));
+    await wait(50);
+    s.insert(event("c"));
+    await stopped;
+    expect(s.droppedEvents).toBe(3);
+    expect(warnings).toEqual([`3 event(s) were lost because ${dbPath} could not be written.`]);
+  });
+
   it("limits how long stop waits for a lock and warns about what was not saved", async () => {
     const s = open({ shutdownTimeoutMs: 100 });
     await lock();
@@ -253,7 +342,17 @@ describe("LocalStore", () => {
     onExit(0);
     expect(s.droppedEvents).toBe(1);
     expect(vi.mocked(writeSync).mock.calls[0][1]).toContain("1 event(s) were lost");
-  });
+  }, 15_000);
+
+  it("waits for a lock of a few seconds when the process exits without stop", async () => {
+    const s = open({ flushIntervalMs: 60_000 });
+    await lock(3000);
+    s.insert(event("a"));
+    const onExit = process.listeners("exit").at(-1) as (code: number) => void;
+    onExit(0);
+    expect(saved().events).toEqual(["a"]);
+    expect(writeSync).not.toHaveBeenCalled();
+  }, 15_000);
 
   it("warns once about a write error that is not a lock, and keeps the events", async () => {
     const s = open();
