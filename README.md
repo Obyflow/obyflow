@@ -2,6 +2,8 @@
 
 **AI-native, CLI-first observability for modern applications.** Trace and debug LLM calls, vector-store queries, and LangChain steps from your terminal.
 
+Works with LangChain, LangGraph, Pinecone, Qdrant, Weaviate, Chroma, Milvus and pgvector, from Node.js or Python.
+
 Obyflow stores structured events locally in SQLite, connects them into traces, and can use an LLM of your choice to help investigate what went wrong.
 
 [![npm version](https://img.shields.io/npm/v/obyflow.svg)](https://www.npmjs.com/package/obyflow)
@@ -67,9 +69,17 @@ More on instrumentation: [Python SDK](./python/obyflow-python/README.md) (Flask,
 - **Tracing** for HTTP, LLM calls, LangChain steps, embeddings and vector databases, across services.
 - **Root-cause analysis** with evidence, anomaly detection and a confidence rating.
 - **Change and incident history** to see what changed and find similar past problems.
-- **Usage tracking** for tokens and estimated cost.
+- **Usage tracking** for tokens and estimated cost, with [custom model prices](./packages/cli/README.md) and JSON output.
 - **Local-first** storage in SQLite, with redaction of sensitive values.
 - **Export** to JSON, CSV or OpenTelemetry OTLP.
+
+## Packages
+
+| Package | Use it for |
+|---|---|
+| [`obyflow`](https://www.npmjs.com/package/obyflow) | CLI, collector and MCP server |
+| [`@obyflow/node`](https://www.npmjs.com/package/@obyflow/node) | Instrumenting Node.js apps |
+| [`obyflow-python`](https://pypi.org/project/obyflow-python/) | Instrumenting Python apps |
 
 ## CLI
 
