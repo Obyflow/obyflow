@@ -1,13 +1,47 @@
+import { readFileSync } from "node:fs";
 import { Command, InvalidArgumentError } from "commander";
 import chalk from "chalk";
-import { rowToEvent } from "@obyflow/core";
-import { estimateCostUsd } from "@obyflow/llm-core";
+import { z } from "zod";
+import { ConfigValidationError, configExists, resolveConfigPath, rowToEvent } from "@obyflow/core";
+import { estimateCostUsd, type TokenPriceOverride } from "@obyflow/llm-core";
 import { renderTable, type TableColumn } from "../render/table.js";
 import { parseSince, parseTimeWindowOption } from "../render/time.js";
 import { openExistingStore } from "../open-store.js";
 import { parseLimit } from "./limit.js";
 
+const UsageConfigSchema = z.object({
+  usage: z.object({
+    pricing: z.record(z.string().min(1), z.strictObject({
+      inputUsdPerMillionTokens: z.number().nonnegative(),
+      outputUsdPerMillionTokens: z.number().nonnegative(),
+    })).optional(),
+  }).optional(),
+});
+
+function loadUsagePricing(path: string): Record<string, TokenPriceOverride> | undefined {
+  const raw = readFileSync(path, "utf-8");
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new ConfigValidationError(`Config file at ${path} is not valid JSON`, undefined);
+  }
+  const result = UsageConfigSchema.safeParse(parsed);
+  if (!result.success) {
+    const details = result.error.issues.map(
+      (issue) => `${issue.path.map(String).join(".") || "config"}: ${issue.message}`,
+    ).join("; ");
+    throw new ConfigValidationError(
+      `Config file at ${path} failed validation: ${details}`,
+      result.error.issues,
+    );
+  }
+  return result.data.usage?.pricing;
+}
+
 interface UsageCommandOptions {
+  cwd: string;
+  config?: string;
   db: string;
   service?: string;
   since?: string;
@@ -58,12 +92,20 @@ export function registerUsageCommand(program: Command): void {
   program
     .command("usage")
     .description("Summarize LLM token consumption and estimated cost from llm_call events, grouped by service")
+    .option("--cwd <path>", "project directory for usage pricing config", ".")
+    .option("--config <filename>", "pricing config file name (default: obyflow.config.json)")
     .option("--db <path>", "path to the obyflow SQLite database", "obyflow.db")
     .option("--service <name>", "filter by service name")
     .option("--since <window>", "time window, e.g. 15m, 2h, 1d", parseTimeWindowOption)
     .option("--limit <n>", "count only the newest n matching calls (default: all)", parseLimit)
     .option("--format <format>", "table | json", parseFormat, "table")
     .action((options: UsageCommandOptions) => {
+      const configPath = resolveConfigPath(options.cwd, options.config);
+      const hasConfig = configExists(configPath);
+      if (options.config !== undefined && !hasConfig) {
+        program.error(`Config file not found: ${configPath}`);
+      }
+      const pricing = hasConfig ? loadUsagePricing(configPath) : undefined;
       const store = openExistingStore(program, options.db);
       try {
         const filter = {
@@ -95,6 +137,7 @@ export function registerUsageCommand(program: Command): void {
               total_tokens: inputTokens + outputTokens,
             },
             model,
+            pricing && Object.hasOwn(pricing, model) ? pricing[model] : undefined,
           );
 
           const existing = byService.get(event.service) ?? {

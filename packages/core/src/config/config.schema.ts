@@ -30,6 +30,8 @@ export const ObyflowConfigSchema = z.object({
     provider: LLMProvider.default("none"),
     model: z.string().nullable().default(null),
   }),
+  // Command-specific metadata must not invalidate unrelated config, particularly redaction.
+  usage: z.unknown().optional(),
   redaction: z.object({
     enabled: z.boolean().default(true),
     fields: z.array(z.string()).default(DEFAULT_REDACTION_FIELDS),

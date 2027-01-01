@@ -378,7 +378,11 @@ function nearbySnippet(event: Event, redaction: RedactionConfig): string {
   if (!text && event.type === "metric" && typeof name === "string") {
     text = value === undefined ? name : `${name} = ${value}`;
   }
-  const oneLine = stripVTControlCharacters(text).replace(/\s+/g, " ").trim();
+  // Other control characters, such as a bell or backspace, would still act on the terminal.
+  const oneLine = stripVTControlCharacters(text)
+    .replace(/\s+/g, " ")
+    .replace(/\p{Cc}/gu, "")
+    .trim();
   const redacted = String(redactAttributes({ message: oneLine }, redaction)["message"]);
   return redacted.length > MAX_NEARBY_MESSAGE_LENGTH
     ? `${redacted.slice(0, MAX_NEARBY_MESSAGE_LENGTH - 1)}…`

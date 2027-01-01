@@ -3,7 +3,7 @@ import { InstrumentationContext, PgVectorClientLike } from "./types.js";
 interface PgVectorResult {
   rows?: Array<Record<string, unknown>>;
 }
-import { emitVectorOpEvent, extractNumericField, timeAsync } from "./shared.js";
+import { extractNumericField, traceVectorOp } from "./shared.js";
 
 const PGVECTOR_QUERY_PATTERN =
   /<->|<=>|<#>|<\+>|<~>|<%>|::\s*(?:"?\w+"?\s*\.\s*)?"?(?:vector|halfvec|sparsevec)\b|\bCAST\s*\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*?\bAS\s+(?:"?\w+"?\s*\.\s*)?"?(?:vector|halfvec|sparsevec)\b|\b(?:l2_distance|l1_distance|cosine_distance|inner_product|hamming_distance|jaccard_distance)\s*\(/i;
@@ -46,17 +46,23 @@ export function instrumentPgVectorClient<T extends PgVectorClientLike>(
   const original = client.query.bind(client);
   (client as any).query = async (text: any, params?: any) => {
     const sql = typeof text === "string" ? text : text?.text ?? "";
-    const { result, latencyMs } = await timeAsync<PgVectorResult>(() => original(text, params));
-    if (!isPgVectorQuery(sql)) return result;
-    const rows = result?.rows ?? [];
-    emitVectorOpEvent(ctx, "pgvector", {
-      operation: classifyPgOperation(sql),
-      collection: extractTableName(sql),
-      result_count: Array.isArray(rows) ? rows.length : null,
-      similarity_scores: extractScores(sql, rows),
-      latency_ms: latencyMs,
-    });
-    return result;
+    return traceVectorOp<PgVectorResult>(
+      ctx,
+      "pgvector",
+      () => original(text, params),
+      () => ({
+        operation: classifyPgOperation(sql),
+        collection: extractTableName(sql),
+      }),
+      (result) => {
+        const rows = result?.rows ?? [];
+        return {
+          result_count: Array.isArray(rows) ? rows.length : null,
+          similarity_scores: extractScores(sql, rows),
+        };
+      },
+      () => isPgVectorQuery(sql),
+    );
   };
   return client;
 }

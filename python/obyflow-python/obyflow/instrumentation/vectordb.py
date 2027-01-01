@@ -42,6 +42,7 @@ class VectorDbInstrumentationContext:
         attributes: Dict[str, Any],
         duration_ms: Optional[float],
         timestamp: str | None = None,
+        severity: Optional[str] = None,
     ) -> None:
         operation = "vectordb.validate"
         try:
@@ -60,7 +61,7 @@ class VectorDbInstrumentationContext:
                 "duration_ms": duration_ms,
                 "attributes": attributes,
                 "resource_attributes": resolve_resource_attributes(self.resource_attributes),
-                "severity": None,
+                "severity": severity,
             }
             event = validate_event(candidate)
             operation = "vectordb.insert"
@@ -71,6 +72,10 @@ class VectorDbInstrumentationContext:
                 service=self.service,
                 reason=str(exc),
             )
+
+
+def _format_error_message(exc: BaseException) -> str:
+    return str(exc) or type(exc).__name__
 
 
 def _emit_vector_op(
@@ -84,22 +89,79 @@ def _emit_vector_op(
     similarity_scores: Optional[List[float]],
     latency_ms: float,
     timestamp: str | None = None,
+    severity: Optional[str] = None,
+    error_message: Optional[str] = None,
 ) -> None:
+    attributes: Dict[str, Any] = {
+        "operation": operation,
+        "db_provider": provider,
+        "collection": collection,
+        "top_k": top_k,
+        "filter": filter_,
+        "result_count": result_count,
+        "similarity_scores": similarity_scores,
+        "latency_ms": latency_ms,
+    }
+    if error_message is not None:
+        attributes["error_message"] = error_message
     ctx.emit(
         "vector_op",
-        {
-            "operation": operation,
-            "db_provider": provider,
-            "collection": collection,
-            "top_k": top_k,
-            "filter": filter_,
-            "result_count": result_count,
-            "similarity_scores": similarity_scores,
-            "latency_ms": latency_ms,
-        },
+        attributes,
         latency_ms,
         timestamp,
+        severity=severity,
     )
+
+
+def _valid_top_k(top_k: Any) -> Optional[int]:
+    is_int = isinstance(top_k, int) and not isinstance(top_k, bool)
+    return top_k if is_int and top_k > 0 else None
+
+
+def _valid_filter(filter_: Any) -> VectorFilter:
+    dump = getattr(filter_, "model_dump", None)
+    if callable(dump):  # A Pydantic model, like qdrant_client.models.Filter.
+        try:
+            filter_ = dump(mode="json", exclude_none=True)
+        except Exception:
+            return None
+    return filter_ if isinstance(filter_, (dict, str)) else None
+
+
+def _emit_vector_op_error(
+    ctx: VectorDbInstrumentationContext,
+    provider: str,
+    operation: str,
+    collection: Optional[str],
+    latency_ms: float,
+    exc: BaseException,
+    top_k: Any = None,
+    filter_: Any = None,
+    timestamp: str | None = None,
+) -> None:
+    """Record a failed operation.
+
+    The call can fail because its own top_k or filter is invalid. Such a field is dropped, so that
+    event validation does not reject the whole event.
+    """
+    try:
+        _emit_vector_op(
+            ctx,
+            provider,
+            operation,
+            collection,
+            _valid_top_k(top_k),
+            _valid_filter(filter_),
+            None,
+            None,
+            latency_ms,
+            timestamp,
+            severity="error",
+            error_message=_format_error_message(exc),
+        )
+    except Exception:
+        # Never mask the original application error if telemetry emission fails.
+        pass
 
 
 def _emit_embedding(
@@ -133,7 +195,21 @@ def instrument_pinecone_index(
 
         def wrapped_query(*args: Any, **kwargs: Any) -> Any:
             started_at = time.monotonic()
-            result = original_query(*args, **kwargs)
+            try:
+                result = original_query(*args, **kwargs)
+            except Exception as exc:
+                latency_ms = (time.monotonic() - started_at) * 1000
+                _emit_vector_op_error(
+                    ctx,
+                    "pinecone",
+                    "query",
+                    collection,
+                    latency_ms,
+                    exc,
+                    top_k=kwargs.get("top_k"),
+                    filter_=kwargs.get("filter"),
+                )
+                raise
             latency_ms = (time.monotonic() - started_at) * 1000
             matches = getattr(result, "matches", None) or (
                 result.get("matches") if isinstance(result, dict) else []
@@ -164,7 +240,14 @@ def instrument_pinecone_index(
 
         def wrapped_upsert(*args: Any, **kwargs: Any) -> Any:
             started_at = time.monotonic()
-            result = original_upsert(*args, **kwargs)
+            try:
+                result = original_upsert(*args, **kwargs)
+            except Exception as exc:
+                latency_ms = (time.monotonic() - started_at) * 1000
+                _emit_vector_op_error(
+                    ctx, "pinecone", "upsert", collection, latency_ms, exc
+                )
+                raise
             latency_ms = (time.monotonic() - started_at) * 1000
             vectors = kwargs.get("vectors") or (args[0] if args else None)
             count = len(vectors) if isinstance(vectors, list) else None
@@ -188,7 +271,14 @@ def instrument_pinecone_index(
 
         def wrapped_delete(*args: Any, **kwargs: Any) -> Any:
             started_at = time.monotonic()
-            result = original_delete(*args, **kwargs)
+            try:
+                result = original_delete(*args, **kwargs)
+            except Exception as exc:
+                latency_ms = (time.monotonic() - started_at) * 1000
+                _emit_vector_op_error(
+                    ctx, "pinecone", "delete", collection, latency_ms, exc
+                )
+                raise
             latency_ms = (time.monotonic() - started_at) * 1000
             _emit_vector_op(
                 ctx,
@@ -214,7 +304,21 @@ def instrument_qdrant_client(client: Any, ctx: VectorDbInstrumentationContext) -
 
         def wrapped_search(collection_name: str, *args: Any, **kwargs: Any) -> Any:
             started_at = time.monotonic()
-            result = original_search(collection_name, *args, **kwargs)
+            try:
+                result = original_search(collection_name, *args, **kwargs)
+            except Exception as exc:
+                latency_ms = (time.monotonic() - started_at) * 1000
+                _emit_vector_op_error(
+                    ctx,
+                    "qdrant",
+                    "query",
+                    collection_name,
+                    latency_ms,
+                    exc,
+                    top_k=kwargs.get("limit"),
+                    filter_=kwargs.get("query_filter") or kwargs.get("filter"),
+                )
+                raise
             latency_ms = (time.monotonic() - started_at) * 1000
             points = (
                 result if isinstance(result, list) else getattr(result, "result", [])
@@ -244,7 +348,14 @@ def instrument_qdrant_client(client: Any, ctx: VectorDbInstrumentationContext) -
 
         def wrapped_upsert(collection_name: str, *args: Any, **kwargs: Any) -> Any:
             started_at = time.monotonic()
-            result = original_upsert(collection_name, *args, **kwargs)
+            try:
+                result = original_upsert(collection_name, *args, **kwargs)
+            except Exception as exc:
+                latency_ms = (time.monotonic() - started_at) * 1000
+                _emit_vector_op_error(
+                    ctx, "qdrant", "upsert", collection_name, latency_ms, exc
+                )
+                raise
             latency_ms = (time.monotonic() - started_at) * 1000
             points = kwargs.get("points", args[0] if args else None)
             count = len(points) if isinstance(points, list) else None
@@ -268,7 +379,14 @@ def instrument_qdrant_client(client: Any, ctx: VectorDbInstrumentationContext) -
 
         def wrapped_delete(collection_name: str, *args: Any, **kwargs: Any) -> Any:
             started_at = time.monotonic()
-            result = original_delete(collection_name, *args, **kwargs)
+            try:
+                result = original_delete(collection_name, *args, **kwargs)
+            except Exception as exc:
+                latency_ms = (time.monotonic() - started_at) * 1000
+                _emit_vector_op_error(
+                    ctx, "qdrant", "delete", collection_name, latency_ms, exc
+                )
+                raise
             latency_ms = (time.monotonic() - started_at) * 1000
             _emit_vector_op(
                 ctx,
@@ -298,7 +416,21 @@ def instrument_chroma_collection(
 
         def wrapped_query(*args: Any, **kwargs: Any) -> Any:
             started_at = time.monotonic()
-            result = original_query(*args, **kwargs)
+            try:
+                result = original_query(*args, **kwargs)
+            except Exception as exc:
+                latency_ms = (time.monotonic() - started_at) * 1000
+                _emit_vector_op_error(
+                    ctx,
+                    "chroma",
+                    "query",
+                    collection_name or getattr(collection, "name", None),
+                    latency_ms,
+                    exc,
+                    top_k=kwargs.get("n_results"),
+                    filter_=kwargs.get("where"),
+                )
+                raise
             latency_ms = (time.monotonic() - started_at) * 1000
             ids = (result.get("ids") or [[]])[0] if isinstance(result, dict) else []
             distances = (
@@ -324,7 +456,19 @@ def instrument_chroma_collection(
 
         def wrapped_add(*args: Any, **kwargs: Any) -> Any:
             started_at = time.monotonic()
-            result = original_add(*args, **kwargs)
+            try:
+                result = original_add(*args, **kwargs)
+            except Exception as exc:
+                latency_ms = (time.monotonic() - started_at) * 1000
+                _emit_vector_op_error(
+                    ctx,
+                    "chroma",
+                    "upsert",
+                    collection_name or getattr(collection, "name", None),
+                    latency_ms,
+                    exc,
+                )
+                raise
             latency_ms = (time.monotonic() - started_at) * 1000
             ids = kwargs.get("ids")
             count = len(ids) if isinstance(ids, list) else None
@@ -348,7 +492,19 @@ def instrument_chroma_collection(
 
         def wrapped_delete(*args: Any, **kwargs: Any) -> Any:
             started_at = time.monotonic()
-            result = original_delete(*args, **kwargs)
+            try:
+                result = original_delete(*args, **kwargs)
+            except Exception as exc:
+                latency_ms = (time.monotonic() - started_at) * 1000
+                _emit_vector_op_error(
+                    ctx,
+                    "chroma",
+                    "delete",
+                    collection_name or getattr(collection, "name", None),
+                    latency_ms,
+                    exc,
+                )
+                raise
             latency_ms = (time.monotonic() - started_at) * 1000
             _emit_vector_op(
                 ctx,
@@ -487,6 +643,21 @@ class _PgVectorOperation:
         finally:
             reset_trace_context(token)
 
+    def emit_error(self, ctx: VectorDbInstrumentationContext, exc: BaseException) -> None:
+        token = set_trace_context(self.trace_context)
+        try:
+            _emit_vector_op_error(
+                ctx,
+                "pgvector",
+                _classify_pg_operation(self.sql),
+                _extract_table_name(self.sql),
+                self.latency_ms,
+                exc,
+                timestamp=self.timestamp,
+            )
+        finally:
+            reset_trace_context(token)
+
 
 class _PgVectorCursorProxy:
     """Forwards everything to a cursor and notes the rows that the application fetches.
@@ -523,6 +694,13 @@ class _PgVectorCursorProxy:
             object.__setattr__(self, "_obyflow_pending", None)
             pending.emit(self._obyflow_ctx)
 
+    def _obyflow_fail(self, exc: BaseException) -> None:
+        """A server-side cursor can fail while its rows are fetched, not in ``execute()``."""
+        pending = self._obyflow_pending
+        if pending is not None:
+            object.__setattr__(self, "_obyflow_pending", None)
+            pending.emit_error(self._obyflow_ctx, exc)
+
     def _obyflow_fetched(self, rows: list[Any], at_end: bool) -> None:
         pending = self._obyflow_pending
         if pending is None:
@@ -542,10 +720,24 @@ class _PgVectorCursorProxy:
         self._obyflow_send()
         cursor = self._obyflow_cursor
         started_at = time.monotonic()
-        if params is not None:
-            cursor.execute(query, params, *args, **kwargs)
-        else:
-            cursor.execute(query, *args, **kwargs)
+        try:
+            if params is not None:
+                cursor.execute(query, params, *args, **kwargs)
+            else:
+                cursor.execute(query, *args, **kwargs)
+        except Exception as exc:
+            latency_ms = (time.monotonic() - started_at) * 1000
+            sql = _pg_query_text(query, cursor)
+            if _PGVECTOR_OPERATOR_PATTERN.search(sql):
+                _emit_vector_op_error(
+                    self._obyflow_ctx,
+                    "pgvector",
+                    _classify_pg_operation(sql),
+                    _extract_table_name(sql),
+                    latency_ms,
+                    exc,
+                )
+            raise
         latency_ms = (time.monotonic() - started_at) * 1000
         sql = _pg_query_text(query, cursor)
         if _PGVECTOR_OPERATOR_PATTERN.search(sql):
@@ -556,34 +748,59 @@ class _PgVectorCursorProxy:
         return self
 
     def fetchone(self) -> Any:
-        row = self._obyflow_cursor.fetchone()
+        try:
+            row = self._obyflow_cursor.fetchone()
+        except Exception as exc:
+            self._obyflow_fail(exc)
+            raise
         self._obyflow_fetched([] if row is None else [row], at_end=row is None)
         return row
 
     def fetchmany(self, *args: Any, **kwargs: Any) -> Any:
-        rows = self._obyflow_cursor.fetchmany(*args, **kwargs)
+        try:
+            rows = self._obyflow_cursor.fetchmany(*args, **kwargs)
+        except Exception as exc:
+            self._obyflow_fail(exc)
+            raise
         self._obyflow_fetched(rows, at_end=not rows)
         return rows
 
     def fetchall(self) -> Any:
-        rows = self._obyflow_cursor.fetchall()
+        try:
+            rows = self._obyflow_cursor.fetchall()
+        except Exception as exc:
+            self._obyflow_fail(exc)
+            raise
         self._obyflow_fetched(rows, at_end=True)
         return rows
 
-    def __iter__(self) -> Iterator[Any]:
-        for row in self._obyflow_cursor:
-            self._obyflow_fetched([row], at_end=False)
-            yield row
-        self._obyflow_fetched([], at_end=True)
-
-    def __next__(self) -> Any:
+    def _obyflow_next(self, rows: Iterator[Any]) -> Any:
         try:
-            row = next(self._obyflow_cursor)
+            row = next(rows)
         except StopIteration:
             self._obyflow_fetched([], at_end=True)
             raise
+        except Exception as exc:
+            self._obyflow_fail(exc)
+            raise
         self._obyflow_fetched([row], at_end=False)
         return row
+
+    def __iter__(self) -> Iterator[Any]:
+        try:
+            rows = iter(self._obyflow_cursor)
+        except Exception as exc:
+            self._obyflow_fail(exc)
+            raise
+        while True:
+            try:
+                row = self._obyflow_next(rows)
+            except StopIteration:
+                return
+            yield row
+
+    def __next__(self) -> Any:
+        return self._obyflow_next(self._obyflow_cursor)
 
     def close(self) -> None:
         self._obyflow_send()
@@ -616,7 +833,21 @@ def instrument_milvus_client(client: Any, ctx: VectorDbInstrumentationContext) -
 
         def wrapped_search(*args: Any, **kwargs: Any) -> Any:
             started_at = time.monotonic()
-            result = original_search(*args, **kwargs)
+            try:
+                result = original_search(*args, **kwargs)
+            except Exception as exc:
+                latency_ms = (time.monotonic() - started_at) * 1000
+                _emit_vector_op_error(
+                    ctx,
+                    "milvus",
+                    "query",
+                    kwargs.get("collection_name"),
+                    latency_ms,
+                    exc,
+                    top_k=kwargs.get("limit"),
+                    filter_=kwargs.get("filter"),
+                )
+                raise
             latency_ms = (time.monotonic() - started_at) * 1000
             hits = result if isinstance(result, list) else []
             scores = [
@@ -644,7 +875,19 @@ def instrument_milvus_client(client: Any, ctx: VectorDbInstrumentationContext) -
 
         def wrapped_insert(*args: Any, **kwargs: Any) -> Any:
             started_at = time.monotonic()
-            result = original_insert(*args, **kwargs)
+            try:
+                result = original_insert(*args, **kwargs)
+            except Exception as exc:
+                latency_ms = (time.monotonic() - started_at) * 1000
+                _emit_vector_op_error(
+                    ctx,
+                    "milvus",
+                    "upsert",
+                    kwargs.get("collection_name"),
+                    latency_ms,
+                    exc,
+                )
+                raise
             latency_ms = (time.monotonic() - started_at) * 1000
             data = kwargs.get("data") or kwargs.get("fields_data")
             count = len(data) if isinstance(data, list) else None
@@ -668,7 +911,19 @@ def instrument_milvus_client(client: Any, ctx: VectorDbInstrumentationContext) -
 
         def wrapped_delete(*args: Any, **kwargs: Any) -> Any:
             started_at = time.monotonic()
-            result = original_delete(*args, **kwargs)
+            try:
+                result = original_delete(*args, **kwargs)
+            except Exception as exc:
+                latency_ms = (time.monotonic() - started_at) * 1000
+                _emit_vector_op_error(
+                    ctx,
+                    "milvus",
+                    "delete",
+                    kwargs.get("collection_name"),
+                    latency_ms,
+                    exc,
+                )
+                raise
             latency_ms = (time.monotonic() - started_at) * 1000
             _emit_vector_op(
                 ctx,
@@ -718,7 +973,21 @@ def instrument_weaviate_client(client: Any, ctx: VectorDbInstrumentationContext)
 
         def wrapped_query(params: Dict[str, Any], *args: Any, **kwargs: Any) -> Any:
             started_at = time.monotonic()
-            result = original_query(params, *args, **kwargs)
+            try:
+                result = original_query(params, *args, **kwargs)
+            except Exception as exc:
+                latency_ms = (time.monotonic() - started_at) * 1000
+                _emit_vector_op_error(
+                    ctx,
+                    "weaviate",
+                    "query",
+                    params.get("className") if isinstance(params, dict) else None,
+                    latency_ms,
+                    exc,
+                    top_k=params.get("limit") if isinstance(params, dict) else None,
+                    filter_=params.get("where") if isinstance(params, dict) else None,
+                )
+                raise
             latency_ms = (time.monotonic() - started_at) * 1000
             data = (
                 result.get("data", {}).get("Get", {})
@@ -756,7 +1025,19 @@ def instrument_weaviate_client(client: Any, ctx: VectorDbInstrumentationContext)
 
         def wrapped_upsert(params: Dict[str, Any], *args: Any, **kwargs: Any) -> Any:
             started_at = time.monotonic()
-            result = original_upsert(params, *args, **kwargs)
+            try:
+                result = original_upsert(params, *args, **kwargs)
+            except Exception as exc:
+                latency_ms = (time.monotonic() - started_at) * 1000
+                _emit_vector_op_error(
+                    ctx,
+                    "weaviate",
+                    "upsert",
+                    params.get("className") if isinstance(params, dict) else None,
+                    latency_ms,
+                    exc,
+                )
+                raise
             latency_ms = (time.monotonic() - started_at) * 1000
             objects = params.get("objects") if isinstance(params, dict) else None
             count = len(objects) if isinstance(objects, list) else None
@@ -780,7 +1061,19 @@ def instrument_weaviate_client(client: Any, ctx: VectorDbInstrumentationContext)
 
         def wrapped_delete(params: Dict[str, Any], *args: Any, **kwargs: Any) -> Any:
             started_at = time.monotonic()
-            result = original_delete(params, *args, **kwargs)
+            try:
+                result = original_delete(params, *args, **kwargs)
+            except Exception as exc:
+                latency_ms = (time.monotonic() - started_at) * 1000
+                _emit_vector_op_error(
+                    ctx,
+                    "weaviate",
+                    "delete",
+                    params.get("className") if isinstance(params, dict) else None,
+                    latency_ms,
+                    exc,
+                )
+                raise
             latency_ms = (time.monotonic() - started_at) * 1000
             _emit_vector_op(
                 ctx,

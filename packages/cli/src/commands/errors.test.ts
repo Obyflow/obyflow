@@ -1,5 +1,5 @@
 ﻿import { describe, it, expect, afterEach, vi } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Command } from "commander";
@@ -65,6 +65,7 @@ describe("obyflow errors", () => {
   let dir: string;
 
   afterEach(() => {
+    vi.restoreAllMocks();
     if (dir) rmSync(dir, { recursive: true, force: true });
   });
 
@@ -102,6 +103,32 @@ describe("obyflow errors", () => {
     expect(output).toContain("billing-service");
     expect(output).not.toContain("checkout-service");
     logSpy.mockRestore();
+  });
+
+  it("keeps custom redaction in detail cards when pricing is invalid", async () => {
+    dir = mkdtempSync(join(tmpdir(), "obyflow-cli-errors-"));
+    const dbPath = join(dir, "test.db");
+    const marker = "synthetic-customer@example.invalid";
+    writeFileSync(join(dir, "obyflow.config.json"), JSON.stringify({
+      project: { name: "test" }, storage: {}, llm: {},
+      redaction: { enabled: true, fields: ["customerEmail"], applied_at: "evidence" },
+      usage: { pricing: { custom: { inputUsdPerMillionTokens: "1", outputUsdPerMillionTokens: 1 } } },
+    }));
+    const store = new SqliteStore(dbPath, { enabled: false, fields: [], applied_at: "ingestion" });
+    store.insert({
+      id: "synthetic-error", type: "error", trace_id: "trace-private", request_id: null,
+      service: "test", host: null, container: null, deployment_id: null,
+      timestamp: new Date().toISOString(), duration_ms: null, severity: "error",
+      attributes: { message: "synthetic failure", customerEmail: marker },
+    });
+    store.close();
+    vi.spyOn(process, "cwd").mockReturnValue(dir);
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    await buildProgram().parseAsync(["errors", "--db", dbPath, "--detail"], { from: "user" });
+    const output = log.mock.calls.flat().join("\n");
+    expect(output).toContain("synthetic failure");
+    expect(output.includes(marker)).toBe(false);
+    expect(output).toContain("customerEmail: [REDACTED]");
   });
 
   it("renders detail cards when --detail is passed", async () => {

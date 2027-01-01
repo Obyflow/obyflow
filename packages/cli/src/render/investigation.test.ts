@@ -389,6 +389,7 @@ describe("renderInvestigationReport", () => {
       nearbyContext: [
         nearby("secret", { attributes: { message: "login failed password=hunter2 pin=4321" } }),
         nearby("lines", { attributes: { message: "\u001b[31mfirst\u001b[39m\n  second" } }),
+        nearby("control", { attributes: { message: "do\u0007ne\b\u0000 pass\u0007word=hunter2\u007f" } }),
         nearby("cut", { attributes: { message: `${"x".repeat(90)} token=abcdefghijklmnop` } }),
         nearby("metric", { type: "metric", attributes: { name: "queue_depth", value: 7 } }),
         nearby("empty", {}),
@@ -398,6 +399,7 @@ describe("renderInvestigationReport", () => {
 
     expect(report).toContain("login failed password=[REDACTED] pin=[REDACTED]");
     expect(report).toContain("first second");
+    expect(report).toContain("done password=[REDACTED]\n");
     expect(report).toContain("queue_depth = 7");
     expect(report).toContain(`${"x".repeat(90)} token=[R…`);
     for (const leaked of ["hunter2", "4321", "abc", "undefined"]) expect(report).not.toContain(leaked);

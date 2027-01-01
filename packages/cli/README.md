@@ -75,6 +75,38 @@ an empty services array and zero totals. The default format is unchanged.
 
 The read commands (`traces`, `logs`, `metrics`, `errors`, `usage`, `export`) accept `--db <path>`, `--service <name>`, and `--since <window>` (e.g. `15m`, `2h`, `1d`); `traces`/`logs`/`metrics`/`errors` also support `--detail` and `--watch [seconds]`. Run `npx obyflow <command> --help` for the full flag list on any command.
 
+For custom models or deployment-specific prices, edit the optional
+`usage.pricing` section of the project's `obyflow.config.json`:
+
+```json
+{
+  "usage": {
+    "pricing": {
+      "custom/model-v1": {
+        "inputUsdPerMillionTokens": 0.10,
+        "outputUsdPerMillionTokens": 0.20
+      }
+    }
+  }
+}
+```
+
+These are illustrative USD rates **per million tokens**, not per request.
+Model keys match the recorded model name exactly (case-sensitive), take
+precedence over built-in prices, and may use zero rates for free models.
+Other models still use built-in pricing when known, otherwise they are
+reported as unpriced. Rates must be finite nonnegative numbers, and both are
+required. Costs remain unrounded until display. Rates affect only the
+`usage` report and do not modify stored events or model calls.
+
+Use `obyflow usage --cwd path/to/project` to select a project config or
+`obyflow usage --config path/to/obyflow.config.json` to select a specific file.
+If no default config exists or the file has no `usage` section, usage uses the
+built-in prices. A missing explicit file, malformed JSON, or invalid `usage`
+section is an error rather than a silent fallback. The `usage` command validates
+only its own section; malformed usage pricing does not invalidate redaction
+or the shared project config used by other commands.
+
 The prune command removes events and telemetry failure records strictly older than the specified cutoff. Use `--dry-run` to show the counts without deleting anything; `--yes` confirms deletion. Incident history is retained so Obyflow can find similar past incidents.
 
 ## Collector health checks

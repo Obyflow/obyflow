@@ -107,7 +107,11 @@ describe("instrumentMilvusClient", () => {
     }));
   });
 
-  it.each(["search", "insert", "delete"] as const)("propagates %s errors without emitting a success event", async (method) => {
+  it.each([
+    ["search", "query"],
+    ["insert", "upsert"],
+    ["delete", "delete"],
+  ] as const)("propagates %s errors and emits an error event", async (method, operation) => {
     const emit = vi.fn();
     const error = new Error("unavailable");
     const methods = { search: vi.fn(), insert: vi.fn(), delete: vi.fn() };
@@ -116,6 +120,15 @@ describe("instrumentMilvusClient", () => {
 
     await expect(client[method]({ collection_name: "docs" })).rejects.toBe(error);
     expect(original).toHaveBeenCalledOnce();
-    expect(emit).not.toHaveBeenCalled();
+    expect(emit).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      type: "vector_op",
+      severity: "error",
+      attributes: expect.objectContaining({
+        operation,
+        db_provider: "milvus",
+        collection: "docs",
+        error_message: "unavailable",
+      }),
+    }));
   });
 });
