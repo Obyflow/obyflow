@@ -26,7 +26,12 @@ export function assessConfidence(evidence: EvidenceObject): ConfidenceAssessment
     0,
   );
   const correlatedServiceCount = evidence.summary.services.length;
-  const deploymentCorrelated = evidence.summary.deployment_ids.length > 0;
+  // Overlapping traces can observe the same rollout at different times.
+  const deploymentChangeCount = new Set(
+    evidence.what_changed
+      .filter((change) => change.type === "deployment" && change.from_value !== null)
+      .map((change) => JSON.stringify([change.service, change.from_value, change.to_value])),
+  ).size;
   const traceRelationshipEstablished =
     evidence.summary.correlation_strategy === "span_hierarchy";
 
@@ -64,10 +69,10 @@ export function assessConfidence(evidence: EvidenceObject): ConfidenceAssessment
     reasons.push("evidence is linked by real parent/child trace relationships, not just timing");
   }
 
-  if (deploymentCorrelated) {
+  if (deploymentChangeCount > 0) {
     score += 1;
     reasons.push(
-      `evidence is correlated with ${evidence.summary.deployment_ids.length} known deployment(s)`,
+      `evidence is correlated with ${deploymentChangeCount} deployment change${deploymentChangeCount === 1 ? "" : "s"}`,
     );
   }
 
@@ -85,7 +90,7 @@ export function assessConfidence(evidence: EvidenceObject): ConfidenceAssessment
       max_anomaly_z_score: maxZScore,
       anomalous_metric_count: anomalousMetrics.length,
       correlated_service_count: correlatedServiceCount,
-      deployment_correlated: deploymentCorrelated,
+      deployment_correlated: deploymentChangeCount > 0,
       trace_relationship_established: traceRelationshipEstablished,
     },
     reasons,
