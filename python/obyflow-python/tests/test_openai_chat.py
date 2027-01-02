@@ -868,44 +868,60 @@ def test_async_raw_sse_error(handle):
     assert events(handle)[0].attributes["status"] == "error"
 
 
-@pytest.mark.parametrize("failed", [False, True])
 @pytest.mark.parametrize("asynchronous", [False, True])
-def test_buffered_raw_sse_status(handle, failed, asynchronous):
+@pytest.mark.parametrize(
+    ("stream", "buffered", "body", "status"),
+    [
+        (True, True, (b'data: {"choices":[{"delta":{"content":"hello"}}]}\n\n'
+         b'data: {"usage":{"prompt_tokens":12,"completion_tokens":3}}\n\n'), "success"),
+        (True, True, b'data: {"error":{"message":"failed"}}\n\n', "error"),
+        (True, False, b'data: {"choices":[]}\n\ndata: {broken\n\ndata: [DONE]\n\n', "error"),
+        (True, True, b'data: {broken\n\ndata: {"choices":[]}\n\ndata: [DONE]\n\n', "error"),
+        (False, False, b'{"type":"error","message":"failed"}', "error"),
+    ],
+    ids=["usage", "provider-error", "live-sse", "buffered-sse", "type-only-json"],
+)
+def test_raw_response_status(handle, asynchronous, stream, buffered, body, status):
     openai = pytest.importorskip("openai")
     httpx2 = pytest.importorskip("httpx2")
-    body = ('data: {"error":{"message":"failed"}}\n\n' if failed else
-            'data: {"choices":[{"delta":{"content":"hello"}}]}\n\n'
-            'data: {"usage":{"prompt_tokens":12,"completion_tokens":3}}\n\n')
+    content_type = "text/event-stream" if stream else "application/json"
     transport = httpx2.MockTransport(lambda _: httpx2.Response(
-        200, text=body, headers={"content-type": "text/event-stream"},
+        200, content=body, headers={"content-type": content_type},
     ))
 
-    async def run_async():
-        async with openai.AsyncOpenAI(
-            api_key="test", http_client=httpx2.AsyncClient(transport=transport)
-        ) as client:
-            wrapped = handle.instrument.openai(client)
-            with with_trace_context(TraceContext("trace", "request")):
-                async with wrapped.chat.completions.with_streaming_response.create(
-                    model="gpt-test", messages=[], stream=True
-                ) as response:
-                    assert await response.read() == body.encode()
+    def request(sdk):
+        wrapped = handle.instrument.openai(sdk)
+        return wrapped.chat.completions.with_streaming_response.create(
+            model="gpt-test", messages=[], stream=stream
+        )
 
-    if asynchronous:
-        asyncio.run(run_async())
-    else:
-        with openai.OpenAI(api_key="test", http_client=httpx2.Client(transport=transport)) as client:
-            wrapped = handle.instrument.openai(client)
+    async def run_async():
+        async with (
+            openai.AsyncOpenAI(
+                api_key="test", http_client=httpx2.AsyncClient(transport=transport)
+            ) as sdk,
+            request(sdk) as response,
+        ):
+            return await response.read() if buffered else b"".join(
+                [chunk async for chunk in response.iter_bytes()]
+            )
+
+    with with_trace_context(TraceContext("trace", "request")):
+        if asynchronous:
+            assert asyncio.run(run_async()) == body
+        else:
             with (
-                with_trace_context(TraceContext("trace", "request")),
-                wrapped.chat.completions.with_streaming_response.create(
-                    model="gpt-test", messages=[], stream=True
-                ) as response,
+                openai.OpenAI(
+                    api_key="test", http_client=httpx2.Client(transport=transport)
+                ) as sdk,
+                request(sdk) as response,
             ):
-                assert response.read() == body.encode()
-    row = events(handle)[0]
-    assert row.attributes["status"] == ("error" if failed else "success")
-    assert row.attributes["time_to_first_token_ms"] is None
-    if not failed:
+                result = response.read() if buffered else b"".join(response.iter_bytes())
+                assert result == body
+    (row,) = events(handle)
+    assert row.attributes["status"] == status
+    if buffered:
+        assert row.attributes["time_to_first_token_ms"] is None
+    if status == "success":
         assert row.attributes["prompt_tokens"] == 12
         assert row.attributes["completion_tokens"] == 3

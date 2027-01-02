@@ -506,3 +506,33 @@ it("records raw SSE errors and consumer cancellation", async () => {
   expect(rows.every(row => row.response_text === undefined)).toBe(true);
   store.close();
 });
+
+it.each([
+  { stream: false, payload: '{"error":{"message":"bad"}}', status: "error" },
+  { stream: false, payload: '{"type":"error"}', status: "error" },
+  { stream: true, payload: '{"type":"error"}', status: "error" },
+  { stream: true, payload: '{"error":false}', status: "error" },
+  { stream: true, payload: '{broken', status: "error" },
+  { stream: false, payload: '{"error":null}', status: "success" },
+])("classifies raw $payload with stream=$stream without consuming it", async ({ stream, payload, status }) => {
+  const store = new SqliteStore(":memory:");
+  const body = stream ? `data: ${payload}\n\ndata: [DONE]\n\n` : payload;
+  const contentType = stream ? "text/event-stream" : "application/json";
+  const fetch = async () => new Response(body, { headers: { "content-type": contentType } });
+  const client = instrumentOpenAI(new OpenAI({ apiKey: "test", fetch }), { service: "test", store },
+    { captureContent: true });
+  try {
+    await runWithTraceContext(context, async () => {
+      const raw = await client.chat.completions.create({ ...params, stream }).asResponse();
+      expect(raw.bodyUsed).toBe(false);
+      expect(raw.headers.get("content-type")).toBe(contentType);
+      expect(await raw.text()).toBe(body);
+    });
+    await vi.waitFor(() => expect(store.getByTraceId("trace")).toHaveLength(1));
+    const attributes = JSON.parse(store.getByTraceId("trace")[0].attributes);
+    expect(attributes.status).toBe(status);
+    expect(attributes.response_text).toBeUndefined();
+  } finally {
+    store.close();
+  }
+});

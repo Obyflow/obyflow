@@ -725,6 +725,7 @@ class _ObservedResponse(_Proxy):
                     try:
                         event = json.loads(data)
                     except ValueError:
+                        provider_error = True
                         event = None
                     if event is not None:
                         if _field(event, "error") is not None or _field(event, "type") == "error":
@@ -787,7 +788,7 @@ class _ObservedResponse(_Proxy):
                 body = b"".join(chunks).decode("utf-8", errors="replace")
                 try:
                     value = json.loads(body)
-                    if _field(value, "error") is not None:
+                    if _field(value, "error") is not None or _field(value, "type") == "error":
                         self.call.finish("error")
                         return
                     self.call.observe(value)
@@ -862,7 +863,7 @@ class _ObservedResponse(_Proxy):
                                         try:
                                             payloads.append(json.loads(data))
                                         except ValueError:
-                                            pass
+                                            status = "error"
                 for payload in payloads:
                     if _field(payload, "error") is not None or _field(payload, "type") == "error":
                         status = "error"

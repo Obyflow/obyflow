@@ -22,6 +22,10 @@ function field(value: unknown, key: string): any {
     : undefined;
 }
 
+function isErrorPayload(value: unknown): boolean {
+  return field(value, "error") != null || field(value, "type") === "error";
+}
+
 // Follow provider-specific conversational fields instead of traversing arbitrary objects.
 type Provider = "openai" | "anthropic" | "gemini";
 const MAX_CAPTURE = 65536;
@@ -474,7 +478,7 @@ function instrumentMethod(
                         if (data === "[DONE]") return;
                         try {
                           const event = JSON.parse(data);
-                          if (event?.error) telemetryError = true;
+                          if (isErrorPayload(event)) telemetryError = true;
                           else observe(event);
                         } catch { telemetryError = true; }
                       }
@@ -518,7 +522,13 @@ function instrumentMethod(
                   } else {
                     // Read only a clone, keeping raw headers and body available to the caller.
                     void raw.clone().json().then((body: unknown) => {
-                      if (!done) { observe(body); finish("success"); }
+                      if (done) return;
+                      if (isErrorPayload(body)) {
+                        finish("error");
+                        return;
+                      }
+                      observe(body);
+                      finish("success");
                     }, () => finish("success"));
                   }
                 }
