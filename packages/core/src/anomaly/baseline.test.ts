@@ -99,6 +99,23 @@ describe("bucketPoints", () => {
 });
 
 describe("computeRollingBaseline", () => {
+  it("uses both window endpoints without counting later samples or promoting stale ones", () => {
+    const start = BASE + 250;
+    const end = start + 2 * WINDOW_MS;
+    const points = [-1, 0, 2000, 2001].map((offset, i) => ({
+      timestamp: new Date(start + offset).toISOString(),
+      value: [5, 10, 20, 100][i]!,
+    }));
+    const options = { windowMs: WINDOW_MS, minBaselineBuckets: 1, currentWindow: { start, end } };
+    const result = computeRollingBaseline(points, options);
+    expect(result).toMatchObject({ current_count: 2, current_value: 15, baseline: { mean: 5 } });
+    expect(result.buckets.map((bucket) => bucket.count)).toEqual([1, 2]);
+    expect(computeRollingBaseline([points[0]!], options))
+      .toMatchObject({ current_count: 0, insufficient_data: true });
+    // No interval: the legacy clock-aligned last bucket includes both later values.
+    expect(computeRollingBaseline(points, { windowMs: WINDOW_MS }).current_value).toBe(60);
+  });
+
   it("flags insufficient data when too few baseline buckets exist", () => {
     const points = [
       { timestamp: ts(0), value: 100 },

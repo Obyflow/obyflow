@@ -72,6 +72,48 @@ describe("investigateTrace", () => {
     expect(["HIGH", "MEDIUM", "LOW"]).toContain(result.confidence.tier);
   });
 
+  it.each([0, 3000])("keeps a trace spike in the current bucket across clock boundaries (shift %i ms)", (shift) => {
+    store = new SqliteStore(":memory:");
+    const boundary = Date.UTC(2027, 0, 1, 10, 35) + shift;
+    const at = (seconds: number) => new Date(boundary + seconds * 1000).toISOString();
+    for (let i = 2; i <= 7; i++) {
+      store.insert(makeEvent({ timestamp: at(-300 * i), duration_ms: 20 }));
+    }
+    // The last observation of a historical metric must not become a current sample.
+    store.insert(makeEvent({ timestamp: at(-600), type: "metric", attributes: { name: "old", value: 8 } }));
+    store.insert(makeEvent({ trace_id: "bad", timestamp: at(-1), duration_ms: 9000, severity: "error" }));
+    const anomalies = () => investigateTrace(store, "bad", { recordIncident: false }).anomalies;
+    expect(anomalies()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ metric: "duration_ms", is_anomalous: true, current_value: 9000 }),
+      expect.objectContaining({ metric: "error_rate", is_anomalous: true, current_value: 1 }),
+    ]));
+
+    store.insert(makeEvent({ timestamp: at(1), duration_ms: 20 }));
+    expect(anomalies()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ metric: "duration_ms", is_anomalous: true, current_value: 4510 }),
+      expect.objectContaining({ metric: "error_rate", is_anomalous: true, current_value: 0.5 }),
+      expect.objectContaining({ metric: "metric:old", current_count: 0, insufficient_data: true }),
+    ]));
+  });
+
+  it("keeps the whole long trace out of its own baseline", () => {
+    store = new SqliteStore(":memory:");
+    const at = (minute: number) => new Date(Date.UTC(2027, 0, 1, 10, minute)).toISOString();
+    for (const minute of [0, 5, 10, 15]) {
+      store.insert(makeEvent({ timestamp: at(minute), duration_ms: 20 }));
+    }
+    store.insertMany([
+      makeEvent({ trace_id: "long", timestamp: at(25), duration_ms: 9000, severity: "error" }),
+      makeEvent({ trace_id: "long", timestamp: at(35), duration_ms: 20 }),
+    ]);
+    const { anomalies } = investigateTrace(store, "long", { recordIncident: false });
+    expect(anomalies).toEqual(expect.arrayContaining([
+      expect.objectContaining({ metric: "duration_ms", baseline: expect.objectContaining({ mean: 20 }),
+        current_count: 2, current_value: 4510, is_anomalous: true }),
+      expect.objectContaining({ metric: "error_rate", current_count: 2, current_value: 0.5, is_anomalous: true }),
+    ]));
+  });
+
   it("runs anomaly detection per correlated service using the baseline lookback window", () => {
     store = new SqliteStore(":memory:");
     const windowMs = 60 * 1000;
