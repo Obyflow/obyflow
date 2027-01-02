@@ -211,9 +211,13 @@ def instrument_pinecone_index(
                 )
                 raise
             latency_ms = (time.monotonic() - started_at) * 1000
-            matches = getattr(result, "matches", None) or (
-                result.get("matches") if isinstance(result, dict) else []
+            matches = (
+                result.get("matches")
+                if isinstance(result, dict)
+                else getattr(result, "matches", None)
             )
+            if not isinstance(matches, (list, tuple)):
+                matches = None
             scores = (
                 [m.score if hasattr(m, "score") else m.get("score") for m in matches]
                 if matches
@@ -227,7 +231,7 @@ def instrument_pinecone_index(
                 collection,
                 kwargs.get("top_k"),
                 kwargs.get("filter"),
-                len(matches) if matches else None,
+                len(matches) if matches is not None else None,
                 scores or None,
                 latency_ms,
             )
@@ -432,7 +436,8 @@ def instrument_chroma_collection(
                 )
                 raise
             latency_ms = (time.monotonic() - started_at) * 1000
-            ids = (result.get("ids") or [[]])[0] if isinstance(result, dict) else []
+            id_lists = result.get("ids") if isinstance(result, dict) else None
+            ids = (id_lists[0] if id_lists else []) if isinstance(id_lists, list) else None
             distances = (
                 (result.get("distances") or [[]])[0] if isinstance(result, dict) else []
             )
@@ -443,7 +448,7 @@ def instrument_chroma_collection(
                 collection_name or getattr(collection, "name", None),
                 kwargs.get("n_results"),
                 kwargs.get("where"),
-                len(ids) if ids else None,
+                len(ids) if isinstance(ids, list) else None,
                 [1 / (1 + d) for d in distances if isinstance(d, (int, float))] or None,
                 latency_ms,
             )
@@ -624,7 +629,7 @@ class _PgVectorOperation:
                 }
             )
 
-    def emit(self, ctx: VectorDbInstrumentationContext) -> None:
+    def emit(self, ctx: VectorDbInstrumentationContext, read_to_end: bool = False) -> None:
         # The application can read the rows, or close the cursor, in another trace.
         token = set_trace_context(self.trace_context)
         try:
@@ -635,7 +640,7 @@ class _PgVectorOperation:
                 _extract_table_name(self.sql),
                 None,
                 None,
-                self.row_count or None,
+                self.row_count if self.row_count or read_to_end else None,
                 _extract_pgvector_scores(self.sql, self.score_rows),
                 self.latency_ms,
                 timestamp=self.timestamp,
@@ -688,11 +693,11 @@ class _PgVectorCursorProxy:
     def __delattr__(self, name: str) -> None:
         delattr(self._obyflow_cursor, name)
 
-    def _obyflow_send(self) -> None:
+    def _obyflow_send(self, read_to_end: bool = False) -> None:
         pending = self._obyflow_pending
         if pending is not None:
             object.__setattr__(self, "_obyflow_pending", None)
-            pending.emit(self._obyflow_ctx)
+            pending.emit(self._obyflow_ctx, read_to_end)
 
     def _obyflow_fail(self, exc: BaseException) -> None:
         """A server-side cursor can fail while its rows are fetched, not in ``execute()``."""
@@ -712,7 +717,7 @@ class _PgVectorCursorProxy:
             total = getattr(cursor, "rowcount", None)
             at_end = at_end or (isinstance(total, int) and 0 <= total <= pending.row_count)
         if at_end:
-            self._obyflow_send()
+            self._obyflow_send(read_to_end=True)
 
     def execute(
         self, query: Any, params: Any | None = None, *args: Any, **kwargs: Any
@@ -762,7 +767,8 @@ class _PgVectorCursorProxy:
         except Exception as exc:
             self._obyflow_fail(exc)
             raise
-        self._obyflow_fetched(rows, at_end=not rows)
+        size = args[0] if args else kwargs.get("size")
+        self._obyflow_fetched(rows, at_end=not rows and size != 0)
         return rows
 
     def fetchall(self) -> Any:
@@ -998,8 +1004,9 @@ def instrument_weaviate_client(client: Any, ctx: VectorDbInstrumentationContext)
             for value in data.values():
                 if isinstance(value, list):
                     items.extend(value)
-            if not items and isinstance(result, dict):
-                items = result.get("objects", []) or []
+            objects = result.get("objects") if isinstance(result, dict) else None
+            if not items and isinstance(objects, list):
+                items = objects
             scores: List[float] = []
             for item in items:
                 score = _extract_weaviate_similarity_score(item)
@@ -1012,7 +1019,12 @@ def instrument_weaviate_client(client: Any, ctx: VectorDbInstrumentationContext)
                 params.get("className") if isinstance(params, dict) else None,
                 params.get("limit") if isinstance(params, dict) else None,
                 params.get("where") if isinstance(params, dict) else None,
-                len(items) if items else None,
+                (
+                    len(items)
+                    if isinstance(objects, list)
+                    or any(isinstance(value, list) for value in data.values())
+                    else None
+                ),
                 scores or None,
                 latency_ms,
             )

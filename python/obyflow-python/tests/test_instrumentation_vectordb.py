@@ -858,3 +858,91 @@ def test_pgvector_error_at_fetch_is_recorded_as_a_failed_operation(tmp_path, rea
     assert event.attributes["operation"] == "query"
     assert event.attributes["collection"] == "documents"
     assert event.attributes["error_message"] == "division by zero"
+
+
+@pytest.mark.parametrize(
+    ("instrument", "method", "response", "expected"),
+    [
+        (instrument_pinecone_index, "query", FakeQueryResult([]), 0),
+        (instrument_pinecone_index, "query", {"matches": []}, 0),
+        (instrument_pinecone_index, "query", {}, None),
+        (instrument_pinecone_index, "query", FakeQueryResult(None), None),
+        (instrument_pinecone_index, "query", {"matches": 123}, None),
+        (instrument_pinecone_index, "query", {"matches": "abc"}, None),
+        (instrument_chroma_collection, "query", {"ids": [[]], "distances": [[]]}, 0),
+        (instrument_chroma_collection, "query", {}, None),
+        (instrument_chroma_collection, "query", {"ids": []}, 0),
+        (instrument_chroma_collection, "query", {"ids": [123]}, None),
+        (instrument_chroma_collection, "query", {"ids": ["doc1"]}, None),
+        (instrument_weaviate_client, "query", {"data": {"Get": {"Docs": []}}}, 0),
+        (instrument_weaviate_client, "query", {"objects": []}, 0),
+        (instrument_weaviate_client, "query", {"data": {"Get": {"Docs": []}}, "objects": "bad"}, 0),
+        (instrument_weaviate_client, "query", {"data": {"Get": {"Docs": None}}}, None),
+    ],
+)
+def test_empty_query_results_are_counted_as_zero(tmp_path, instrument, method, response, expected):
+    class Client:
+        def query(self, *args, **kwargs):
+            return response
+
+    store = SqliteStore(tmp_path / "obyflow.db")
+    ctx = VectorDbInstrumentationContext(service="svc", store=store)
+    client = instrument(Client(), ctx)
+
+    token = set_trace_context(TraceContext(trace_id="trace-empty", request_id="req-empty"))
+    try:
+        getattr(client, method)({})
+    finally:
+        reset_trace_context(token)
+
+    [event] = store.get_by_trace_id("trace-empty")
+    assert event.attributes["result_count"] == expected
+
+
+@pytest.mark.parametrize("name", [None, "server_side"])
+@pytest.mark.parametrize(
+    "read",
+    [
+        lambda cursor: cursor.fetchall(),
+        fetch_one_by_one,
+        list,
+        lambda cursor: cursor.fetchmany(5),
+        lambda cursor: list(filter(None, [next(cursor, None)])),
+    ],
+    ids=["fetchall", "fetchone", "iteration", "fetchmany", "next"],
+)
+def test_pgvector_empty_result_is_counted_as_zero(pg, read, name):
+    instrument, events = pg
+    cursor = instrument(FakePgVectorCursor([], ("id", "distance"), name))
+    cursor.execute(PG_SEARCH, ([1, 2],))
+
+    assert read(cursor) == []
+    cursor.close()
+
+    [event] = events()
+    assert event["result_count"] == 0
+
+
+def test_pgvector_unread_result_has_no_count(pg):
+    instrument, events = pg
+    cursor = instrument(FakePgVectorCursor(PG_ROWS, ("id", "distance")))
+    cursor.execute(PG_SEARCH, ([1, 2],))
+    cursor.close()
+
+    [event] = events()
+    assert event["result_count"] is None
+
+
+def test_pgvector_zero_size_fetch_does_not_count_the_result_as_empty(pg):
+    class ZeroSizeCursor(FakePgVectorCursor):
+        def fetchmany(self, size=None):
+            return [] if size == 0 else super().fetchmany(size)
+
+    instrument, events = pg
+    cursor = instrument(ZeroSizeCursor(PG_ROWS, ("id", "distance")))
+    cursor.execute(PG_SEARCH, ([1, 2],))
+    assert cursor.fetchmany(0) == []
+    cursor.close()
+
+    [event] = events()
+    assert event["result_count"] is None
