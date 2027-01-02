@@ -175,11 +175,13 @@ describe("investigateTrace", () => {
     );
   });
 
-  it("does not report a redeploy when overlapping releases have a short traffic lull", () => {
+  it.each([16_000, 30_000, 30_001])("checks overlapping releases after %i ms of silence", (silence) => {
     store = new SqliteStore(":memory:");
     const start = Date.UTC(2027, 0, 1);
     const versions = ["v1", "v2", "v1", "v2", "v1"];
-    const times = [0, 2_000, 4_000, 6_000, 25_000];
+    // The last v1 observation was at 4 s. Silence ends at the padded window start.
+    const windowPaddingMs = 5_000;
+    const times = [0, 2_000, 4_000, 6_000, 4_000 + silence + windowPaddingMs];
     store.insertMany(versions.map((version, index) =>
       makeEvent({
         id: `lull-${index}`,
@@ -191,8 +193,16 @@ describe("investigateTrace", () => {
       }),
     ));
 
-    expect(investigateTrace(store, "t4").evidence.what_changed).toEqual([]);
-    expect(store.getRecentIncidents()).toHaveLength(0);
+    const changes = investigateTrace(store, "t4", { windowPaddingMs }).evidence.what_changed;
+    if (silence <= 30_000) {
+      expect(changes).toEqual([]);
+      expect(store.getRecentIncidents()).toHaveLength(0);
+    } else {
+      expect(changes).toMatchObject([
+        { type: "deployment", from_value: "v2", to_value: "v1" },
+        { type: "commit", from_value: "v2", to_value: "v1" },
+      ]);
+    }
   });
 
   it("does not report redeploys when three releases are serving traffic together", () => {
@@ -214,6 +224,46 @@ describe("investigateTrace", () => {
       expect(investigateTrace(store, traceId).evidence.what_changed).toEqual([]);
     }
     expect(store.getRecentIncidents()).toHaveLength(0);
+  });
+
+  it.each([
+    {
+      scenario: "soon after a fast rolling deployment finishes",
+      versions: ["v1", "v2", "v1", "v2", "v2", "v2", "v2", "v1"],
+      seconds: [0, 2, 4, 6, 8, 10, 12, 25],
+      container: null,
+    },
+    {
+      scenario: "onto a new container after a fast rolling deployment",
+      versions: ["v1", "v2", "v1", "v2", "v2", "v2", "v2", "v1"],
+      seconds: [0, 2, 4, 6, 8, 10, 12, 25],
+      container: "new",
+    },
+    {
+      scenario: "after a third release served alone",
+      versions: ["v1", "v2", "v3", "v3", "v3", "v1", "v2", "v1"],
+      seconds: [0, 30, 40, 110, 180, 195, 200, 240],
+      container: null,
+    },
+  ])("reports a rollback $scenario", ({ versions, seconds, container }) => {
+    store = new SqliteStore(":memory:");
+    const start = Date.UTC(2027, 0, 1);
+    store.insertMany(versions.map((version, index) =>
+      makeEvent({
+        id: `release-${index}`,
+        trace_id: `t${index}`,
+        service: "api",
+        container: index === versions.length - 1 ? container : null,
+        deployment_id: version,
+        resource_attributes: { git_sha: version },
+        timestamp: new Date(start + seconds[index]! * 1000).toISOString(),
+      }),
+    ));
+
+    expect(investigateTrace(store, "t7").evidence.what_changed).toMatchObject([
+      { type: "deployment", from_value: "v2", to_value: "v1" },
+      { type: "commit", from_value: "v2", to_value: "v1" },
+    ]);
   });
 
   it("reports a config rollback while the deployment stays the same", () => {

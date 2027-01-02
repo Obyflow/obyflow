@@ -102,22 +102,34 @@ function previousObservation(
 
   // Read newest first, counting runs of latest, current, latest, current.
   // A single switch can be a rollback, so require two pairs and a recent
-  // sighting of current. Deployment IDs and commit SHAs may overlap with a
-  // third release and need more tolerance for bursty traffic.
+  // sighting of current. Measure silence from the padded window start.
+  // For deployment IDs and commit SHAs, allow at least 30 s of silence
+  // during light traffic and skip briefly interleaved third releases.
   let latest: Observation | null = null;
   let runs = 0;
   let lastSeen = 0;
   let lastTime = beforeMs;
+  let sinceCurrent = 0;
+  let betweenRuns = 0;
+  let thirdReleaseEnd: number | undefined;
   for (const { event, time } of history) {
     if (latest && time < beforeMs - RECENT_CHANGE_WINDOW_MS) break;
     const value = read(event);
     if (value === null) continue;
     latest ??= { event, value };
     if (value !== latest.value && value !== current.value) {
-      if (kind === "release") continue;
-      break;
+      if (kind !== "release") break;
+      // A sustained stretch of other releases separates two rollouts.
+      thirdReleaseEnd ??= time;
+      if (thirdReleaseEnd - time >= MIN_OVERLAP_SILENCE_MS) break;
+      continue;
     }
+    thirdReleaseEnd = undefined;
     if (latest.value === current.value) return latest;
+    if (value === latest.value) {
+      if (runs < 2) sinceCurrent++;
+      else betweenRuns++;
+    }
     if (time >= lastTime) continue;
     lastTime = time;
     const expected = runs % 2 === 0 ? latest.value : current.value;
@@ -126,7 +138,9 @@ function previousObservation(
     if (runs === 2) lastSeen = time;
     if (runs === 4) {
       const interval = lastSeen - time;
-      const maxSilence = kind === "release"
+      // A longer run than during overlap suggests the new release took over.
+      const quiet = sinceCurrent <= Math.max(3, 2 * betweenRuns);
+      const maxSilence = kind === "release" && quiet
         ? Math.max(2 * interval, MIN_OVERLAP_SILENCE_MS)
         : 2 * interval;
       return beforeMs - lastSeen <= maxSilence ? { event, value } : latest;
