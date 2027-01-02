@@ -139,6 +139,60 @@ describe("investigateTrace", () => {
     }
   });
 
+  it("ignores alternating releases until a new deployment and commit appear", () => {
+    store = new SqliteStore(":memory:");
+    const start = Date.UTC(2027, 0, 1);
+    const releaseEvent = (index: number, deployment: string, commit: string): Event =>
+      makeEvent({
+        id: `release-${index}`,
+        trace_id: `t${index}`,
+        service: "api",
+        deployment_id: deployment,
+        resource_attributes: { git_sha: commit },
+        timestamp: new Date(start + index * 10_000).toISOString(),
+        duration_ms: 20,
+        severity: "info",
+      });
+
+    store.insertMany(
+      Array.from({ length: 40 }, (_, index) =>
+        index % 2 === 0 ? releaseEvent(index, "v1", "aaa") : releaseEvent(index, "v2", "bbb"),
+      ),
+    );
+
+    for (const traceId of ["t37", "t38"]) {
+      expect(investigateTrace(store, traceId).evidence.what_changed).toEqual([]);
+    }
+    expect(store.getRecentIncidents()).toHaveLength(0);
+
+    store.insert(releaseEvent(40, "v3", "ccc"));
+    const { what_changed: changes } = investigateTrace(store, "t40").evidence;
+    expect(changes).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ type: "deployment", to_deployment_id: "v3" }),
+        expect.objectContaining({ type: "commit", to_value: "ccc" }),
+      ]),
+    );
+  });
+
+  it("reports a rollback after a rolling deployment has finished", () => {
+    store = new SqliteStore(":memory:");
+    const versions = ["v1", "v2", "v1", "v2", "v2", "v2", "v2", "v1"];
+    store.insertMany(versions.map((version, index) =>
+      makeEvent({
+        id: `rollback-${index}`,
+        trace_id: `t${index}`,
+        service: "api",
+        deployment_id: version,
+        timestamp: new Date(Date.UTC(2027, 0, 1) + index * 10_000).toISOString(),
+      }),
+    ));
+
+    expect(investigateTrace(store, "t7").evidence.what_changed).toMatchObject([
+      { type: "deployment", from_value: "v2", to_value: "v1" },
+    ]);
+  });
+
   it("detects separate metric series and masks only emitted labels", () => {
     const redaction = { enabled: true, fields: ["username"], applied_at: "evidence" as const };
     store = new SqliteStore(":memory:", redaction);

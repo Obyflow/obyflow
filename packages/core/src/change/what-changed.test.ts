@@ -156,3 +156,61 @@ describe("detectWhatChanged", () => {
     expect(changes[0]?.reason).toContain("no prior deployment on record");
   });
 });
+
+describe("concurrent releases", () => {
+  function sample(seconds: number, version: string, container?: string) {
+    return makeEvent({
+      timestamp: new Date(1_800_000_000_000 + seconds * 1000).toISOString(),
+      container,
+      deployment_id: version,
+      resource_attributes: {
+        git_sha: version, config_hash: version, feature_flags: [version],
+        model_version: version, dependency_versions: { lib: version },
+      },
+    });
+  }
+
+  function changes(history: Event[], current = sample(0, "a")) {
+    return detectWhatChanged(makeTrace([current], current.timestamp, current.timestamp), history, []);
+  }
+
+  it("ignores interleaved values in unordered history across all change types", () => {
+    expect(changes([sample(-2, "a"), sample(-4, "a"), sample(-1, "b"), sample(-3, "b")])).toEqual([]);
+  });
+
+  it("does not assume a shared host identifies a single replica", () => {
+    const onHost = (seconds: number, version: string) => ({
+      ...sample(seconds, version), host: "worker-1",
+    });
+    const history = [onHost(-4, "a"), onHost(-3, "b"), onHost(-2, "a"), onHost(-1, "b")];
+    expect(changes(history, onHost(0, "a"))).toEqual([]);
+  });
+
+  it("keeps a quiet canary that still appears at its usual interval", () => {
+    const history = [
+      sample(-120, "a"), sample(-90, "b"), sample(-60, "a"),
+      sample(-40, "b"), sample(-30, "b"), sample(-20, "b"), sample(-10, "b"),
+    ];
+    expect(changes(history)).toEqual([]);
+  });
+
+  it("keeps rollbacks after a single switch or expired overlap", () => {
+    for (const history of [
+      [sample(-4, "a"), sample(-3, "a"), sample(-2, "b"), sample(-1, "b")],
+      [sample(-301, "a"), sample(-3, "b"), sample(-2, "a"), sample(-1, "b")],
+      [sample(-3, "a"), sample(-3, "b"), sample(-2, "a"), sample(-1, "b")],
+    ]) {
+      const result = changes(history);
+      expect(result.map((change) => change.type)).toEqual([
+        "deployment", "commit", "config", "feature_flag", "model_version", "dependency",
+      ]);
+    }
+  });
+
+  it("compares with the same container even when another replica already runs the target", () => {
+    const result = changes([
+      sample(-4, "a", "x"), sample(-3, "b", "y"), sample(-2, "a", "x"), sample(-1, "b", "y"),
+    ], sample(0, "b", "x"));
+    expect(result[0]).toMatchObject({ type: "deployment", from_value: "a", to_value: "b" });
+  });
+});
