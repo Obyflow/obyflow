@@ -404,4 +404,46 @@ describe("renderInvestigationReport", () => {
     expect(report).toContain(`${"x".repeat(90)} token=[R…`);
     for (const leaked of ["hunter2", "4321", "abc", "undefined"]) expect(report).not.toContain(leaked);
   });
+
+  it("renders the operation name for per-operation latency anomalies in What Broke", () => {
+    const report = renderInvestigationReport({
+      title: "Investigation",
+      traceId: "t1",
+      evidenceObject: makeEvidenceObject({
+        anomalies: [
+          {
+            service: "api",
+            metric: "duration_ms",
+            operation: "llm_call:openai gpt-4o",
+            baseline: { mean: 500, stddev: 20, count: 6, method: "median_mad" },
+            current_value: 4500,
+            current_count: 3,
+            z_score: 10,
+            severity: "high",
+            is_anomalous: true,
+            insufficient_data: false,
+            low_sample_size: false,
+          },
+          {
+            service: "api",
+            metric: "duration_ms",
+            baseline: { mean: 100, stddev: 10, count: 6, method: "mean_stddev" },
+            current_value: 500,
+            current_count: 2,
+            z_score: 4,
+            severity: "high",
+            is_anomalous: true,
+            insufficient_data: false,
+            low_sample_size: false,
+          },
+        ],
+      }),
+      confidence: makeConfidence(),
+      llmResult: null,
+      llmNote: null,
+    });
+
+    expect(report).toContain("duration_ms (llm_call:openai gpt-4o)");
+    expect(report).toContain("duration_ms  z=4.00");
+  });
 });

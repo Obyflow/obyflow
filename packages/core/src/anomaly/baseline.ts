@@ -1,4 +1,5 @@
 import { Event } from "../event-model/event.schema.js";
+import { normalizeRoute } from "../latency/latency.js";
 
 export type DeviationSeverity = "none" | "low" | "medium" | "high";
 export type BaselineStatsMethod = "mean_stddev" | "median_mad";
@@ -49,6 +50,8 @@ export interface RollingBaselineResult {
 export interface AnomalyResult {
   metric: string;
   service: string;
+  /** Operation key scoped to this latency baseline (set for `duration_ms` anomalies). */
+  operation?: string;
   baseline: BaselineStats;
   current_value: number;
   current_count: number;
@@ -69,6 +72,8 @@ const FLAT_DURATION_RELATIVE_TOLERANCE = 1e-9;
 const FLAT_DURATION_SPREAD_RATIO = 0.05;
 const MIN_FLAT_DURATION_SPREAD_MS = 1;
 const MAD_CONSISTENCY_SCALE = 1.4826;
+const MAX_DISTINCT_RAW_URL_SEGMENTS = 8;
+const MAX_RAW_URL_GROUPS = 16;
 
 export function mean(values: number[]): number {
   if (values.length === 0) return 0;
@@ -295,10 +300,12 @@ function toAnomalyResult(
   metric: string,
   service: string,
   result: RollingBaselineResult,
+  operation?: string,
 ): AnomalyResult {
   return {
     metric,
     service,
+    ...(operation !== undefined ? { operation } : {}),
     baseline: result.baseline,
     current_value: result.current_value,
     current_count: result.current_count,
@@ -310,20 +317,334 @@ function toAnomalyResult(
   };
 }
 
+interface ParsedTraceTarget {
+  direction: "inbound" | "outbound";
+  method: string | null;
+  host: string;
+  leadingSlash: boolean;
+  segments: string[];
+  isRawUrl: boolean;
+}
+
+function nonEmptyText(value: unknown): string | null {
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+function splitUrlTarget(raw: string): {
+  host: string;
+  leadingSlash: boolean;
+  segments: string[];
+} {
+  const withoutQuery = raw.split(/[?#]/)[0] ?? "";
+  const match = withoutQuery.match(
+    /^[a-z][a-z0-9+.-]*:\/\/(?:[^/@]*@)?([^/]*)(.*)$/i,
+  );
+  const host = match ? match[1]! : "";
+  const rawPath = match ? match[2] || "/" : withoutQuery;
+  const normalizedPath = normalizeRoute(rawPath);
+  const leadingSlash = normalizedPath.startsWith("/");
+  const trimmed = leadingSlash ? normalizedPath.slice(1) : normalizedPath;
+  const segments = trimmed.length === 0 ? [] : trimmed.split("/");
+  return { host, leadingSlash, segments };
+}
+
+function formatTraceOperation(
+  direction: "inbound" | "outbound",
+  method: string | null,
+  target: string,
+): string {
+  const prefix = direction === "outbound" ? "outbound " : "";
+  const op = method ? `${prefix}${method} ${target}` : `${prefix}${target}`;
+  return `trace:${op}`;
+}
+
+function formatUrlTarget(
+  host: string,
+  leadingSlash: boolean,
+  segments: string[],
+): string {
+  return `${host}${leadingSlash ? "/" : ""}${segments.join("/")}`;
+}
+
+function parseTraceTarget(event: AnomalyEvent): ParsedTraceTarget | null {
+  if (event.type !== "trace") return null;
+  const attrs = event.attributes;
+  const route = nonEmptyText(attrs?.["route"]);
+  const url = nonEmptyText(attrs?.["url"]);
+  if (!route && !url) return null;
+  const direction = attrs?.["direction"] === "outbound" ? "outbound" : "inbound";
+  const method = nonEmptyText(attrs?.["method"])?.toUpperCase() ?? null;
+  const { host, leadingSlash, segments } = splitUrlTarget(route ?? url!);
+  return {
+    direction,
+    method,
+    host,
+    leadingSlash,
+    segments,
+    isRawUrl: route === null,
+  };
+}
+
+/**
+ * Derive the latency baseline operation key for an event.
+ * Keeps distinct event types and operations in separate baselines so traffic-mix
+ * shifts do not look like slowdowns.
+ */
+export function latencyOperationKey(event: AnomalyEvent): string {
+  const attrs = event.attributes;
+  if (event.type === "trace") {
+    const parsed = parseTraceTarget(event);
+    if (!parsed) return "trace";
+    return formatTraceOperation(
+      parsed.direction,
+      parsed.method,
+      formatUrlTarget(parsed.host, parsed.leadingSlash, parsed.segments),
+    );
+  }
+  if (event.type === "llm_call" || event.type === "embedding") {
+    const provider = nonEmptyText(attrs?.["provider"]);
+    const model = nonEmptyText(attrs?.["model"]);
+    const detail = [provider, model].filter(Boolean).join(" ");
+    return detail ? `${event.type}:${detail}` : event.type;
+  }
+  if (event.type === "vector_op") {
+    const provider = nonEmptyText(attrs?.["db_provider"]);
+    const op = nonEmptyText(attrs?.["operation"]);
+    const collection = nonEmptyText(attrs?.["collection"]);
+    const base = [provider, op].filter(Boolean).join(" ");
+    if (collection) {
+      return `vector_op:${base || "unknown"}/${collection}`;
+    }
+    return base ? `vector_op:${base}` : "vector_op";
+  }
+  if (event.type === "chain") {
+    const name = nonEmptyText(attrs?.["chain_name"]) ?? nonEmptyText(attrs?.["graph_node"]);
+    return name ? `chain:${name}` : "chain";
+  }
+  if (event.type === "tool_call") {
+    const name = nonEmptyText(attrs?.["tool_name"]);
+    return name ? `tool_call:${name}` : "tool_call";
+  }
+  if (event.type === "custom") {
+    const name = nonEmptyText(attrs?.["operation"]) ?? nonEmptyText(attrs?.["name"]);
+    return name ? `custom:${name}` : "custom";
+  }
+  return event.type;
+}
+
+function collapseRawUrlOperations(
+  rawEntries: { event: Event; target: ParsedTraceTarget }[],
+): Map<Event, string> {
+  const result = new Map<Event, string>();
+  const byGroup = new Map<string, { event: Event; target: ParsedTraceTarget }[]>();
+  for (const entry of rawEntries) {
+    const hasHost = entry.target.host.length > 0 ? "1" : "0";
+    const groupKey = `${entry.target.direction}\0${entry.target.method ?? ""}\0${hasHost}\0${entry.target.leadingSlash ? "1" : "0"}`;
+    const list = byGroup.get(groupKey) ?? [];
+    list.push(entry);
+    byGroup.set(groupKey, list);
+  }
+
+  for (const entries of byGroup.values()) {
+    const { direction, method, leadingSlash } = entries[0]!.target;
+    const distinctHosts = new Set(entries.map((e) => e.target.host));
+    const collapseHost =
+      entries[0]!.target.host.length > 0 &&
+      distinctHosts.size > MAX_DISTINCT_RAW_URL_SEGMENTS;
+
+    const working = entries.map((entry) => ({
+      event: entry.event,
+      host: collapseHost ? "*" : entry.target.host,
+      segments: [...entry.target.segments],
+    }));
+
+    const maxDepth = working.reduce((max, item) => Math.max(max, item.segments.length), 0);
+    for (let depth = 0; depth < maxDepth; depth += 1) {
+      const valuesByPrefix = new Map<string, Set<string>>();
+      for (const item of working) {
+        if (depth >= item.segments.length) continue;
+        const prefix = JSON.stringify([item.host, ...item.segments.slice(0, depth)]);
+        const values = valuesByPrefix.get(prefix) ?? new Set<string>();
+        values.add(item.segments[depth]!);
+        valuesByPrefix.set(prefix, values);
+      }
+      for (const item of working) {
+        if (depth >= item.segments.length) continue;
+        const prefix = JSON.stringify([item.host, ...item.segments.slice(0, depth)]);
+        if ((valuesByPrefix.get(prefix)?.size ?? 0) > MAX_DISTINCT_RAW_URL_SEGMENTS) {
+          item.segments[depth] = "*";
+        }
+      }
+    }
+
+    let targets = working.map((item) =>
+      formatUrlTarget(item.host, leadingSlash, item.segments),
+    );
+    if (new Set(targets).size > MAX_RAW_URL_GROUPS) {
+      targets = working.map((item) =>
+        item.segments.length > 2
+          ? formatUrlTarget(item.host, leadingSlash, [
+              item.segments[0]!,
+              item.segments[1]!,
+              "**",
+            ])
+          : formatUrlTarget(item.host, leadingSlash, item.segments),
+      );
+    }
+    if (new Set(targets).size > MAX_RAW_URL_GROUPS) {
+      const fallback = formatTraceOperation(direction, method, "*");
+      for (const item of working) result.set(item.event, fallback);
+    } else {
+      for (let i = 0; i < working.length; i += 1) {
+        result.set(
+          working[i]!.event,
+          formatTraceOperation(direction, method, targets[i]!),
+        );
+      }
+    }
+  }
+  return result;
+}
+
+function groupLatencyEvents(events: Event[], service: string): Map<string, Event[]> {
+  const timed = events.filter(
+    (e) => e.service === service && e.duration_ms !== null,
+  );
+  const rawTraceEntries: { event: Event; target: ParsedTraceTarget }[] = [];
+  for (const event of timed) {
+    const parsed = parseTraceTarget(event);
+    if (parsed?.isRawUrl) rawTraceEntries.push({ event, target: parsed });
+  }
+  const collapsedRawOps =
+    rawTraceEntries.length > 0 ? collapseRawUrlOperations(rawTraceEntries) : null;
+
+  const groups = new Map<string, Event[]>();
+  for (const event of timed) {
+    const op = collapsedRawOps?.get(event) ?? latencyOperationKey(event);
+    const list = groups.get(op) ?? [];
+    list.push(event);
+    groups.set(op, list);
+  }
+  return groups;
+}
+
+function parseTracePattern(detail: string): {
+  direction: "inbound" | "outbound";
+  method: string | null;
+  target: string;
+} {
+  const outbound = detail.startsWith("outbound ");
+  const rest = outbound ? detail.slice("outbound ".length) : detail;
+  const methodMatch = rest.match(/^([A-Z][A-Z0-9_-]*) (.+)$/);
+  return {
+    direction: outbound ? "outbound" : "inbound",
+    method: methodMatch ? methodMatch[1]! : null,
+    target: methodMatch ? methodMatch[2]! : rest,
+  };
+}
+
+export function latencyOperationMatches(
+  event: AnomalyEvent,
+  operation: string,
+): boolean {
+  if (latencyOperationKey(event) === operation) return true;
+  if (!operation.startsWith("trace:") || !operation.includes("*")) return false;
+  const parsedEvent = parseTraceTarget(event);
+  if (!parsedEvent || !parsedEvent.isRawUrl) return false;
+
+  const pattern = parseTracePattern(operation.slice("trace:".length));
+  if (
+    parsedEvent.direction !== pattern.direction ||
+    parsedEvent.method !== pattern.method
+  ) {
+    return false;
+  }
+  if (pattern.target === "*") return parsedEvent.isRawUrl;
+
+  let patternPath = pattern.target;
+  if (parsedEvent.host.length > 0) {
+    const slash = pattern.target.indexOf("/");
+    if (slash <= 0) return false;
+    const patternHost = pattern.target.slice(0, slash);
+    patternPath = pattern.target.slice(slash);
+    if (patternHost !== "*" && patternHost !== parsedEvent.host) return false;
+  } else if (pattern.target.startsWith("*/")) {
+    return false;
+  }
+
+  const patternLeadingSlash = patternPath.startsWith("/");
+  if (patternLeadingSlash !== parsedEvent.leadingSlash) return false;
+  const trimmed = patternLeadingSlash ? patternPath.slice(1) : patternPath;
+  const patternSegments = trimmed.length === 0 ? [] : trimmed.split("/");
+
+  if (
+    patternSegments.length > 0 &&
+    patternSegments[patternSegments.length - 1] === "**"
+  ) {
+    const prefixLen = patternSegments.length - 1;
+    if (parsedEvent.segments.length < prefixLen) return false;
+    for (let i = 0; i < prefixLen; i += 1) {
+      if (patternSegments[i] !== "*" && patternSegments[i] !== parsedEvent.segments[i]) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  if (patternSegments.length !== parsedEvent.segments.length) return false;
+  for (let i = 0; i < patternSegments.length; i += 1) {
+    if (patternSegments[i] !== "*" && patternSegments[i] !== parsedEvent.segments[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function compareLatencyAnomalies(a: AnomalyResult, b: AnomalyResult): number {
+  if (a.is_anomalous !== b.is_anomalous) return a.is_anomalous ? -1 : 1;
+  if (a.is_anomalous && b.is_anomalous) {
+    const diff = Math.abs(b.z_score) - Math.abs(a.z_score);
+    if (diff !== 0) return diff;
+  }
+  if (a.insufficient_data !== b.insufficient_data) {
+    return a.insufficient_data ? 1 : -1;
+  }
+  return (a.operation ?? "").localeCompare(b.operation ?? "");
+}
+
+/**
+ * Compute rolling latency baselines per operation key for a service so traffic-mix
+ * shifts across distinct operations do not trigger false anomalies.
+ */
+export function detectLatencyAnomalies(
+  events: Event[],
+  service: string,
+  options?: RollingBaselineOptions,
+): AnomalyResult[] {
+  const groups = groupLatencyEvents(events, service);
+  if (groups.size === 0) {
+    return [toAnomalyResult("duration_ms", service, emptyRollingResult())];
+  }
+  const results: AnomalyResult[] = [];
+  for (const [operation, groupEvents] of groups.entries()) {
+    const points = groupEvents.map((e) => ({
+      timestamp: e.timestamp,
+      value: e.duration_ms as number,
+      deployment_id: e.deployment_id,
+    }));
+    const result = scoreRollingBaseline(points, options ?? {}, durationZScoreOf);
+    results.push(toAnomalyResult("duration_ms", service, result, operation));
+  }
+  results.sort(compareLatencyAnomalies);
+  return results;
+}
+
 export function detectLatencyAnomaly(
   events: Event[],
   service: string,
   options?: RollingBaselineOptions,
 ): AnomalyResult {
-  const points = events
-    .filter((e) => e.service === service && e.duration_ms !== null)
-    .map((e) => ({
-      timestamp: e.timestamp,
-      value: e.duration_ms as number,
-      deployment_id: e.deployment_id,
-    }));
-  const result = scoreRollingBaseline(points, options ?? {}, durationZScoreOf);
-  return toAnomalyResult("duration_ms", service, result);
+  return detectLatencyAnomalies(events, service, options)[0]!;
 }
 
 export function detectErrorRateAnomaly(
@@ -377,9 +698,29 @@ function eventValue(event: AnomalyEvent, metric: string): number | null {
   return typeof value === "number" ? value : null;
 }
 
+export function matchesAnomalyEvent(
+  event: AnomalyEvent,
+  anomaly: Pick<AnomalyResult, "service" | "metric" | "operation">,
+): boolean {
+  if (event.service !== anomaly.service) return false;
+  if (anomaly.metric === "duration_ms") {
+    if (event.duration_ms === null) return false;
+    return anomaly.operation === undefined || latencyOperationMatches(event, anomaly.operation);
+  }
+  if (anomaly.metric === "error_rate") {
+    return event.severity === "error" || event.severity === "critical";
+  }
+  if (anomaly.metric.startsWith("metric:")) {
+    const metricName = anomaly.metric.slice("metric:".length);
+    return event.type === "metric" && event.attributes?.["name"] === metricName;
+  }
+  return false;
+}
+
 /**
- * Anomalies cover every request of a service. This tells whether one event is part of the
- * anomaly: it failed, or its own value is out of the normal range on the same side.
+ * Anomalies cover every request of a service (or one operation for latency). This tells
+ * whether one event is part of the anomaly: it failed, or its own value is out of the
+ * normal range on the same side.
  */
 export function contributesToAnomaly(
   event: AnomalyEvent,
@@ -389,6 +730,13 @@ export function contributesToAnomaly(
   if (!anomaly.is_anomalous || event.service !== anomaly.service) return false;
   if (anomaly.metric === "error_rate") {
     return event.severity === "error" || event.severity === "critical";
+  }
+  if (
+    anomaly.metric === "duration_ms" &&
+    anomaly.operation !== undefined &&
+    !latencyOperationMatches(event, anomaly.operation)
+  ) {
+    return false;
   }
   const value = eventValue(event, anomaly.metric);
   if (value === null) return false;
@@ -405,7 +753,7 @@ export function detectAnomalies(
   options?: RollingBaselineOptions,
 ): AnomalyResult[] {
   const results: AnomalyResult[] = [];
-  results.push(detectLatencyAnomaly(events, service, options));
+  results.push(...detectLatencyAnomalies(events, service, options));
   results.push(detectErrorRateAnomaly(events, service, options));
 
   const metricNames = new Set<string>();

@@ -1,6 +1,6 @@
 import { Event } from "../event-model/event.schema.js";
 import { CorrelatedTrace, SpanNode } from "../correlation/correlate.js";
-import { AnomalyResult } from "../anomaly/baseline.js";
+import { AnomalyResult, matchesAnomalyEvent } from "../anomaly/baseline.js";
 import { RedactionConfig, redactAttributes } from "./redact.js";
 
 export type EvidenceEdgeType = "CALLED" | "FAILED" | "CAUSED" | "AFFECTED";
@@ -32,19 +32,6 @@ function isFailedEvent(event: Event): boolean {
   if (event.severity === "error" || event.severity === "critical") return true;
   if (event.type === "tool_call" && event.attributes?.["status"] === "error") return true;
   if (event.type === "chain" && event.attributes?.["status"] === "error") return true;
-  return false;
-}
-
-function anomalyMatchesEvent(event: Event, anomaly: AnomalyResult): boolean {
-  if (event.service !== anomaly.service) return false;
-  if (anomaly.metric === "duration_ms") return event.duration_ms !== null;
-  if (anomaly.metric === "error_rate") {
-    return event.severity === "error" || event.severity === "critical";
-  }
-  if (anomaly.metric.startsWith("metric:")) {
-    const metricName = anomaly.metric.slice("metric:".length);
-    return event.type === "metric" && event.attributes?.["name"] === metricName;
-  }
   return false;
 }
 
@@ -125,6 +112,76 @@ export function redactMetricLabel(metric: string, config?: RedactionConfig): str
   return `metric:${redactAttributes({ name }, config).name as string}`;
 }
 
+function redactFieldValue(key: string, value: string, config: RedactionConfig): string {
+  return redactAttributes({ [key]: value }, config)[key] as string;
+}
+
+function redactAnyField(keys: string[], value: string, config: RedactionConfig): string {
+  for (const key of keys) {
+    const masked = redactFieldValue(key, value, config);
+    if (masked !== value) return masked;
+  }
+  return value;
+}
+
+/** Redact user-supplied parts of a latency operation label using their source attribute keys. */
+export function redactOperationLabel(operation: string, config?: RedactionConfig): string {
+  if (!config?.enabled) return operation;
+  const colon = operation.indexOf(":");
+  if (colon === -1) return operation;
+  const eventType = operation.slice(0, colon);
+  const detail = operation.slice(colon + 1);
+  let maskedDetail: string;
+
+  if (eventType === "trace") {
+    const outbound = detail.startsWith("outbound ");
+    const rest = outbound ? detail.slice("outbound ".length) : detail;
+    const methodMatch = rest.match(/^([A-Z][A-Z0-9_-]*) (.+)$/);
+    const prefix = `${outbound ? "outbound " : ""}${methodMatch ? `${methodMatch[1]} ` : ""}`;
+    const target = methodMatch ? methodMatch[2]! : rest;
+    maskedDetail = `${prefix}${redactAnyField(["route", "url"], target, config)}`;
+  } else if (eventType === "llm_call" || eventType === "embedding") {
+    const space = detail.indexOf(" ");
+    if (space !== -1) {
+      const provider = redactFieldValue("provider", detail.slice(0, space), config);
+      const model = redactFieldValue("model", detail.slice(space + 1), config);
+      maskedDetail = `${provider} ${model}`;
+    } else {
+      maskedDetail = redactAnyField(["model", "provider"], detail, config);
+    }
+  } else if (eventType === "vector_op") {
+    const slash = detail.indexOf("/");
+    const base = slash === -1 ? detail : detail.slice(0, slash);
+    const collection = slash === -1 ? null : detail.slice(slash + 1);
+    const space = base.indexOf(" ");
+    const maskedBase =
+      space !== -1
+        ? `${redactFieldValue("db_provider", base.slice(0, space), config)} ${redactFieldValue("operation", base.slice(space + 1), config)}`
+        : redactAnyField(["operation", "db_provider"], base, config);
+    maskedDetail =
+      collection !== null
+        ? `${maskedBase}/${redactFieldValue("collection", collection, config)}`
+        : maskedBase;
+  } else if (eventType === "chain") {
+    maskedDetail = redactFieldValue("chain_name", detail, config);
+  } else if (eventType === "tool_call") {
+    maskedDetail = redactFieldValue("tool_name", detail, config);
+  } else {
+    maskedDetail = redactAnyField(["operation", "name"], detail, config);
+  }
+
+  return `${eventType}:${maskedDetail}`;
+}
+
+export function formatAnomalyLabel(
+  anomaly: Pick<AnomalyResult, "metric" | "operation">,
+  config?: RedactionConfig,
+): string {
+  const metric = redactMetricLabel(anomaly.metric, config);
+  if (!anomaly.operation) return metric;
+  return `${metric} (${redactOperationLabel(anomaly.operation, config)})`;
+}
+
 function addAnomalyCausationEdges(
   events: Event[],
   anomalies: AnomalyResult[],
@@ -134,7 +191,7 @@ function addAnomalyCausationEdges(
   const anomalous = anomalies.filter((a) => a.is_anomalous);
   for (const anomaly of anomalous) {
     const matching = events
-      .filter((e) => anomalyMatchesEvent(e, anomaly))
+      .filter((e) => matchesAnomalyEvent(e, anomaly))
       .sort((a, b) => timeOf(a) - timeOf(b));
     if (matching.length === 0) continue;
     const trigger = matching[0];
@@ -147,7 +204,7 @@ function addAnomalyCausationEdges(
         from: trigger.id,
         to: event.id,
         type: "CAUSED",
-        reason: `anomalous ${redactMetricLabel(anomaly.metric, redaction)} on ${anomaly.service} precedes this failure`,
+        reason: `anomalous ${formatAnomalyLabel(anomaly, redaction)} on ${anomaly.service} precedes this failure`,
       });
     }
   }

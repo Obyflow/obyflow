@@ -10,10 +10,13 @@ import {
   bucketPoints,
   computeRollingBaseline,
   detectLatencyAnomaly,
+  detectLatencyAnomalies,
   detectErrorRateAnomaly,
   detectMetricValueAnomaly,
   detectAnomalies,
   contributesToAnomaly,
+  latencyOperationKey,
+  latencyOperationMatches,
 } from "./baseline.js";
 import type { Event } from "../event-model/event.schema.js";
 
@@ -451,5 +454,380 @@ describe("contributesToAnomaly", () => {
     expect(dropped.is_anomalous).toBe(true);
     expect(contributesToAnomaly(makeEvent({}), dropped)).toBe(false);
     expect(contributesToAnomaly(makeEvent({ severity: "critical" }), dropped)).toBe(true);
+  });
+
+  it("scopes duration_ms anomalies to matching operations including collapsed raw URLs", () => {
+    const events: Event[] = [];
+    for (let b = 0; b < 5; b += 1) {
+      events.push(
+        makeEvent({
+          service: "api",
+          type: "trace",
+          attributes: { method: "GET", route: "/health" },
+          duration_ms: 20,
+          timestamp: ts(b),
+        }),
+      );
+    }
+    events.push(
+      makeEvent({
+        service: "api",
+        type: "trace",
+        attributes: { method: "GET", route: "/health" },
+        duration_ms: 200,
+        timestamp: ts(5),
+      }),
+    );
+
+    const anomaly = detectLatencyAnomaly(events, "api", { windowMs: WINDOW_MS });
+    expect(anomaly.is_anomalous).toBe(true);
+    expect(anomaly.operation).toBe("trace:GET /health");
+    expect(
+      contributesToAnomaly(
+        makeEvent({
+          service: "api",
+          type: "trace",
+          attributes: { method: "GET", route: "/health" },
+          duration_ms: 200,
+        }),
+        anomaly,
+      ),
+    ).toBe(true);
+    // A normally slow LLM call must not be blamed for a /health latency spike.
+    expect(
+      contributesToAnomaly(
+        makeEvent({
+          service: "api",
+          type: "llm_call",
+          attributes: { provider: "openai", model: "gpt-4o" },
+          duration_ms: 2000,
+        }),
+        anomaly,
+      ),
+    ).toBe(false);
+
+    const wildcardAnomaly = { ...anomaly, operation: "trace:GET /users/*" };
+    expect(
+      contributesToAnomaly(
+        makeEvent({
+          service: "api",
+          type: "trace",
+          attributes: { method: "GET", url: "/users/alice" },
+          duration_ms: 200,
+        }),
+        wildcardAnomaly,
+      ),
+    ).toBe(true);
+    // Explicit templated routes are not grouped into raw-URL wildcards.
+    expect(
+      contributesToAnomaly(
+        makeEvent({
+          service: "api",
+          type: "trace",
+          attributes: { method: "GET", route: "/users/profile" },
+          duration_ms: 200,
+        }),
+        wildcardAnomaly,
+      ),
+    ).toBe(false);
+  });
+});
+
+describe("per-operation latency baselining", () => {
+  it("does not flag a latency anomaly when only the traffic mix changes", () => {
+    const events: Event[] = [];
+    for (let b = 0; b < 6; b += 1) {
+      for (let i = 0; i < 10; i += 1) {
+        events.push(
+          makeEvent({
+            service: "api",
+            type: "trace",
+            duration_ms: 20,
+            timestamp: ts(b, i),
+          }),
+        );
+      }
+      events.push(
+        makeEvent({
+          service: "api",
+          type: "llm_call",
+          duration_ms: 2000,
+          timestamp: ts(b, 20),
+        }),
+      );
+    }
+    for (let i = 0; i < 3; i += 1) {
+      events.push(
+        makeEvent({
+          service: "api",
+          type: "trace",
+          duration_ms: 20,
+          timestamp: ts(6, i),
+        }),
+      );
+    }
+    for (let i = 0; i < 10; i += 1) {
+      events.push(
+        makeEvent({
+          service: "api",
+          type: "llm_call",
+          duration_ms: 2000,
+          timestamp: ts(6, 10 + i),
+        }),
+      );
+    }
+
+    const results = detectLatencyAnomalies(events, "api", {
+      windowMs: WINDOW_MS,
+      useRobustStats: true,
+    });
+    expect(results).toHaveLength(2);
+    expect(results.every((r) => !r.is_anomalous)).toBe(true);
+    expect(results.map((r) => r.operation).sort()).toEqual(["llm_call", "trace"]);
+  });
+
+  it("detects and names a rare operation slowdown hidden by many fast requests", () => {
+    const events: Event[] = [];
+    for (let b = 0; b < 5; b += 1) {
+      for (let i = 0; i < 20; i += 1) {
+        events.push(
+          makeEvent({
+            service: "api",
+            type: "trace",
+            attributes: { method: "GET", route: "/health" },
+            duration_ms: 10,
+            timestamp: ts(b, i),
+          }),
+        );
+      }
+      events.push(
+        makeEvent({
+          service: "api",
+          type: "vector_op",
+          attributes: { db_provider: "pinecone", operation: "query", collection: "docs" },
+          duration_ms: 40,
+          timestamp: ts(b, 50),
+        }),
+      );
+      events.push(
+        makeEvent({
+          service: "api",
+          type: "vector_op",
+          attributes: { db_provider: "pinecone", operation: "query", collection: "archive" },
+          duration_ms: 400,
+          timestamp: ts(b, 60),
+        }),
+      );
+    }
+    for (let i = 0; i < 20; i += 1) {
+      events.push(
+        makeEvent({
+          service: "api",
+          type: "trace",
+          attributes: { method: "GET", route: "/health" },
+          duration_ms: 10,
+          timestamp: ts(5, i),
+        }),
+      );
+    }
+    events.push(
+      makeEvent({
+        service: "api",
+        type: "vector_op",
+        attributes: { db_provider: "pinecone", operation: "query", collection: "docs" },
+        duration_ms: 400,
+        timestamp: ts(5, 50),
+      }),
+    );
+    events.push(
+      makeEvent({
+        service: "api",
+        type: "vector_op",
+        attributes: { db_provider: "pinecone", operation: "query", collection: "archive" },
+        duration_ms: 400,
+        timestamp: ts(5, 60),
+      }),
+    );
+
+    const results = detectLatencyAnomalies(events, "api", {
+      windowMs: WINDOW_MS,
+      useRobustStats: true,
+    });
+    const anomalous = results.filter((r) => r.is_anomalous);
+    expect(anomalous).toHaveLength(1);
+    expect(anomalous[0]?.operation).toBe("vector_op:pinecone query/docs");
+    expect(anomalous[0]?.baseline.mean).toBe(40);
+    expect(anomalous[0]?.current_value).toBe(400);
+    expect(detectLatencyAnomaly(events, "api", { windowMs: WINDOW_MS, useRobustStats: true }).operation).toBe(
+      "vector_op:pinecone query/docs",
+    );
+  });
+
+  it("marks a new operation with insufficient history without flagging it against another operation", () => {
+    const events: Event[] = [];
+    for (let b = 0; b < 5; b += 1) {
+      events.push(
+        makeEvent({
+          service: "api",
+          type: "trace",
+          attributes: { method: "GET", route: "/health" },
+          duration_ms: 15,
+          timestamp: ts(b),
+        }),
+      );
+    }
+    events.push(
+      makeEvent({
+        service: "api",
+        type: "trace",
+        attributes: { method: "GET", route: "/health" },
+        duration_ms: 15,
+        timestamp: ts(5),
+      }),
+      makeEvent({
+        service: "api",
+        type: "llm_call",
+        attributes: { provider: "anthropic", model: "claude-sonnet-4" },
+        duration_ms: 3000,
+        timestamp: ts(5, 20),
+      }),
+    );
+
+    const results = detectLatencyAnomalies(events, "api", { windowMs: WINDOW_MS });
+    const llm = results.find((r) => r.operation === "llm_call:anthropic claude-sonnet-4");
+    expect(llm).toMatchObject({ is_anomalous: false, insufficient_data: true });
+    expect(results.every((r) => !r.is_anomalous)).toBe(true);
+  });
+
+  it("normalizes high-cardinality IDs and query strings into a single URL group", () => {
+    const events: Event[] = [];
+    for (let b = 0; b < 5; b += 1) {
+      for (let i = 0; i < 5; i += 1) {
+        const id = b * 10 + i + 1;
+        events.push(
+          makeEvent({
+            service: "api",
+            type: "trace",
+            attributes: { method: "GET", url: `/users/${id}?page=${i}` },
+            duration_ms: 25,
+            timestamp: ts(b, i),
+          }),
+        );
+      }
+    }
+    events.push(
+      makeEvent({
+        service: "api",
+        type: "trace",
+        attributes: { method: "GET", url: "/users/99999?page=1" },
+        duration_ms: 500,
+        timestamp: ts(5),
+      }),
+    );
+
+    const results = detectLatencyAnomalies(events, "api", { windowMs: WINDOW_MS });
+    expect(results).toHaveLength(1);
+    expect(results[0]?.operation).toBe("trace:GET /users/:id");
+    expect(results[0]?.is_anomalous).toBe(true);
+  });
+
+  it("collapses high-cardinality non-ID raw URL slugs and outbound hosts into bounded groups", () => {
+    const slugs = Array.from({ length: 25 }, (_, i) => `slug-${String.fromCharCode(97 + i)}a`);
+    const events: Event[] = [];
+    for (let b = 0; b < 5; b += 1) {
+      for (let i = 0; i < 5; i += 1) {
+        const slug = slugs[b * 5 + i]!;
+        events.push(
+          makeEvent({
+            service: "api",
+            type: "trace",
+            attributes: { method: "GET", url: `/articles/${slug}` },
+            duration_ms: 30,
+            timestamp: ts(b, i),
+          }),
+        );
+      }
+      events.push(
+        makeEvent({
+          service: "api",
+          type: "trace",
+          attributes: { method: "GET", url: "/health" },
+          duration_ms: 5,
+          timestamp: ts(b, 50),
+        }),
+      );
+    }
+    events.push(
+      makeEvent({
+        service: "api",
+        type: "trace",
+        attributes: { method: "GET", url: "/articles/new-slow-post" },
+        duration_ms: 900,
+        timestamp: ts(5, 10),
+      }),
+      makeEvent({
+        service: "api",
+        type: "trace",
+        attributes: { method: "GET", url: "/health" },
+        duration_ms: 5,
+        timestamp: ts(5, 20),
+      }),
+    );
+
+    const results = detectLatencyAnomalies(events, "api", { windowMs: WINDOW_MS });
+    expect(results).toHaveLength(2);
+    expect(results[0]).toMatchObject({
+      operation: "trace:GET /articles/*",
+      is_anomalous: true,
+    });
+    expect(results[1]).toMatchObject({
+      operation: "trace:GET /health",
+      is_anomalous: false,
+    });
+
+    // High-cardinality outbound hosts also collapse instead of creating one group per host.
+    const outboundEvents = Array.from({ length: 20 }, (_, i) =>
+      makeEvent({
+        service: "crawler",
+        type: "trace",
+        attributes: {
+          method: "GET",
+          direction: "outbound",
+          url: `https://site-${String.fromCharCode(97 + i)}.example.test/robots.txt`,
+        },
+        duration_ms: 50,
+        timestamp: ts(i % 5, i),
+      }),
+    );
+    const outboundResults = detectLatencyAnomalies(outboundEvents, "crawler", { windowMs: WINDOW_MS });
+    expect(outboundResults).toHaveLength(1);
+    expect(outboundResults[0]?.operation).toBe("trace:outbound GET */robots.txt");
+    expect(
+      latencyOperationMatches(outboundEvents[0]!, "trace:outbound GET */robots.txt"),
+    ).toBe(true);
+    expect(
+      latencyOperationKey(
+        makeEvent({
+          type: "vector_op",
+          attributes: { db_provider: "qdrant", operation: "upsert", collection: "docs" },
+        }),
+      ),
+    ).toBe("vector_op:qdrant upsert/docs");
+  });
+
+  it("bounds raw URL groups even when paths vary in depth", () => {
+    const events = Array.from({ length: 30 }, (_, i) => {
+      const segments = Array.from({ length: (i % 6) + 1 }, (__, d) => `seg${d}p${i}`);
+      return makeEvent({
+        service: "api",
+        type: "trace",
+        attributes: { method: "GET", url: `/${segments.join("/")}` },
+        duration_ms: 20,
+        timestamp: ts(i % 5, i),
+      });
+    });
+
+    const results = detectLatencyAnomalies(events, "api", { windowMs: WINDOW_MS });
+    expect(results.length).toBeLessThanOrEqual(16);
   });
 });

@@ -1,7 +1,7 @@
 import { Event } from "../event-model/event.schema.js";
 import { CorrelatedTrace, SpanNode } from "../correlation/correlate.js";
 import { TimeWindow } from "../correlation/join-keys.js";
-import { AnomalyResult } from "../anomaly/baseline.js";
+import { AnomalyResult, matchesAnomalyEvent } from "../anomaly/baseline.js";
 import {
   RedactionConfig,
   DEFAULT_REDACTION_CONFIG,
@@ -20,7 +20,13 @@ import {
   ChainStepDiagnosisOptions,
   ChainStepSignal,
 } from "./chain-diagnosis.js";
-import { buildEvidenceGraph, EvidenceGraph, redactMetricLabel } from "./evidence-graph.js";
+import {
+  buildEvidenceGraph,
+  EvidenceGraph,
+  formatAnomalyLabel,
+  redactMetricLabel,
+  redactOperationLabel,
+} from "./evidence-graph.js";
 import { detectTelemetryGaps, TelemetryFailure, TelemetryHealthReport } from "../telemetry/health.js";
 import { detectWhatChanged, ChangeEvent } from "../change/what-changed.js";
 import type { SimilarIncident } from "../incident/memory.js";
@@ -80,21 +86,6 @@ export interface IncidentIdentity {
 }
 
 const DEFAULT_MAX_EVIDENCE_ITEMS = 25;
-
-function anomalyMatchesEvent(event: Event, anomaly: AnomalyResult): boolean {
-  if (anomaly.service !== event.service) return false;
-  if (anomaly.metric === "duration_ms") return event.duration_ms !== null;
-  if (anomaly.metric === "error_rate") {
-    return event.severity === "error" || event.severity === "critical";
-  }
-  if (anomaly.metric.startsWith("metric:")) {
-    const metricName = anomaly.metric.slice("metric:".length);
-    return (
-      event.type === "metric" && event.attributes?.["name"] === metricName
-    );
-  }
-  return false;
-}
 
 function groupRetrievalSignalsByEvent(
   signals: RetrievalSignal[],
@@ -175,14 +166,14 @@ function scoreEvent(
   }
 
   const anomalousMatch = anomalies
-    .filter((a) => a.is_anomalous && anomalyMatchesEvent(event, a))
+    .filter((a) => a.is_anomalous && matchesAnomalyEvent(event, a))
     .sort((a, b) => Math.abs(b.z_score) - Math.abs(a.z_score))[0];
 
   if (anomalousMatch) {
     return {
       score: 70 + Math.min(20, Math.abs(anomalousMatch.z_score)),
-      reason: `contributes to anomalous ${redactMetricLabel(anomalousMatch.metric, redaction)} on ${anomalousMatch.service}`,
-      rawReason: `contributes to anomalous ${anomalousMatch.metric} on ${anomalousMatch.service}`,
+      reason: `contributes to anomalous ${formatAnomalyLabel(anomalousMatch, redaction)} on ${anomalousMatch.service}`,
+      rawReason: `contributes to anomalous ${formatAnomalyLabel(anomalousMatch)} on ${anomalousMatch.service}`,
     };
   }
 
@@ -352,7 +343,13 @@ export function buildEvidenceWithIdentity(
     generated_at: new Date().toISOString(),
     summary: buildSummary(trace),
     anomalies: redactionConfig.enabled
-      ? anomalies.map((anomaly) => ({ ...anomaly, metric: redactMetricLabel(anomaly.metric, redactionConfig) }))
+      ? anomalies.map((anomaly) => ({
+          ...anomaly,
+          metric: redactMetricLabel(anomaly.metric, redactionConfig),
+          ...(anomaly.operation !== undefined
+            ? { operation: redactOperationLabel(anomaly.operation, redactionConfig) }
+            : {}),
+        }))
       : anomalies,
     evidence,
     redaction_applied: redactionConfig.enabled,
