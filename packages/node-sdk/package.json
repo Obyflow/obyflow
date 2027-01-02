@@ -37,6 +37,9 @@
     "@obyflow/adapter-framework": "workspace:*"
   },
   "devDependencies": {
+    "@anthropic-ai/sdk": "0.134.0",
+    "@google/genai": "3.6.1",
+    "openai": "7.77.0",
     "@types/node": "^22.20.7",
     "pino": "^10.4.0",
     "winston": "^3.19.0"

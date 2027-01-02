@@ -13,12 +13,9 @@ from ..resource_attributes import ResourceAttributesInput, resolve_resource_attr
 from ..tracing_headers import format_traceparent, new_span_id
 
 _patched_requests = False
-_patched_httpx_sync = False
-_patched_httpx_async = False
+_patched_http_clients = {}
 _active_options: Optional[Dict[str, Any]] = None
 _original_requests_request = None
-_original_httpx_send = None
-_original_httpx_async_send = None
 
 
 def _emit_outbound_event(
@@ -135,105 +132,80 @@ def _instrument_requests() -> None:
     _patched_requests = True
 
 
-def _instrument_httpx_sync(httpx) -> None:
-    global _patched_httpx_sync, _original_httpx_send
-    if _patched_httpx_sync:
+def _prepare_httpx_request(request):
+    trace_id = get_active_trace_id()
+    request_id = get_active_request_id()
+    parent_span_id = get_active_span_id()
+    span_id = new_span_id() if trace_id else None
+    if trace_id and span_id:
+        request.headers["x-obyflow-trace-id"] = trace_id
+        request.headers["x-obyflow-parent-span-id"] = span_id
+        traceparent = format_traceparent(trace_id, span_id)
+        if traceparent:
+            request.headers["traceparent"] = traceparent
+    return trace_id, request_id, span_id, parent_span_id
+
+
+def _instrument_httpx_module(module) -> None:
+    if module in _patched_http_clients:
         return
-    original_send = httpx.Client.send
-    _original_httpx_send = original_send
+    original_sync = module.Client.send
+    original_async = module.AsyncClient.send
 
     def wrapped_send(self, request, *args: Any, **kwargs: Any):
         started_at = time.monotonic()
+        trace_ids = _prepare_httpx_request(request)
         status_code = None
         error = None
-        trace_id = get_active_trace_id()
-        request_id = get_active_request_id()
-        parent_span_id = get_active_span_id()
-        span_id = new_span_id() if trace_id else None
-        if trace_id and span_id:
-            request.headers["x-obyflow-trace-id"] = trace_id
-            request.headers["x-obyflow-parent-span-id"] = span_id
-            traceparent = format_traceparent(trace_id, span_id)
-            if traceparent:
-                request.headers["traceparent"] = traceparent
         try:
-            response = original_send(self, request, *args, **kwargs)
+            response = original_sync(self, request, *args, **kwargs)
             status_code = response.status_code
             return response
         except Exception as exc:
             error = exc
             raise
         finally:
-            duration_ms = (time.monotonic() - started_at) * 1000
             _emit_outbound_event(
-                request.method,
-                str(request.url),
-                status_code,
-                duration_ms,
-                error,
-                trace_id,
-                request_id,
-                span_id,
-                parent_span_id,
+                request.method, str(request.url), status_code,
+                (time.monotonic() - started_at) * 1000, error, *trace_ids
             )
-
-    httpx.Client.send = wrapped_send
-    _patched_httpx_sync = True
-
-
-def _instrument_httpx_async(httpx) -> None:
-    global _patched_httpx_async, _original_httpx_async_send
-    if _patched_httpx_async:
-        return
-    original_async_send = httpx.AsyncClient.send
-    _original_httpx_async_send = original_async_send
 
     async def wrapped_async_send(self, request, *args: Any, **kwargs: Any):
         started_at = time.monotonic()
+        trace_ids = _prepare_httpx_request(request)
         status_code = None
         error = None
-        trace_id = get_active_trace_id()
-        request_id = get_active_request_id()
-        parent_span_id = get_active_span_id()
-        span_id = new_span_id() if trace_id else None
-        if trace_id and span_id:
-            request.headers["x-obyflow-trace-id"] = trace_id
-            request.headers["x-obyflow-parent-span-id"] = span_id
-            traceparent = format_traceparent(trace_id, span_id)
-            if traceparent:
-                request.headers["traceparent"] = traceparent
         try:
-            response = await original_async_send(self, request, *args, **kwargs)
+            response = await original_async(self, request, *args, **kwargs)
             status_code = response.status_code
             return response
         except Exception as exc:
             error = exc
             raise
         finally:
-            duration_ms = (time.monotonic() - started_at) * 1000
             _emit_outbound_event(
-                request.method,
-                str(request.url),
-                status_code,
-                duration_ms,
-                error,
-                trace_id,
-                request_id,
-                span_id,
-                parent_span_id,
+                request.method, str(request.url), status_code,
+                (time.monotonic() - started_at) * 1000, error, *trace_ids
             )
 
-    httpx.AsyncClient.send = wrapped_async_send
-    _patched_httpx_async = True
+    _patched_http_clients[module] = (original_sync, original_async)
+    module.Client.send = wrapped_send
+    module.AsyncClient.send = wrapped_async_send
 
 
 def _instrument_httpx() -> None:
     try:
         import httpx
     except ImportError:
-        return
-    _instrument_httpx_sync(httpx)
-    _instrument_httpx_async(httpx)
+        pass
+    else:
+        _instrument_httpx_module(httpx)
+    try:
+        import httpx2
+    except ImportError:
+        pass
+    else:
+        _instrument_httpx_module(httpx2)
 
 
 def instrument_outbound_http(
@@ -254,24 +226,16 @@ def instrument_outbound_http(
 
 
 def _reset_outbound_http_instrumentation_for_tests() -> None:
-    global _patched_requests, _patched_httpx_sync, _patched_httpx_async, _active_options
+    global _patched_requests, _active_options
     try:
         import requests
-
         if _patched_requests and _original_requests_request is not None:
             requests.Session.request = _original_requests_request
     except ImportError:
         pass
-    try:
-        import httpx
-
-        if _patched_httpx_sync and _original_httpx_send is not None:
-            httpx.Client.send = _original_httpx_send
-        if _patched_httpx_async and _original_httpx_async_send is not None:
-            httpx.AsyncClient.send = _original_httpx_async_send
-    except ImportError:
-        pass
+    for module, (original_sync, original_async) in _patched_http_clients.items():
+        module.Client.send = original_sync
+        module.AsyncClient.send = original_async
+    _patched_http_clients.clear()
     _patched_requests = False
-    _patched_httpx_sync = False
-    _patched_httpx_async = False
     _active_options = None

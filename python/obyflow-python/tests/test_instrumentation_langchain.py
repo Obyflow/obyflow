@@ -503,7 +503,8 @@ def test_create_langchain_callback_handler_raises_clear_error_when_langchain_cor
     tmp_path, monkeypatch
 ):
     store = SqliteStore(tmp_path / "obyflow.db")
-    monkeypatch.setitem(sys.modules, "langchain_core", None)
+    for name in ("langchain_core", "langchain_core.callbacks", "langchain_core.callbacks.base"):
+        monkeypatch.setitem(sys.modules, name, None)
 
     with pytest.raises(ImportError, match="langchain-core"):
         create_langchain_callback_handler(service="rag-svc", store=store)

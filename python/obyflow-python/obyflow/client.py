@@ -322,6 +322,9 @@ class ObyflowInstrumentNamespace:
     chroma: Callable[..., Any]
     pgvector: Callable[..., Any]
     milvus: Callable[..., Any]
+    anthropic: Callable[..., Any]
+    gemini: Callable[..., Any]
+    openai: Callable[..., Any]
     openai_embeddings: Callable[..., Any]
     anthropic_embeddings: Callable[..., Any]
     cohere_embeddings: Callable[..., Any]
@@ -370,6 +373,11 @@ def start(
     from .exporter import RemoteStore
     from .instrumentation.langchain import create_langchain_callback_handler
     from .instrumentation.log_handler import ObyflowLogHandler
+    from .instrumentation.openai_chat import (
+        instrument_anthropic_client,
+        instrument_gemini_client,
+        instrument_openai_client,
+    )
     from .instrumentation.outbound_http import instrument_outbound_http
     from .instrumentation.vectordb import (
         VectorDbInstrumentationContext,
@@ -401,6 +409,7 @@ def start(
 
     def instrument_langchain(
         framework: Optional[str] = None,
+        exclude_llm_providers: list[str] | None = None,
     ) -> "ObyflowLangChainCallbackHandler":
         return create_langchain_callback_handler(
             service,
@@ -408,6 +417,7 @@ def start(
             deployment_id,
             framework,
             resource_attributes=resource_attributes,
+            exclude_llm_providers=exclude_llm_providers,
         )
 
     instrument = ObyflowInstrumentNamespace(
@@ -421,6 +431,15 @@ def start(
         ),
         pgvector=lambda cursor: instrument_pgvector_cursor(cursor, vector_ctx),
         milvus=lambda client: instrument_milvus_client(client, vector_ctx),
+        anthropic=lambda client, capture_content=False: instrument_anthropic_client(
+            client, vector_ctx, capture_content, resolved_redaction
+        ),
+        gemini=lambda client, capture_content=False: instrument_gemini_client(
+            client, vector_ctx, capture_content, resolved_redaction
+        ),
+        openai=lambda client, capture_content=False: instrument_openai_client(
+            client, vector_ctx, capture_content, resolved_redaction
+        ),
         openai_embeddings=lambda client: instrument_openai_embeddings_client(
             client, vector_ctx
         ),

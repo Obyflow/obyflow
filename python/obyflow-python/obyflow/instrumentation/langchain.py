@@ -231,12 +231,19 @@ class FrameworkInstrumentationContext:
             )
 
 
+def _normalize_provider(provider: str) -> str:
+    lower = provider.lower()
+    return "gemini" if lower == "google_genai" else lower
+
+
 class ObyflowLangChainCallbackHandler:
     def __init__(
-        self, ctx: FrameworkInstrumentationContext, framework: str | None = None
+        self, ctx: FrameworkInstrumentationContext, framework: str | None = None,
+        exclude_llm_providers: list[str] | None = None
     ):
         self._ctx = ctx
         self._framework = framework
+        self._excluded = {_normalize_provider(provider) for provider in (exclude_llm_providers or [])}
         self._runs: Dict[str, Dict[str, Any]] = {}
 
     def _start_run(
@@ -527,6 +534,8 @@ class ObyflowLangChainCallbackHandler:
     ) -> None:
         run = self._end_run(run_id)
         meta = (run or {}).get("meta", {})
+        if _normalize_provider(meta.get("provider") or "") in self._excluded:
+            return
         self._ctx.emit(
             "llm_call",
             {
@@ -555,6 +564,7 @@ def create_langchain_callback_handler(
     deployment_id: Optional[str] = None,
     framework: str | None = None,
     resource_attributes: ResourceAttributesInput | None = None,
+    exclude_llm_providers: list[str] | None = None,
 ) -> ObyflowLangChainCallbackHandler:
     """Create a handler that detects LangGraph nodes unless framework is overridden."""
 
@@ -578,4 +588,4 @@ def create_langchain_callback_handler(
         deployment_id=deployment_id,
         resource_attributes=resource_attributes,
     )
-    return _ObyflowLangChainCallbackHandler(ctx, framework)
+    return _ObyflowLangChainCallbackHandler(ctx, framework, exclude_llm_providers)

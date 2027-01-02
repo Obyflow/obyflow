@@ -196,6 +196,78 @@ for (const signal of ["SIGINT", "SIGTERM"]) {
 
 Outbound requests carry the W3C `traceparent` header along with the `x-obyflow-*` headers.
 
+### OpenAI chat completions
+
+Wrap the client returned to your application to record direct OpenAI chat calls.
+
+```ts
+import OpenAI from "openai";
+
+const client = obyflow.instrument.openai(new OpenAI());
+const completion = await client.chat.completions.create({
+  model: "gpt-4o",
+  messages: [{ role: "user", content: "Hello" }],
+});
+```
+
+The wrapper records model, token usage, latency, finish reason and status. Streaming
+calls are recorded when iteration completes or is stopped. Request and response
+text are excluded by default. For streaming usage, request
+`stream_options: { include_usage: true }`. Close or fully consume streams so
+their events can be recorded. When the same client is used by LangChain, configure its handler with
+`obyflow.instrument.langchain({ excludeLlmProviders: ["openai"] })` to avoid
+recording OpenAI calls twice. This excludes all OpenAI calls from that handler,
+so use it only when the OpenAI client is wrapped. The Node wrapper also supports
+`parse()`, `stream()`, `runTools()`, `withOptions()` and `withResponse()`.
+`asResponse()` returns the raw response without consuming its body. For raw
+non-streaming JSON responses, usage is read from a clone asynchronously. Raw
+streaming responses are observed through a pass-through stream for usage and TTFT.
+Cancelling the raw response body cancels the underlying reader and records an abort.
+
+### Anthropic and Gemini
+
+```ts
+import Anthropic from "@anthropic-ai/sdk";
+import { GoogleGenAI } from "@google/genai";
+
+const claude = obyflow.instrument.anthropic(new Anthropic());
+const gemini = obyflow.instrument.gemini(new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY }));
+// Use claude.messages.create(...) or gemini.models.generateContent(...).
+// Streaming uses messages.create({ ..., stream: true }) or models.generateContentStream(...).
+```
+
+Gemini chat sessions created with `gemini.chats.create()` also record
+`sendMessage()` and `sendMessageStream()`. Anthropic input totals include cache
+reads and writes. Gemini input includes tool results and output includes thinking tokens. Embedded card
+and SSN scanning applies to captured `prompt_text` and `response_text` only.
+
+Consume streams fully or stop iteration to record completion or abortion. Usage and time to first token are recorded for streams when available (TTFT is
+null for non-streaming calls). These wrappers exclude prompt and response text
+by default. To avoid duplicate LangChain events for wrapped clients, explicitly
+configure `excludeLlmProviders`; the handler excludes all calls for each
+specified provider and recognizes the `google_genai` alias for Gemini.
+
+### Optional text capture
+
+Pass `{ captureContent: true }` as the second argument to any chat wrapper:
+
+```ts
+const client = obyflow.instrument.openai(new OpenAI(), { captureContent: true });
+```
+
+Captured text is processed by the configured redactor before storage, even when
+storage redaction is disabled. Redaction detects configured patterns and cannot
+guarantee removal of arbitrary secrets. Capture includes conversational user and
+assistant/model text across all three providers, excluding system/developer
+instructions, tool arguments and results, retrieval blocks, and reasoning content.
+Each response choice or candidate is redacted independently. The redactor recognizes
+Luhn-valid formatted card numbers and formatted SSNs, including within text. This is not comprehensive detection of all personal data;
+do not enable capture for sensitive traffic without reviewing the risk. Text over
+65,536 characters per direction is omitted. Review your
+redaction configuration and data handling requirements before enabling capture.
+Wrapping an already-instrumented client returns it unchanged, retaining its original
+capture settings.
+
 ### Application logs
 
 ```ts

@@ -333,3 +333,26 @@ describe("createLangChainCallbackHandler — model and provider names", () => {
     ).toEqual({ model: "gpt-4o", provider: "openai" });
   });
 });
+
+describe("LLM provider exclusions", () => {
+  it("skips configured providers on success and error while retaining other providers", async () => {
+    const { ctx, emit } = makeCtx();
+    const handler = createLangChainCallbackHandler(ctx, { excludeLlmProviders: ["openai"] });
+    await handler.handleChatModelStart({}, [], "openai-success", undefined, {}, [], { ls_provider: "openai" });
+    await handler.handleLLMEnd({}, "openai-success");
+    await handler.handleChatModelStart({}, [], "openai-error", undefined, {}, [], { ls_provider: "openai" });
+    await handler.handleLLMError(new Error("failed"), "openai-error");
+    await handler.handleChatModelStart({}, [], "other", undefined, {}, [], { ls_provider: "anthropic" });
+    await handler.handleLLMEnd({}, "other");
+    expect(emit).toHaveBeenCalledTimes(1);
+    expect(emit.mock.calls[0][0].attributes.provider).toBe("anthropic");
+  });
+});
+
+it("excludes Gemini when LangChain reports google_genai", async () => {
+  const { ctx, emit } = makeCtx();
+  const handler = createLangChainCallbackHandler(ctx, { excludeLlmProviders: ["gemini"] });
+  await handler.handleChatModelStart({}, [], "gemini", undefined, {}, [], { ls_provider: "google_genai" });
+  await handler.handleLLMEnd({}, "gemini");
+  expect(emit).not.toHaveBeenCalled();
+});
