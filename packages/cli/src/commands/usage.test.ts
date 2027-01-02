@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach, vi } from "vitest";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Command } from "commander";
@@ -50,6 +50,99 @@ describe("obyflow usage", () => {
   afterEach(() => {
     vi.restoreAllMocks();
     if (dir) rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("uses configured exact model prices without rounding individual calls", async () => {
+    dir = mkdtempSync(join(tmpdir(), "obyflow-cli-usage-"));
+    const dbPath = join(dir, "test.db");
+    writeFileSync(join(dir, "obyflow.config.json"), JSON.stringify({
+      project: { name: "test" },
+      storage: {},
+      llm: {},
+      redaction: {},
+      usage: { pricing: {
+        "custom/model": { inputUsdPerMillionTokens: 0.1, outputUsdPerMillionTokens: 0.2 },
+        "gpt-4o-mini": { inputUsdPerMillionTokens: 0, outputUsdPerMillionTokens: 0 },
+      } },
+    }));
+    seedLlmCalls(dbPath, [
+      ...Array.from({ length: 1000 }, () => ({ service: "custom", model: "custom/model", promptTokens: 200, completionTokens: 30 })),
+      { service: "free", model: "gpt-4o-mini", promptTokens: 1_000_000, completionTokens: 1_000_000 },
+      { service: "built-in", model: "gpt-4.1", promptTokens: 1_000_000, completionTokens: 0 },
+      { service: "unpriced", model: "custom/model-v2", promptTokens: 1_000_000, completionTokens: 0 },
+      { service: "unpriced", model: "constructor", promptTokens: 1_000_000, completionTokens: 0 },
+    ]);
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    await buildProgram().parseAsync(["usage", "--db", dbPath, "--cwd", dir], { from: "user" });
+
+    const output = log.mock.calls.flat().join("\n");
+    expect(output).toMatch(/custom[^\n]*\$0\.0260/);
+    expect(output).toMatch(/free[^\n]*\$0\.0000/);
+    expect(output).toMatch(/built-in[^\n]*\$2\.0000/);
+    expect(output).toMatch(/unpriced[^\n]*—/);
+    expect(output).toContain("est. cost $2.0260+");
+  });
+
+  it("does not silently use built-in prices when an explicit config is missing", async () => {
+    dir = mkdtempSync(join(tmpdir(), "obyflow-cli-usage-"));
+    const dbPath = join(dir, "test.db");
+    seedLlmCalls(dbPath, []);
+    await expect(buildProgram().parseAsync(
+      ["usage", "--db", dbPath, "--config", join(dir, "missing.json")], { from: "user" },
+    )).rejects.toThrow("Config file not found");
+  });
+
+  it.each([
+    [{ redaction: { fields: ["customerEmail"] } }, "$0.1500"],
+    [{ project: { name: "test" } }, "$0.1500"],
+    [{ usage: { pricing: { "gpt-4o-mini": { inputUsdPerMillionTokens: 0, outputUsdPerMillionTokens: 0 } } } }, "$0.0000"],
+    [{ project: null, usage: { pricing: { "gpt-4o-mini": { inputUsdPerMillionTokens: 1, outputUsdPerMillionTokens: 2 } } } }, "$1.0000"],
+  ] as const)("validates only the usage section in a partial config: %j", async (config, cost) => {
+    dir = mkdtempSync(join(tmpdir(), "obyflow-cli-usage-"));
+    const dbPath = join(dir, "test.db");
+    writeFileSync(join(dir, "obyflow.config.json"), JSON.stringify(config));
+    seedLlmCalls(dbPath, [{ service: "api", model: "gpt-4o-mini", promptTokens: 1_000_000, completionTokens: 0 }]);
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    await buildProgram().parseAsync(["usage", "--db", dbPath, "--cwd", dir], { from: "user" });
+    expect(log.mock.calls.flat().join("\n")).toContain(`est. cost ${cost}`);
+  });
+
+  it.each([
+    ['{"inputUsdPerMillionTokens":-1,"outputUsdPerMillionTokens":1}', "usage.pricing.custom.inputUsdPerMillionTokens"],
+    ['{"inputUsdPerMillionTokens":"1","outputUsdPerMillionTokens":1}', "usage.pricing.custom.inputUsdPerMillionTokens"],
+    ['{"inputUsdPerMillionTokens":1}', "usage.pricing.custom.outputUsdPerMillionTokens"],
+    ['{"inputUsdPerMillionTokens":null,"outputUsdPerMillionTokens":1}', "usage.pricing.custom.inputUsdPerMillionTokens"],
+    ['{"inputUsdPerMillionTokens":1,"outputUsdPerMillionTokens":1,"typo":2}', "usage.pricing.custom"],
+    ['{"inputUsdPerMillionTokens":1e400,"outputUsdPerMillionTokens":1}', "usage.pricing.custom.inputUsdPerMillionTokens"],
+  ])("rejects invalid pricing before opening the database: %s", async (rate, message) => {
+    dir = mkdtempSync(join(tmpdir(), "obyflow-cli-usage-"));
+    const dbPath = join(dir, "missing.db");
+    const configPath = join(dir, "prices.json");
+    writeFileSync(configPath, `{"usage":{"pricing":{"custom":${rate}}}}`);
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    await expect(buildProgram().parseAsync(
+      ["usage", "--db", dbPath, "--config", configPath], { from: "user" },
+    )).rejects.toThrow(message);
+    expect(log).not.toHaveBeenCalled();
+    expect(existsSync(dbPath)).toBe(false);
+  });
+
+  it.each([
+    ["{ invalid JSON", "not valid JSON"],
+    ['{"usage":null}', "usage"],
+    ['{"usage":{"pricing":[]}}', "usage.pricing"],
+    ["[]", "config"],
+  ])("reports malformed usage config before opening the database: %s", async (raw, message) => {
+    dir = mkdtempSync(join(tmpdir(), "obyflow-cli-usage-"));
+    const dbPath = join(dir, "missing.db");
+    const configPath = join(dir, "prices.json");
+    writeFileSync(configPath, raw);
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    await expect(buildProgram().parseAsync(
+      ["usage", "--db", dbPath, "--config", configPath], { from: "user" },
+    )).rejects.toThrow(message);
+    expect(log).not.toHaveBeenCalled();
+    expect(existsSync(dbPath)).toBe(false);
   });
 
   it("aggregates sub-cent costs before rounding service and overall totals", async () => {

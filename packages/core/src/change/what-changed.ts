@@ -20,6 +20,7 @@ export interface ChangeEvent {
 }
 
 const RECENT_CHANGE_WINDOW_MS = 5 * 60 * 1000;
+const MIN_OVERLAP_SILENCE_MS = 30_000;
 
 interface AttributeChangeSpec {
   type: ChangeType;
@@ -61,90 +62,91 @@ function readAttrValue(event: Event, key: string): string | null {
   return normalizeAttrValue(raw);
 }
 
-function lastDeploymentBefore(
-  events: Event[],
-  service: string,
-  beforeMs: number,
-): string | null {
-  let latest: Event | null = null;
-  let latestMs = -Infinity;
-  for (const event of events) {
-    if (event.service !== service) continue;
-    if (!event.deployment_id) continue;
-    const t = new Date(event.timestamp).getTime();
-    if (t >= beforeMs) continue;
-    if (t > latestMs) {
-      latest = event;
-      latestMs = t;
-    }
-  }
-  return latest?.deployment_id ?? null;
-}
+type ReadValue = (event: Event) => string | null;
+type Observation = { event: Event; value: string };
 
-function firstDeploymentInWindow(
-  events: Event[],
-  service: string,
-): { deployment_id: string; timestamp: string } | null {
-  let earliest: Event | null = null;
-  let earliestMs = Infinity;
+function firstInWindow(events: Event[], service: string, read: ReadValue): Observation | null {
+  let first: Observation | null = null;
+  let earliest = Infinity;
   for (const event of events) {
     if (event.service !== service) continue;
-    if (!event.deployment_id) continue;
-    const t = new Date(event.timestamp).getTime();
-    if (t < earliestMs) {
-      earliest = event;
-      earliestMs = t;
-    }
-  }
-  if (!earliest) return null;
-  return { deployment_id: earliest.deployment_id as string, timestamp: earliest.timestamp };
-}
-
-function lastAttrValueBefore(
-  events: Event[],
-  service: string,
-  key: string,
-  beforeMs: number,
-): { event: Event; value: string } | null {
-  let latest: Event | null = null;
-  let latestMs = -Infinity;
-  let latestValue: string | null = null;
-  for (const event of events) {
-    if (event.service !== service) continue;
-    const value = readAttrValue(event, key);
+    const time = Date.parse(event.timestamp);
+    if (time >= earliest) continue;
+    const value = read(event);
     if (value === null) continue;
-    const t = new Date(event.timestamp).getTime();
-    if (t >= beforeMs) continue;
-    if (t > latestMs) {
-      latest = event;
-      latestMs = t;
-      latestValue = value;
-    }
+    first = { event, value };
+    earliest = time;
   }
-  return latest && latestValue !== null ? { event: latest, value: latestValue } : null;
+  return first;
 }
 
-function firstAttrValueInWindow(
-  events: Event[],
-  service: string,
-  key: string,
-): { event: Event; value: string; timestamp: string } | null {
-  let earliest: Event | null = null;
-  let earliestMs = Infinity;
-  let earliestValue: string | null = null;
-  for (const event of events) {
-    if (event.service !== service) continue;
-    const value = readAttrValue(event, key);
-    if (value === null) continue;
-    const t = new Date(event.timestamp).getTime();
-    if (t < earliestMs) {
-      earliest = event;
-      earliestMs = t;
-      earliestValue = value;
+// History is newest first and restricted to one service before the trace.
+function previousObservation(
+  history: { event: Event; time: number }[],
+  current: Observation,
+  beforeMs: number,
+  read: ReadValue,
+  kind: "release" | "attribute",
+): Observation | null {
+  const { host, container } = current.event;
+  // Several replicas can share a host. Only a container identifies one.
+  if (container) {
+    for (const { event, time } of history) {
+      if (time < beforeMs - RECENT_CHANGE_WINDOW_MS) break;
+      if (host && event.host !== host) continue;
+      if (event.container !== container) continue;
+      const value = read(event);
+      if (value !== null) return { event, value };
     }
   }
-  if (!earliest || earliestValue === null) return null;
-  return { event: earliest, value: earliestValue, timestamp: earliest.timestamp };
+
+  // Read newest first, counting runs of latest, current, latest, current.
+  // A single switch can be a rollback, so require two pairs and a recent
+  // sighting of current. Measure silence from the padded window start.
+  // For deployment IDs and commit SHAs, allow at least 30 s of silence
+  // during light traffic and skip briefly interleaved third releases.
+  let latest: Observation | null = null;
+  let runs = 0;
+  let lastSeen = 0;
+  let lastTime = beforeMs;
+  let sinceCurrent = 0;
+  let betweenRuns = 0;
+  let thirdReleaseEnd: number | undefined;
+  for (const { event, time } of history) {
+    if (latest && time < beforeMs - RECENT_CHANGE_WINDOW_MS) break;
+    const value = read(event);
+    if (value === null) continue;
+    latest ??= { event, value };
+    if (value !== latest.value && value !== current.value) {
+      if (kind !== "release") break;
+      // A sustained stretch of other releases separates two rollouts.
+      thirdReleaseEnd ??= time;
+      if (thirdReleaseEnd - time >= MIN_OVERLAP_SILENCE_MS) break;
+      continue;
+    }
+    thirdReleaseEnd = undefined;
+    if (latest.value === current.value) return latest;
+    if (value === latest.value) {
+      if (runs < 2) sinceCurrent++;
+      else betweenRuns++;
+    }
+    if (time >= lastTime) continue;
+    lastTime = time;
+    const expected = runs % 2 === 0 ? latest.value : current.value;
+    if (value !== expected) continue;
+    runs++;
+    if (runs === 2) lastSeen = time;
+    if (runs === 4) {
+      const interval = lastSeen - time;
+      // A longer run than during overlap suggests the new release took over.
+      const quiet = sinceCurrent <= Math.max(3, 2 * betweenRuns);
+      const maxSilence = kind === "release" && quiet
+        ? Math.max(2 * interval, MIN_OVERLAP_SILENCE_MS)
+        : 2 * interval;
+      return beforeMs - lastSeen <= maxSilence ? { event, value } : latest;
+    }
+  }
+  return latest;
 }
 
 function scoreChange(
@@ -186,11 +188,20 @@ export function detectWhatChanged(
   const windowStartMs = new Date(trace.window.start).getTime();
   const changes: ChangeEvent[] = [];
 
+  const history = historicalEvents
+    .map((event) => ({ event, time: Date.parse(event.timestamp) }))
+    .filter(({ time }) => time < windowStartMs)
+    .sort((a, b) => b.time - a.time);
+  const deployment = (event: Event) => event.deployment_id || null;
+
   for (const service of trace.services) {
-    const previous = lastDeploymentBefore(historicalEvents, service, windowStartMs);
-    const current = firstDeploymentInWindow(trace.events, service);
-    if (current && current.deployment_id !== previous) {
-      const detectedAtMs = new Date(current.timestamp).getTime();
+    const serviceHistory = history.filter(({ event }) => event.service === service);
+    const current = firstInWindow(trace.events, service, deployment);
+    const previous = current
+      ? previousObservation(serviceHistory, current, windowStartMs, deployment, "release")?.value ?? null
+      : null;
+    if (current && current.value !== previous) {
+      const detectedAtMs = Date.parse(current.event.timestamp);
       const { score, relatedAnomalies, msBeforeIncidentWindow } = scoreChange(
         previous !== null,
         service,
@@ -199,7 +210,7 @@ export function detectWhatChanged(
         anomalies,
       );
       const previousDisplay = displayDeployment(previous, redaction);
-      const currentDisplay = displayDeployment(current.deployment_id, redaction) ?? "[REDACTED]";
+      const currentDisplay = displayDeployment(current.value, redaction) ?? "[REDACTED]";
       const reason = previous
         ? `${service} redeployed (${previousDisplay} -> ${currentDisplay}) shortly before the incident window`
         : `${service} started emitting telemetry under a new deployment (${currentDisplay}) with no prior deployment on record`;
@@ -210,7 +221,7 @@ export function detectWhatChanged(
         to_deployment_id: currentDisplay,
         from_value: previousDisplay,
         to_value: currentDisplay,
-        detected_at: current.timestamp,
+        detected_at: current.event.timestamp,
         ms_before_incident_window: msBeforeIncidentWindow,
         correlated_anomaly_count: relatedAnomalies.length,
         relevance_score: score,
@@ -219,14 +230,15 @@ export function detectWhatChanged(
     }
 
     for (const spec of ATTRIBUTE_CHANGE_SPECS) {
-      const combinedHistory = [...historicalEvents, ...trace.events];
-      const previousEntry = lastAttrValueBefore(combinedHistory, service, spec.key, windowStartMs);
-      const previousValue = previousEntry?.value ?? null;
-      const currentEntry = firstAttrValueInWindow(trace.events, service, spec.key);
+      const read = (event: Event) => readAttrValue(event, spec.key);
+      const currentEntry = firstInWindow(trace.events, service, read);
       if (!currentEntry) continue;
+      const kind = spec.type === "commit" ? "release" : "attribute";
+      const previousEntry = previousObservation(serviceHistory, currentEntry, windowStartMs, read, kind);
+      const previousValue = previousEntry?.value ?? null;
       if (currentEntry.value === previousValue) continue;
 
-      const detectedAtMs = new Date(currentEntry.timestamp).getTime();
+      const detectedAtMs = new Date(currentEntry.event.timestamp).getTime();
       const { score, relatedAnomalies, msBeforeIncidentWindow } = scoreChange(
         previousValue !== null,
         service,
@@ -247,7 +259,7 @@ export function detectWhatChanged(
         to_deployment_id: currentDisplay,
         from_value: previousDisplay,
         to_value: currentDisplay,
-        detected_at: currentEntry.timestamp,
+        detected_at: currentEntry.event.timestamp,
         ms_before_incident_window: msBeforeIncidentWindow,
         correlated_anomaly_count: relatedAnomalies.length,
         relevance_score: score,

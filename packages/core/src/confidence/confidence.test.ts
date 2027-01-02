@@ -216,19 +216,46 @@ describe("assessConfidence", () => {
     );
   });
 
-  it("adds a point and a reason when the incident is correlated with a known deployment", () => {
-    const noDeployment = makeEvidence({ evidenceCount: 3 });
-    const withDeployment = makeEvidence({
-      evidenceCount: 3,
-      deploymentIds: ["deploy-42"],
-    });
-    const noDeploymentResult = assessConfidence(noDeployment);
-    const withDeploymentResult = assessConfidence(withDeployment);
-    expect(withDeploymentResult.score).toBe(noDeploymentResult.score + 1);
-    expect(withDeploymentResult.factors.deployment_correlated).toBe(true);
-    expect(
-      withDeploymentResult.reasons.some((r) => r.includes("known deployment")),
-    ).toBe(true);
+  it("only credits deployment changes with a known previous value", () => {
+    const evidence = makeEvidence({ evidenceCount: 3, deploymentIds: ["v2"] });
+    const unchanged = assessConfidence(evidence);
+    expect(unchanged.score).toBe(1);
+    expect(unchanged.tier).toBe("LOW");
+    expect(unchanged.factors.deployment_correlated).toBe(false);
+
+    const change = {
+      type: "deployment" as const,
+      service: "checkout-service",
+      from_deployment_id: "v1",
+      to_deployment_id: "v2",
+      from_value: "v1",
+      to_value: "v2",
+      detected_at: "2027-01-01T00:00:00.000Z",
+      ms_before_incident_window: 0,
+      correlated_anomaly_count: 0,
+      relevance_score: 0,
+      reason: "deployment changed",
+    };
+    evidence.what_changed.push({ ...change, from_value: null, from_deployment_id: null });
+    expect(assessConfidence(evidence)).toEqual(unchanged);
+
+    evidence.what_changed.push({ ...change, type: "config", from_deployment_id: null });
+    expect(assessConfidence(evidence)).toEqual(unchanged);
+
+    evidence.what_changed.push(change);
+    const changed = assessConfidence(evidence);
+    expect(changed.score).toBe(unchanged.score + 1);
+    expect(changed.tier).toBe("MEDIUM");
+    expect(changed.factors.deployment_correlated).toBe(true);
+    expect(changed.reasons).toContain("evidence is correlated with 1 deployment change");
+
+    evidence.what_changed.push({ ...change, detected_at: "2027-01-01T00:00:01.000Z" });
+    expect(assessConfidence(evidence)).toEqual(changed);
+
+    evidence.what_changed.push({ ...change, service: "payment-service" });
+    const multiple = assessConfidence(evidence);
+    expect(multiple.score).toBe(changed.score);
+    expect(multiple.reasons).toContain("evidence is correlated with 2 deployment changes");
   });
 
   it("returns a fallback reason when no positive factors are present", () => {

@@ -2,6 +2,8 @@
 
 **AI-native, CLI-first observability for modern applications.** Trace and debug LLM calls, vector-store queries, and LangChain steps from your terminal.
 
+Works with LangChain, LangGraph, Pinecone, Qdrant, Weaviate, Chroma, Milvus and pgvector, from Node.js or Python.
+
 Obyflow stores structured events locally in SQLite, connects them into traces, and can use an LLM of your choice to help investigate what went wrong.
 
 [![npm version](https://img.shields.io/npm/v/obyflow.svg)](https://www.npmjs.com/package/obyflow)
@@ -67,9 +69,17 @@ More on instrumentation: [Python SDK](./python/obyflow-python/README.md) (Flask,
 - **Tracing** for HTTP, LLM calls, LangChain steps, embeddings and vector databases, across services.
 - **Root-cause analysis** with evidence, anomaly detection and a confidence rating.
 - **Change and incident history** to see what changed and find similar past problems.
-- **Usage tracking** for tokens and estimated cost.
+- **Usage tracking** for tokens and estimated cost, with [custom model prices](./packages/cli/README.md) and JSON output.
 - **Local-first** storage in SQLite, with redaction of sensitive values.
 - **Export** to JSON, CSV or OpenTelemetry OTLP.
+
+## Packages
+
+| Package | Use it for |
+|---|---|
+| [`obyflow`](https://www.npmjs.com/package/obyflow) | CLI, collector and MCP server |
+| [`@obyflow/node`](https://www.npmjs.com/package/@obyflow/node) | Instrumenting Node.js apps |
+| [`obyflow-python`](https://pypi.org/project/obyflow-python/) | Instrumenting Python apps |
 
 ## CLI
 
@@ -167,6 +177,22 @@ handle = start(
 ```
 
 With an `endpoint`, events are sent in batches and are not stored locally, so `getTrace` returns nothing. The local database records only export failures. Events can be lost if the collector stays unavailable.
+
+Without an `endpoint`, the Node.js SDK writes to the local file from a background thread, so a locked database does not slow your app down. Events wait in memory until they are written, usually well under a second. This has two limits:
+
+- **Signals:** a process that is ended by a signal such as `SIGTERM`, or `SIGINT` from Ctrl+C, loses the events still in memory, unless you handle the signal and call `stop()` as shown below. `SIGKILL` cannot be handled.
+- **Long locks:** if the database stays locked, up to 10,000 events are kept, then the oldest are dropped. `stop()`, or a process that ends without calling it, waits up to 5 seconds for the lock, then drops what is left and prints a warning with the number of lost events.
+
+```ts
+const obyflow = start({ service: "checkout-api" });
+
+for (const signal of ["SIGINT", "SIGTERM"]) {
+  process.on(signal, async () => {
+    await obyflow.stop();
+    process.exit(0);
+  });
+}
+```
 
 Outbound requests carry the W3C `traceparent` header along with the `x-obyflow-*` headers.
 

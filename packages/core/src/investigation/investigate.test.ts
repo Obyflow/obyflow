@@ -139,6 +139,172 @@ describe("investigateTrace", () => {
     }
   });
 
+  it("ignores alternating releases until a new deployment and commit appear", () => {
+    store = new SqliteStore(":memory:");
+    const start = Date.UTC(2027, 0, 1);
+    const releaseEvent = (index: number, deployment: string, commit: string): Event =>
+      makeEvent({
+        id: `release-${index}`,
+        trace_id: `t${index}`,
+        service: "api",
+        deployment_id: deployment,
+        resource_attributes: { git_sha: commit },
+        timestamp: new Date(start + index * 10_000).toISOString(),
+        duration_ms: 20,
+        severity: "info",
+      });
+
+    store.insertMany(
+      Array.from({ length: 40 }, (_, index) =>
+        index % 2 === 0 ? releaseEvent(index, "v1", "aaa") : releaseEvent(index, "v2", "bbb"),
+      ),
+    );
+
+    for (const traceId of ["t37", "t38"]) {
+      expect(investigateTrace(store, traceId).evidence.what_changed).toEqual([]);
+    }
+    expect(store.getRecentIncidents()).toHaveLength(0);
+
+    store.insert(releaseEvent(40, "v3", "ccc"));
+    const { what_changed: changes } = investigateTrace(store, "t40").evidence;
+    expect(changes).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ type: "deployment", to_deployment_id: "v3" }),
+        expect.objectContaining({ type: "commit", to_value: "ccc" }),
+      ]),
+    );
+  });
+
+  it.each([16_000, 30_000, 30_001])("checks overlapping releases after %i ms of silence", (silence) => {
+    store = new SqliteStore(":memory:");
+    const start = Date.UTC(2027, 0, 1);
+    const versions = ["v1", "v2", "v1", "v2", "v1"];
+    // The last v1 observation was at 4 s. Silence ends at the padded window start.
+    const windowPaddingMs = 5_000;
+    const times = [0, 2_000, 4_000, 6_000, 4_000 + silence + windowPaddingMs];
+    store.insertMany(versions.map((version, index) =>
+      makeEvent({
+        id: `lull-${index}`,
+        trace_id: `t${index}`,
+        service: "api",
+        deployment_id: version,
+        resource_attributes: { git_sha: version },
+        timestamp: new Date(start + times[index]).toISOString(),
+      }),
+    ));
+
+    const changes = investigateTrace(store, "t4", { windowPaddingMs }).evidence.what_changed;
+    if (silence <= 30_000) {
+      expect(changes).toEqual([]);
+      expect(store.getRecentIncidents()).toHaveLength(0);
+    } else {
+      expect(changes).toMatchObject([
+        { type: "deployment", from_value: "v2", to_value: "v1" },
+        { type: "commit", from_value: "v2", to_value: "v1" },
+      ]);
+    }
+  });
+
+  it("does not report redeploys when three releases are serving traffic together", () => {
+    store = new SqliteStore(":memory:");
+    const start = Date.UTC(2027, 0, 1);
+    const versions = ["v1", "v2", "v3", "v1", "v2", "v3", "v1", "v2", "v3"];
+    store.insertMany(versions.map((version, index) =>
+      makeEvent({
+        id: `overlap-${index}`,
+        trace_id: `t${index}`,
+        service: "api",
+        deployment_id: version,
+        resource_attributes: { git_sha: version },
+        timestamp: new Date(start + index * 10_000).toISOString(),
+      }),
+    ));
+
+    for (const traceId of ["t6", "t7", "t8"]) {
+      expect(investigateTrace(store, traceId).evidence.what_changed).toEqual([]);
+    }
+    expect(store.getRecentIncidents()).toHaveLength(0);
+  });
+
+  it.each([
+    {
+      scenario: "soon after a fast rolling deployment finishes",
+      versions: ["v1", "v2", "v1", "v2", "v2", "v2", "v2", "v1"],
+      seconds: [0, 2, 4, 6, 8, 10, 12, 25],
+      container: null,
+    },
+    {
+      scenario: "onto a new container after a fast rolling deployment",
+      versions: ["v1", "v2", "v1", "v2", "v2", "v2", "v2", "v1"],
+      seconds: [0, 2, 4, 6, 8, 10, 12, 25],
+      container: "new",
+    },
+    {
+      scenario: "after a third release served alone",
+      versions: ["v1", "v2", "v3", "v3", "v3", "v1", "v2", "v1"],
+      seconds: [0, 30, 40, 110, 180, 195, 200, 240],
+      container: null,
+    },
+  ])("reports a rollback $scenario", ({ versions, seconds, container }) => {
+    store = new SqliteStore(":memory:");
+    const start = Date.UTC(2027, 0, 1);
+    store.insertMany(versions.map((version, index) =>
+      makeEvent({
+        id: `release-${index}`,
+        trace_id: `t${index}`,
+        service: "api",
+        container: index === versions.length - 1 ? container : null,
+        deployment_id: version,
+        resource_attributes: { git_sha: version },
+        timestamp: new Date(start + seconds[index]! * 1000).toISOString(),
+      }),
+    ));
+
+    expect(investigateTrace(store, "t7").evidence.what_changed).toMatchObject([
+      { type: "deployment", from_value: "v2", to_value: "v1" },
+      { type: "commit", from_value: "v2", to_value: "v1" },
+    ]);
+  });
+
+  it("reports a config rollback while the deployment stays the same", () => {
+    store = new SqliteStore(":memory:");
+    const start = Date.UTC(2027, 0, 1);
+    const configs = ["a", "b", "a", "b", "b", "b", "b", "a"];
+    const times = [0, 2_000, 4_000, 6_000, 8_000, 10_000, 12_000, 25_000];
+    store.insertMany(configs.map((config, index) =>
+      makeEvent({
+        id: `config-${index}`,
+        trace_id: `t${index}`,
+        service: "api",
+        deployment_id: "v1",
+        resource_attributes: { config_hash: config },
+        timestamp: new Date(start + times[index]).toISOString(),
+      }),
+    ));
+
+    expect(investigateTrace(store, "t7").evidence.what_changed).toMatchObject([
+      { type: "config", from_value: "b", to_value: "a" },
+    ]);
+  });
+
+  it("reports a rollback after a rolling deployment has finished", () => {
+    store = new SqliteStore(":memory:");
+    const versions = ["v1", "v2", "v1", "v2", "v2", "v2", "v2", "v1"];
+    store.insertMany(versions.map((version, index) =>
+      makeEvent({
+        id: `rollback-${index}`,
+        trace_id: `t${index}`,
+        service: "api",
+        deployment_id: version,
+        timestamp: new Date(Date.UTC(2027, 0, 1) + index * 10_000).toISOString(),
+      }),
+    ));
+
+    expect(investigateTrace(store, "t7").evidence.what_changed).toMatchObject([
+      { type: "deployment", from_value: "v2", to_value: "v1" },
+    ]);
+  });
+
   it("detects separate metric series and masks only emitted labels", () => {
     const redaction = { enabled: true, fields: ["username"], applied_at: "evidence" as const };
     store = new SqliteStore(":memory:", redaction);

@@ -4,6 +4,8 @@
 
 Obyflow captures structured events locally (SQLite, no external backend required), correlates them into traces, and uses an LLM of your choice to turn raw evidence into a plain-English investigation of what went wrong.
 
+Works with LangChain, LangGraph, Pinecone, Qdrant, Weaviate, Chroma, Milvus and pgvector. Instrument Node.js or Python apps.
+
 ```bash
 npx obyflow init                                # detect the project, write obyflow.config.json
 npx obyflow start                                # initialize local SQLite storage
@@ -49,6 +51,8 @@ npx obyflow config llm --provider anthropic      # pick an LLM provider for inve
 npx obyflow traces                               # list recent traces
 npx obyflow logs                                 # list log events
 npx obyflow metrics                              # list metric events
+npx obyflow latency --since 1h                   # p50, p90 and p95 per service and operation
+npx obyflow receive                              # collect traces and logs from other services
 npx obyflow errors                               # list error/critical severity events
 npx obyflow services                             # list observed services with event/error counts
 npx obyflow usage                                # summarize tokens and estimated cost for all matching calls by service
@@ -75,6 +79,38 @@ an empty services array and zero totals. The default format is unchanged.
 
 The read commands (`traces`, `logs`, `metrics`, `errors`, `usage`, `export`) accept `--db <path>`, `--service <name>`, and `--since <window>` (e.g. `15m`, `2h`, `1d`); `traces`/`logs`/`metrics`/`errors` also support `--detail` and `--watch [seconds]`. Run `npx obyflow <command> --help` for the full flag list on any command.
 
+For custom models or deployment-specific prices, edit the optional
+`usage.pricing` section of the project's `obyflow.config.json`:
+
+```json
+{
+  "usage": {
+    "pricing": {
+      "custom/model-v1": {
+        "inputUsdPerMillionTokens": 0.10,
+        "outputUsdPerMillionTokens": 0.20
+      }
+    }
+  }
+}
+```
+
+These are illustrative USD rates **per million tokens**, not per request.
+Model keys match the recorded model name exactly (case-sensitive), take
+precedence over built-in prices, and may use zero rates for free models.
+Other models still use built-in pricing when known, otherwise they are
+reported as unpriced. Rates must be finite nonnegative numbers, and both are
+required. Costs remain unrounded until display. Rates affect only the
+`usage` report and do not modify stored events or model calls.
+
+Use `obyflow usage --cwd path/to/project` to select a project config or
+`obyflow usage --config path/to/obyflow.config.json` to select a specific file.
+If no default config exists or the file has no `usage` section, usage uses the
+built-in prices. A missing explicit file, malformed JSON, or invalid `usage`
+section is an error rather than a silent fallback. The `usage` command validates
+only its own section; malformed usage pricing does not invalidate redaction
+or the shared project config used by other commands.
+
 The prune command removes events and telemetry failure records strictly older than the specified cutoff. Use `--dry-run` to show the counts without deleting anything; `--yes` confirms deletion. Incident history is retained so Obyflow can find similar past incidents.
 
 ## Collector health checks
@@ -98,7 +134,7 @@ Let your coding agent investigate with its own model. No LLM provider, API key o
 }
 ```
 
-It provides `list_errors` and `investigate_trace`. Data returned by these tools is sent to your agent's model. See the [MCP guide](https://github.com/Obyflow/obyflow#use-with-a-coding-agent-mcp) for details.
+It provides `list_errors`, `investigate_trace` and `get_latency`. Data returned by these tools is sent to your agent's model. See the [MCP guide](https://github.com/Obyflow/obyflow#use-with-a-coding-agent-mcp) for details.
 
 ## Instrumenting your app
 

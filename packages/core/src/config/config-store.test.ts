@@ -51,6 +51,38 @@ describe("config-store", () => {
     expect(loaded.llm.model).toBe("claude-sonnet-5");
   });
 
+  it("preserves optional usage pricing overrides through config saves", () => {
+    dir = mkdtempSync(join(tmpdir(), "obyflow-"));
+    const path = resolveConfigPath(dir);
+    const pricing = {
+      "gpt-4o-mini": { inputUsdPerMillionTokens: 0, outputUsdPerMillionTokens: 0 },
+      "custom/model-v1": { inputUsdPerMillionTokens: 0.04, outputUsdPerMillionTokens: 0.09 },
+    };
+    writeFileSync(path, JSON.stringify({ ...createDefaultConfig("demo"), usage: { pricing } }));
+    const config = loadConfig(path);
+    expect(config).toMatchObject({ usage: { pricing } });
+    config.project.name = "new-name";
+    saveConfig(path, config);
+    expect(loadConfig(path)).toMatchObject({ usage: { pricing } });
+  });
+
+  it.each([
+    { pricing: { custom: { inputUsdPerMillionTokens: "1", outputUsdPerMillionTokens: 1 } } },
+    null,
+    "not an object",
+  ])("preserves malformed usage without losing custom redaction: %j", (usage) => {
+    dir = mkdtempSync(join(tmpdir(), "obyflow-"));
+    const path = resolveConfigPath(dir);
+    const redaction = { enabled: true, fields: ["customerEmail"], applied_at: "ingestion" };
+    writeFileSync(path, JSON.stringify({ ...createDefaultConfig("demo"), redaction, usage }));
+    const config = loadConfig(path);
+    expect(config.redaction).toEqual(redaction);
+    expect(config.usage).toEqual(usage);
+    config.project.name = "new-name";
+    saveConfig(path, config);
+    expect(loadConfig(path)).toMatchObject({ project: { name: "new-name" }, redaction, usage });
+  });
+
   it("throws a ConfigValidationError for malformed JSON", () => {
     dir = mkdtempSync(join(tmpdir(), "obyflow-"));
     const path = resolveConfigPath(dir);
