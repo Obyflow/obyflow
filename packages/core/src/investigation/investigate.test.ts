@@ -217,6 +217,36 @@ describe("investigateTrace", () => {
     );
   });
 
+  it.each([1, 2])("compares four recent v2 requests with %i earlier v2 requests", (earlierCount) => {
+    store = new SqliteStore(":memory:");
+    const start = Date.UTC(2027, 0, 1);
+    // Only the earlier v2 count changes. Both histories have 17 s of silence
+    // from the last v1 observation to the start of the padded window.
+    const seconds = [0, ...(earlierCount === 2 ? [1] : []), 2, 3, 4, 5, 6, 7, 25];
+    store.insertMany(seconds.map((second) => {
+      const version = [0, 3, 25].includes(second) ? "v1" : "v2";
+      return makeEvent({
+        id: `traffic-${second}`,
+        trace_id: `t${second}`,
+        service: "api",
+        deployment_id: version,
+        resource_attributes: { git_sha: version },
+        timestamp: new Date(start + second * 1000).toISOString(),
+      });
+    }));
+
+    const changes = investigateTrace(store, "t25", { windowPaddingMs: 5_000 }).evidence.what_changed;
+    if (earlierCount === 2) {
+      expect(changes).toEqual([]);
+      expect(store.getRecentIncidents()).toHaveLength(0);
+    } else {
+      expect(changes).toMatchObject([
+        { type: "deployment", from_value: "v2", to_value: "v1" },
+        { type: "commit", from_value: "v2", to_value: "v1" },
+      ]);
+    }
+  });
+
   it.each([16_000, 30_000, 30_001])("checks overlapping releases after %i ms of silence", (silence) => {
     store = new SqliteStore(":memory:");
     const start = Date.UTC(2027, 0, 1);
