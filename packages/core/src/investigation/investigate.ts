@@ -68,9 +68,15 @@ export function investigateTraceWithIdentity(
 ): { result: InvestigationResult; identity: IncidentIdentity } {
   const trace = correlateTrace(store, traceId, options.windowPaddingMs);
   const redaction = options.evidenceOptions?.redactionConfig ?? DEFAULT_REDACTION_CONFIG;
+  const windowEnd = Date.parse(trace.window.end);
+  const windowMs = options.anomalyOptions?.windowMs ?? DEFAULT_WINDOW_MS;
   const anomalyOptions: RollingBaselineOptions = {
     ...DEFAULT_ANOMALY_OPTIONS,
     ...options.anomalyOptions,
+    currentWindow: {
+      start: Math.min(Date.parse(trace.window.start), windowEnd - windowMs),
+      end: windowEnd,
+    },
   };
   const lookbackMs =
     options.baselineLookbackMs ?? computeLookbackMs(anomalyOptions);

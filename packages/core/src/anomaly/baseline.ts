@@ -25,6 +25,11 @@ export interface BucketAggregate {
 }
 
 export interface RollingBaselineOptions {
+  /**
+   * Score this inclusive interval (Unix milliseconds), aligning prior buckets to its start.
+   * Without it, score the latest non-empty clock-aligned bucket.
+   */
+  currentWindow?: { start: number; end: number };
   windowMs?: number;
   baselineBuckets?: number;
   minBaselineBuckets?: number;
@@ -174,12 +179,18 @@ function dominantDeploymentId(
 export function bucketPoints(
   points: TimeSeriesPoint[],
   windowMs: number,
+  currentWindow?: RollingBaselineOptions["currentWindow"],
 ): BucketAggregate[] {
   if (points.length === 0) return [];
   const buckets = new Map<number, TimeSeriesPoint[]>();
+  const origin = currentWindow?.start ?? 0;
   for (const point of points) {
     const ts = new Date(point.timestamp).getTime();
-    const bucketStart = Math.floor(ts / windowMs) * windowMs;
+    if (currentWindow && ts > currentWindow.end) continue;
+    // A long trace is one current observation, not part of its own baseline.
+    const bucketStart = currentWindow && ts >= origin
+      ? origin
+      : origin + Math.floor((ts - origin) / windowMs) * windowMs;
     const bucketPointsList = buckets.get(bucketStart) ?? [];
     bucketPointsList.push(point);
     buckets.set(bucketStart, bucketPointsList);
@@ -188,7 +199,9 @@ export function bucketPoints(
     .sort((a, b) => a[0] - b[0])
     .map(([bucketStart, bucketPointsList]) => ({
       bucket_start: new Date(bucketStart).toISOString(),
-      bucket_end: new Date(bucketStart + windowMs).toISOString(),
+      bucket_end: new Date(
+        currentWindow && bucketStart === currentWindow.start ? currentWindow.end : bucketStart + windowMs,
+      ).toISOString(),
       value: mean(bucketPointsList.map((p) => p.value)),
       count: bucketPointsList.length,
       dominant_deployment_id: dominantDeploymentId(bucketPointsList),
@@ -231,13 +244,17 @@ function scoreRollingBaseline(
   const deploymentAware = options.deploymentAware ?? false;
   const minSampleSize = options.minSampleSize ?? DEFAULT_MIN_SAMPLE_SIZE;
 
-  const buckets = bucketPoints(points, windowMs);
+  const buckets = bucketPoints(points, windowMs, options.currentWindow);
 
   if (buckets.length === 0) {
     return emptyRollingResult();
   }
 
   const current = buckets[buckets.length - 1];
+  if (options.currentWindow && Date.parse(current.bucket_start) !== options.currentWindow.start) {
+    // There are historical samples but no observation of this metric in the trace window.
+    return { ...emptyRollingResult(), buckets };
+  }
   let priorBuckets = buckets.slice(
     Math.max(0, buckets.length - 1 - baselineBuckets),
     buckets.length - 1,
