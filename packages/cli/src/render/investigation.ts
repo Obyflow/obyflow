@@ -284,8 +284,9 @@ function renderWhatBroke(evidenceObject: EvidenceObject): string[] {
   }
   for (const anomaly of anomalous) {
     const method = anomaly.baseline.method === "median_mad" ? " (robust)" : "";
+    const label = anomaly.operation ? `${anomaly.metric} (${anomaly.operation})` : anomaly.metric;
     lines.push(
-      `  ${chalk.bold(anomaly.service)} ${anomaly.metric}  z=${anomaly.z_score.toFixed(2)}  ${anomaly.severity}${method}`,
+      `  ${chalk.bold(anomaly.service)} ${label}  z=${anomaly.z_score.toFixed(2)}  ${anomaly.severity}${method}`,
     );
   }
   return lines;

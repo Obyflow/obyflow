@@ -70,6 +70,7 @@ export {
   bucketPoints,
   computeRollingBaseline,
   detectLatencyAnomaly,
+  detectLatencyAnomalies,
   detectErrorRateAnomaly,
   detectMetricValueAnomaly,
   detectAnomalies,

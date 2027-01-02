@@ -753,6 +753,205 @@ describe("investigateTrace", () => {
 
     expect(investigateTrace(store, "t1").evidence.telemetry_health.gaps).toHaveLength(0);
   });
+
+  it("does not report a latency anomaly when only the mix of fast and slow operations changes", () => {
+    store = new SqliteStore(":memory:");
+    const base = Date.parse("2027-01-01T10:00:00Z");
+    let seq = 0;
+    const add = (seconds: number, extra: Partial<Event> = {}) =>
+      store.insert(
+        makeEvent({
+          id: `mix-${seq++}`,
+          type: "trace",
+          service: "api",
+          duration_ms: 20,
+          severity: "info",
+          timestamp: new Date(base + seconds * 1000).toISOString(),
+          ...extra,
+        }),
+      );
+
+    for (let b = 0; b < 6; b += 1) {
+      for (let i = 0; i < 10; i += 1) add(b * 300 + i);
+      add(b * 300 + 20, { type: "llm_call", duration_ms: 2000 });
+    }
+    for (let i = 0; i < 3; i += 1) add(1800 + i);
+    for (let i = 0; i < 10; i += 1) {
+      add(1810 + i, { type: "llm_call", duration_ms: 2000, trace_id: i === 0 ? "x" : null });
+    }
+
+    const result = investigateTrace(store, "x");
+    const latency = result.anomalies.filter((a) => a.metric === "duration_ms");
+    expect(latency.length).toBeGreaterThan(0);
+    expect(latency.every((a) => !a.is_anomalous)).toBe(true);
+    expect(store.getRecentIncidents()).toHaveLength(0);
+  });
+
+  it("names the slow operation, attributes only its events, redacts labels, and matches legacy duration_ms incidents", () => {
+    const redaction = { enabled: true, fields: ["model"], applied_at: "evidence" as const };
+    store = new SqliteStore(":memory:", redaction);
+    const base = Date.parse("2027-01-01T10:00:00Z");
+    const at = (seconds: number) => new Date(base + seconds * 1000).toISOString();
+
+    for (let b = 0; b < 5; b += 1) {
+      for (let i = 0; i < 5; i += 1) {
+        store.insert(
+          makeEvent({
+            id: `http-${b}-${i}`,
+            type: "trace",
+            service: "api",
+            attributes: { method: "GET", route: "/health" },
+            duration_ms: 15,
+            timestamp: at(b * 300 + i),
+          }),
+        );
+      }
+      store.insert(
+        makeEvent({
+          id: `llm-${b}`,
+          type: "llm_call",
+          service: "api",
+          attributes: { provider: "openai", model: "private-gpt-model" },
+          duration_ms: 500,
+          timestamp: at(b * 300 + 20),
+        }),
+      );
+    }
+
+    store.insertMany([
+      makeEvent({
+        id: "curr-http",
+        trace_id: "t-slow",
+        type: "trace",
+        service: "api",
+        attributes: { method: "GET", route: "/health" },
+        duration_ms: 15,
+        timestamp: at(1500),
+      }),
+      makeEvent({
+        id: "curr-llm",
+        trace_id: "t-slow",
+        type: "llm_call",
+        service: "api",
+        attributes: { provider: "openai", model: "private-gpt-model" },
+        duration_ms: 4500,
+        timestamp: at(1501),
+      }),
+      makeEvent({
+        id: "curr-err",
+        trace_id: "t-slow",
+        type: "error",
+        service: "api",
+        severity: "error",
+        timestamp: at(1502),
+      }),
+    ]);
+
+    // Legacy incident recorded before per-operation latency baselining.
+    store.recordIncident({
+      traceId: "legacy-latency-incident",
+      windowStart: at(-7200),
+      windowEnd: at(-7190),
+      services: ["api"],
+      summary: "api: 0 error(s), 1 anomaly signal(s), 0 change(s)",
+      fingerprint: JSON.stringify({
+        services: ["api"],
+        anomaly_types: ["api:duration_ms"],
+        change_types: [],
+        error_signatures: [],
+      }),
+    });
+
+    const plain = investigateTrace(store, "t-slow", {
+      recordIncident: false,
+      evidenceOptions: { redactionConfig: { ...redaction, enabled: false } },
+    });
+    const plainSlow = plain.anomalies.find((a) => a.metric === "duration_ms" && a.is_anomalous);
+    expect(plainSlow?.operation).toBe("llm_call:openai private-gpt-model");
+    expect(plain.evidence.evidence.find((e) => e.id === "curr-http")?.reason).not.toContain(
+      "anomalous duration_ms",
+    );
+    const plainEdge = plain.evidence.evidence_graph.edges.find((e) => e.type === "CAUSED");
+    expect(plainEdge).toMatchObject({ from: "curr-llm", to: "curr-err" });
+    expect(plainEdge?.reason).toContain("duration_ms (llm_call:openai private-gpt-model)");
+    expect(
+      plain.evidence.similar_historical_incidents.map((i) => i.trace_id),
+    ).toContain("legacy-latency-incident");
+
+    const masked = investigateTrace(store, "t-slow", {
+      recordIncident: false,
+      evidenceOptions: { redactionConfig: redaction },
+    });
+    expect(
+      masked.anomalies.find((a) => a.metric === "duration_ms" && a.is_anomalous)?.operation,
+    ).toBe("llm_call:openai [REDACTED]");
+    expect(
+      masked.evidence.evidence_graph.edges.find((e) => e.type === "CAUSED")?.reason,
+    ).toContain("duration_ms (llm_call:openai [REDACTED])");
+    const legacyMatch = masked.evidence.similar_historical_incidents.find(
+      (i) => i.trace_id === "legacy-latency-incident",
+    );
+    expect(legacyMatch).toBeDefined();
+    expect(legacyMatch?.shared_tokens).toContain("anom:api:duration_ms");
+    expect(JSON.stringify({ anomalies: masked.anomalies, evidence: masked.evidence })).not.toContain(
+      "private-gpt-model",
+    );
+  });
+
+  it("attributes evidence items only to the anomalous route operation", () => {
+    store = new SqliteStore(":memory:");
+    const base = Date.parse("2027-01-01T10:00:00Z");
+    const at = (seconds: number) => new Date(base + seconds * 1000).toISOString();
+
+    for (let b = 0; b < 5; b += 1) {
+      store.insertMany([
+        makeEvent({
+          id: `h-${b}`,
+          type: "trace",
+          service: "api",
+          attributes: { method: "GET", route: "/health" },
+          duration_ms: 10,
+          timestamp: at(b * 300),
+        }),
+        makeEvent({
+          id: `c-${b}`,
+          type: "trace",
+          service: "api",
+          attributes: { method: "POST", route: "/checkout" },
+          duration_ms: 50,
+          timestamp: at(b * 300 + 5),
+        }),
+      ]);
+    }
+    store.insertMany([
+      makeEvent({
+        id: "curr-health",
+        trace_id: "t-route",
+        type: "trace",
+        service: "api",
+        attributes: { method: "GET", route: "/health" },
+        duration_ms: 10,
+        timestamp: at(1500),
+      }),
+      makeEvent({
+        id: "curr-checkout",
+        trace_id: "t-route",
+        type: "trace",
+        service: "api",
+        attributes: { method: "POST", route: "/checkout" },
+        duration_ms: 900,
+        timestamp: at(1501),
+      }),
+    ]);
+
+    const result = investigateTrace(store, "t-route", { recordIncident: false });
+    expect(result.evidence.evidence.find((e) => e.id === "curr-checkout")?.reason).toContain(
+      "anomalous duration_ms (trace:POST /checkout) on api",
+    );
+    expect(result.evidence.evidence.find((e) => e.id === "curr-health")?.reason).not.toContain(
+      "anomalous duration_ms",
+    );
+  });
 });
 
 describe("findMostSevereTraceInWindow", () => {

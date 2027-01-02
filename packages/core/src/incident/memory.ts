@@ -37,7 +37,9 @@ export function computeFingerprint(evidence: EvidenceObject): IncidentFingerprin
     new Set(
       evidence.anomalies
         .filter((a) => a.is_anomalous)
-        .map((a) => `${a.service}:${a.metric}`),
+        .map((a) =>
+          a.operation ? `${a.service}:${a.metric}:${a.operation}` : `${a.service}:${a.metric}`,
+        ),
     ),
   ).sort();
 
@@ -64,9 +66,19 @@ export function computeFingerprint(evidence: EvidenceObject): IncidentFingerprin
 }
 
 export function fingerprintToTokens(fingerprint: IncidentFingerprint): string[] {
+  const anomalyTokens = new Set<string>();
+  for (const entry of fingerprint.anomaly_types) {
+    const durationSuffix = entry.indexOf(":duration_ms:");
+    if (durationSuffix !== -1) {
+      // Keep coarse service:duration_ms alongside operation-specific tokens so
+      // historical incidents recorded before per-operation baselining still match.
+      anomalyTokens.add(`anom:${entry.slice(0, durationSuffix)}:duration_ms`);
+    }
+    anomalyTokens.add(`anom:${entry}`);
+  }
   return [
     ...fingerprint.services.map((s) => `svc:${s}`),
-    ...fingerprint.anomaly_types.map((a) => `anom:${a}`),
+    ...anomalyTokens,
     ...fingerprint.change_types.map((c) => `chg:${c}`),
     ...fingerprint.error_signatures.map((e) => `err:${e}`),
   ];
@@ -155,7 +167,18 @@ export function matchIncidentEvidence(
   const displayTokens = new Map<string, string>();
   for (const [index, anomaly] of identity.anomalies.entries()) {
     const display = evidence.anomalies[index];
-    if (display) displayTokens.set(`anom:${anomaly.service}:${anomaly.metric}`, `anom:${display.service}:${display.metric}`);
+    if (display) {
+      displayTokens.set(
+        `anom:${anomaly.service}:${anomaly.metric}`,
+        `anom:${display.service}:${display.metric}`,
+      );
+      if (anomaly.operation) {
+        displayTokens.set(
+          `anom:${anomaly.service}:${anomaly.metric}:${anomaly.operation}`,
+          `anom:${display.service}:${display.metric}:${display.operation ?? "[REDACTED]"}`,
+        );
+      }
+    }
   }
   for (const item of evidence.evidence) {
     if (item.severity !== "error" && item.severity !== "critical") continue;

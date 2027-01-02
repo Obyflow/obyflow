@@ -312,3 +312,78 @@ describe("findSimilarIncidents dedup", () => {
     store.close();
   });
 });
+
+describe("per-operation latency fingerprint compatibility", () => {
+  it("matches legacy service:duration_ms incidents and prefers same-operation matches", () => {
+    const store = new SqliteStore(":memory:");
+    try {
+      const window = { start: "2026-01-01T00:00:00.000Z", end: "2026-01-01T00:05:00.000Z" };
+      // Legacy incident stored without operation qualifier.
+      recordIncidentFingerprint(
+        store,
+        "legacy-1",
+        window,
+        {
+          services: ["api"],
+          anomaly_types: ["api:duration_ms"],
+          change_types: [],
+          error_signatures: [],
+        },
+        "legacy",
+      );
+
+      const sameOp = computeFingerprint(
+        makeEvidence({
+          summary: {
+            services: ["api"],
+            deployment_ids: [],
+            window,
+            event_count: 1,
+            error_count: 0,
+            chain_count: 0,
+            tool_call_count: 0,
+            llm_call_count: 1,
+            embedding_count: 0,
+            vector_op_count: 0,
+          },
+          anomalies: [
+            {
+              service: "api",
+              metric: "duration_ms",
+              operation: "llm_call:openai gpt-4o",
+              is_anomalous: true,
+            } as unknown as EvidenceObject["anomalies"][number],
+          ],
+        }),
+      );
+      expect(sameOp.anomaly_types).toEqual(["api:duration_ms:llm_call:openai gpt-4o"]);
+      expect(fingerprintToTokens(sameOp)).toEqual([
+        "svc:api",
+        "anom:api:duration_ms",
+        "anom:api:duration_ms:llm_call:openai gpt-4o",
+      ]);
+
+      recordIncidentFingerprint(store, "same-op-1", window, sameOp, "same op");
+      recordIncidentFingerprint(
+        store,
+        "other-op-1",
+        window,
+        {
+          services: ["api"],
+          anomaly_types: ["api:duration_ms:trace:GET /health"],
+          change_types: [],
+          error_signatures: [],
+        },
+        "other op",
+      );
+
+      const similar = findSimilarIncidents(store, sameOp, "current-1", 5);
+      expect(similar.map((s) => s.trace_id)).toEqual(["same-op-1", "legacy-1", "other-op-1"]);
+      expect(similar[0]!.similarity).toBe(1);
+      expect(similar[1]!.similarity).toBeGreaterThan(similar[2]!.similarity);
+      expect(similar[1]!.shared_tokens).toEqual(["svc:api", "anom:api:duration_ms"]);
+    } finally {
+      store.close();
+    }
+  });
+});
