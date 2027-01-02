@@ -205,6 +205,68 @@ describe("investigateTrace", () => {
     }
   });
 
+  it.each([16_000, 30_000, 30_001])("compares per-release config and dependency changes after %i ms of silence", (silence) => {
+    store = new SqliteStore(":memory:");
+    const start = Date.UTC(2027, 0, 1);
+    const versions = ["v1", "v2", "v1", "v2", "v1"];
+    const windowPaddingMs = 5_000;
+    const times = [0, 2_000, 4_000, 6_000, 4_000 + silence + windowPaddingMs];
+    store.insertMany(versions.map((version, index) =>
+      makeEvent({
+        id: `release-attributes-${index}`,
+        trace_id: `t${index}`,
+        service: "api",
+        deployment_id: version,
+        resource_attributes: {
+          git_sha: version,
+          config_hash: `config-${version}`,
+          dependency_versions: { lib: version },
+        },
+        timestamp: new Date(start + times[index]!).toISOString(),
+        duration_ms: 20,
+      }),
+    ));
+
+    const changes = investigateTrace(store, "t4", { windowPaddingMs }).evidence.what_changed;
+    if (silence <= 30_000) {
+      expect(changes).toEqual([]);
+      expect(store.getRecentIncidents()).toHaveLength(0);
+    } else {
+      expect(changes).toMatchObject([
+        { type: "deployment", from_value: "v2", to_value: "v1" },
+        { type: "commit", from_value: "v2", to_value: "v1" },
+        { type: "config", from_value: "config-v2", to_value: "config-v1" },
+        { type: "dependency", from_value: '{"lib":"v2"}', to_value: '{"lib":"v1"}' },
+      ]);
+    }
+  });
+
+  it("does not report per-release attribute changes when three releases run concurrently", () => {
+    store = new SqliteStore(":memory:");
+    const start = Date.UTC(2027, 0, 1);
+    const versions = ["v1", "v2", "v3", "v1", "v2", "v3", "v1", "v2", "v3"];
+    store.insertMany(versions.map((version, index) =>
+      makeEvent({
+        id: `release-three-attributes-${index}`,
+        trace_id: `t${index}`,
+        service: "api",
+        deployment_id: version,
+        resource_attributes: {
+          git_sha: version,
+          config_hash: `config-${version}`,
+          dependency_versions: { lib: version },
+        },
+        timestamp: new Date(start + index * 10_000).toISOString(),
+        duration_ms: 20,
+      }),
+    ));
+
+    for (const traceId of ["t6", "t7", "t8"]) {
+      expect(investigateTrace(store, traceId).evidence.what_changed).toEqual([]);
+    }
+    expect(store.getRecentIncidents()).toHaveLength(0);
+  });
+
   it("does not report redeploys when three releases are serving traffic together", () => {
     store = new SqliteStore(":memory:");
     const start = Date.UTC(2027, 0, 1);
@@ -255,7 +317,7 @@ describe("investigateTrace", () => {
         service: "api",
         container: index === versions.length - 1 ? container : null,
         deployment_id: version,
-        resource_attributes: { git_sha: version },
+        resource_attributes: { git_sha: version, config_hash: version, dependency_versions: { lib: version } },
         timestamp: new Date(start + seconds[index]! * 1000).toISOString(),
       }),
     ));
@@ -263,6 +325,8 @@ describe("investigateTrace", () => {
     expect(investigateTrace(store, "t7").evidence.what_changed).toMatchObject([
       { type: "deployment", from_value: "v2", to_value: "v1" },
       { type: "commit", from_value: "v2", to_value: "v1" },
+      { type: "config", from_value: "v2", to_value: "v1" },
+      { type: "dependency", from_value: '{"lib":"v2"}', to_value: '{"lib":"v1"}' },
     ]);
   });
 

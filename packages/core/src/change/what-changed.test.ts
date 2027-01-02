@@ -207,10 +207,83 @@ describe("concurrent releases", () => {
     }
   });
 
+  it.each(["new", "b"])("compares a changed attribute value %s with its own concurrent deployment", (value) => {
+    const history = [sample(-25, "a"), sample(-23, "b"), sample(-21, "a"), sample(-19, "b")];
+    const current = sample(0, "a");
+    current.resource_attributes = { ...current.resource_attributes, config_hash: value, dependency_versions: { lib: value } };
+
+    const result = changes(history, current).filter((change) => change.type === "config" || change.type === "dependency");
+    expect(result).toMatchObject([
+      { type: "config", from_value: "a", to_value: value },
+      { type: "dependency", from_value: '{"lib":"a"}', to_value: JSON.stringify({ lib: value }) },
+    ]);
+  });
+
+  it("reports a rollback within an overlapping deployment even if its transient value matched another release", () => {
+    const changed = sample(-3, "a");
+    changed.resource_attributes = { git_sha: "a", config_hash: "b", dependency_versions: { lib: "b" } };
+    const history = [
+      sample(-10, "a"), sample(-8, "b"), sample(-5, "a"), sample(-4, "b"), changed, sample(-2, "b"),
+    ];
+
+    expect(changes(history).filter((change) => change.type === "config" || change.type === "dependency")).toMatchObject([
+      { type: "config", from_value: "b", to_value: "a" },
+      { type: "dependency", from_value: '{"lib":"b"}', to_value: '{"lib":"a"}' },
+    ]);
+  });
+
+  it("keeps same-container attribute evidence even without that event's deployment ID", () => {
+    const priorContainer = sample(-2, "a", "x");
+    priorContainer.deployment_id = null;
+    priorContainer.resource_attributes = { config_hash: "old", dependency_versions: { lib: "old" } };
+    const history = [
+      sample(-5, "a"), sample(-4, "b"), sample(-3, "a"), priorContainer, sample(-1, "b"),
+    ];
+
+    expect(changes(history, sample(0, "a", "x"))
+      .filter((change) => change.type === "config" || change.type === "dependency")).toMatchObject([
+        { type: "config", from_value: "old", to_value: "a" },
+        { type: "dependency", from_value: '{"lib":"old"}', to_value: '{"lib":"a"}' },
+      ]);
+  });
+
+  it("keeps the existing comparison when deployment identity is missing", () => {
+    const withoutDeployment = (seconds: number, version: string) => ({
+      ...sample(seconds, version),
+      deployment_id: null,
+    });
+    const history = [withoutDeployment(-25, "a"), withoutDeployment(-23, "b"),
+      withoutDeployment(-21, "a"), withoutDeployment(-19, "b")];
+    const result = changes(history, withoutDeployment(0, "a"))
+      .filter((change) => change.type === "config" || change.type === "dependency");
+    expect(result).toMatchObject([
+      { type: "config", from_value: "b", to_value: "a" },
+      { type: "dependency", from_value: '{"lib":"b"}', to_value: '{"lib":"a"}' },
+    ]);
+  });
+
+  it("keeps the existing comparison without a prior attribute observation on the current deployment", () => {
+    const withoutAttributes = (seconds: number) => ({
+      ...sample(seconds, "a"),
+      resource_attributes: { git_sha: "a" },
+    });
+    const history = [withoutAttributes(-25), sample(-23, "b"), withoutAttributes(-21), sample(-19, "b")];
+    const result = changes(history)
+      .filter((change) => change.type === "config" || change.type === "dependency");
+    expect(result).toMatchObject([
+      { type: "config", from_value: "b", to_value: "a" },
+      { type: "dependency", from_value: '{"lib":"b"}', to_value: '{"lib":"a"}' },
+    ]);
+  });
+
   it("compares with the same container even when another replica already runs the target", () => {
     const result = changes([
       sample(-4, "a", "x"), sample(-3, "b", "y"), sample(-2, "a", "x"), sample(-1, "b", "y"),
     ], sample(0, "b", "x"));
     expect(result[0]).toMatchObject({ type: "deployment", from_value: "a", to_value: "b" });
+    expect(result.filter((change) => change.type === "config" || change.type === "dependency")).toMatchObject([
+      { type: "config", from_value: "a", to_value: "b" },
+      { type: "dependency", from_value: '{"lib":"a"}', to_value: '{"lib":"b"}' },
+    ]);
   });
 });

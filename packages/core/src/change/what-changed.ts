@@ -63,7 +63,7 @@ function readAttrValue(event: Event, key: string): string | null {
 }
 
 type ReadValue = (event: Event) => string | null;
-type Observation = { event: Event; value: string };
+type Observation = { event: Event; value: string; overlappingRelease?: string; sameReplica?: boolean };
 
 function firstInWindow(events: Event[], service: string, read: ReadValue): Observation | null {
   let first: Observation | null = null;
@@ -96,7 +96,7 @@ function previousObservation(
       if (host && event.host !== host) continue;
       if (event.container !== container) continue;
       const value = read(event);
-      if (value !== null) return { event, value };
+      if (value !== null) return { event, value, sameReplica: true };
     }
   }
 
@@ -143,7 +143,12 @@ function previousObservation(
       const maxSilence = kind === "release" && quiet
         ? Math.max(2 * interval, MIN_OVERLAP_SILENCE_MS)
         : 2 * interval;
-      return beforeMs - lastSeen <= maxSilence ? { event, value } : latest;
+      if (beforeMs - lastSeen <= maxSilence) {
+        // Only a confirmed release overlap carries the other release's ID,
+        // not a matching latest observation or a same-container shortcut.
+        return kind === "release" ? { event, value, overlappingRelease: latest.value } : { event, value };
+      }
+      return latest;
     }
   }
   return latest;
@@ -234,7 +239,33 @@ export function detectWhatChanged(
       const currentEntry = firstInWindow(trace.events, service, read);
       if (!currentEntry) continue;
       const kind = spec.type === "commit" ? "release" : "attribute";
-      const previousEntry = previousObservation(serviceHistory, currentEntry, windowStartMs, read, kind);
+      let previousEntry = previousObservation(serviceHistory, currentEntry, windowStartMs, read, kind);
+      const deploymentId = currentEntry.event.deployment_id;
+      if ((spec.type === "config" || spec.type === "dependency") && deploymentId && !previousEntry?.sameReplica) {
+        // A release can carry its own configuration and dependencies. The
+        // attribute heuristic may have already selected an older observation,
+        // so check which release supplied the newest comparable attribute.
+        const otherDeploymentId = serviceHistory.find(({ event }) => read(event) !== null)?.event.deployment_id;
+        if (otherDeploymentId && otherDeploymentId !== deploymentId) {
+          const release = previousObservation(
+            serviceHistory, { event: currentEntry.event, value: deploymentId },
+            windowStartMs, deployment, "release",
+          );
+          // Require independent release-overlap evidence. Preserve the
+          // ordinary comparison if current-release attributes are unavailable.
+          if (release?.overlappingRelease === otherDeploymentId) {
+            for (const { event, time } of serviceHistory) {
+              if (time < windowStartMs - RECENT_CHANGE_WINDOW_MS) break;
+              if (event.deployment_id !== deploymentId) continue;
+              const value = read(event);
+              if (value !== null) {
+                previousEntry = { event, value };
+                break;
+              }
+            }
+          }
+        }
+      }
       const previousValue = previousEntry?.value ?? null;
       if (currentEntry.value === previousValue) continue;
 
