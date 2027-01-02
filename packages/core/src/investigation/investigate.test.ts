@@ -175,6 +175,68 @@ describe("investigateTrace", () => {
     );
   });
 
+  it("does not report a redeploy when overlapping releases have a short traffic lull", () => {
+    store = new SqliteStore(":memory:");
+    const start = Date.UTC(2027, 0, 1);
+    const versions = ["v1", "v2", "v1", "v2", "v1"];
+    const times = [0, 2_000, 4_000, 6_000, 25_000];
+    store.insertMany(versions.map((version, index) =>
+      makeEvent({
+        id: `lull-${index}`,
+        trace_id: `t${index}`,
+        service: "api",
+        deployment_id: version,
+        resource_attributes: { git_sha: version },
+        timestamp: new Date(start + times[index]).toISOString(),
+      }),
+    ));
+
+    expect(investigateTrace(store, "t4").evidence.what_changed).toEqual([]);
+    expect(store.getRecentIncidents()).toHaveLength(0);
+  });
+
+  it("does not report redeploys when three releases are serving traffic together", () => {
+    store = new SqliteStore(":memory:");
+    const start = Date.UTC(2027, 0, 1);
+    const versions = ["v1", "v2", "v3", "v1", "v2", "v3", "v1", "v2", "v3"];
+    store.insertMany(versions.map((version, index) =>
+      makeEvent({
+        id: `overlap-${index}`,
+        trace_id: `t${index}`,
+        service: "api",
+        deployment_id: version,
+        resource_attributes: { git_sha: version },
+        timestamp: new Date(start + index * 10_000).toISOString(),
+      }),
+    ));
+
+    for (const traceId of ["t6", "t7", "t8"]) {
+      expect(investigateTrace(store, traceId).evidence.what_changed).toEqual([]);
+    }
+    expect(store.getRecentIncidents()).toHaveLength(0);
+  });
+
+  it("reports a config rollback while the deployment stays the same", () => {
+    store = new SqliteStore(":memory:");
+    const start = Date.UTC(2027, 0, 1);
+    const configs = ["a", "b", "a", "b", "b", "b", "b", "a"];
+    const times = [0, 2_000, 4_000, 6_000, 8_000, 10_000, 12_000, 25_000];
+    store.insertMany(configs.map((config, index) =>
+      makeEvent({
+        id: `config-${index}`,
+        trace_id: `t${index}`,
+        service: "api",
+        deployment_id: "v1",
+        resource_attributes: { config_hash: config },
+        timestamp: new Date(start + times[index]).toISOString(),
+      }),
+    ));
+
+    expect(investigateTrace(store, "t7").evidence.what_changed).toMatchObject([
+      { type: "config", from_value: "b", to_value: "a" },
+    ]);
+  });
+
   it("reports a rollback after a rolling deployment has finished", () => {
     store = new SqliteStore(":memory:");
     const versions = ["v1", "v2", "v1", "v2", "v2", "v2", "v2", "v1"];

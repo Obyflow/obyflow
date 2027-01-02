@@ -20,6 +20,7 @@ export interface ChangeEvent {
 }
 
 const RECENT_CHANGE_WINDOW_MS = 5 * 60 * 1000;
+const MIN_OVERLAP_SILENCE_MS = 30_000;
 
 interface AttributeChangeSpec {
   type: ChangeType;
@@ -85,6 +86,7 @@ function previousObservation(
   current: Observation,
   beforeMs: number,
   read: ReadValue,
+  kind: "release" | "attribute",
 ): Observation | null {
   const { host, container } = current.event;
   // Several replicas can share a host. Only a container identifies one.
@@ -99,9 +101,9 @@ function previousObservation(
   }
 
   // Read newest first, counting runs of latest, current, latest, current.
-  // A single switch can be a rollback. Treat two pairs as ongoing overlap
-  // only if the gap since the last current run is at most twice the interval
-  // between the two current runs.
+  // A single switch can be a rollback, so require two pairs and a recent
+  // sighting of current. Deployment IDs and commit SHAs may overlap with a
+  // third release and need more tolerance for bursty traffic.
   let latest: Observation | null = null;
   let runs = 0;
   let lastSeen = 0;
@@ -111,7 +113,10 @@ function previousObservation(
     const value = read(event);
     if (value === null) continue;
     latest ??= { event, value };
-    if (value !== latest.value && value !== current.value) break;
+    if (value !== latest.value && value !== current.value) {
+      if (kind === "release") continue;
+      break;
+    }
     if (latest.value === current.value) return latest;
     if (time >= lastTime) continue;
     lastTime = time;
@@ -121,7 +126,10 @@ function previousObservation(
     if (runs === 2) lastSeen = time;
     if (runs === 4) {
       const interval = lastSeen - time;
-      return beforeMs - lastSeen <= 2 * interval ? { event, value } : latest;
+      const maxSilence = kind === "release"
+        ? Math.max(2 * interval, MIN_OVERLAP_SILENCE_MS)
+        : 2 * interval;
+      return beforeMs - lastSeen <= maxSilence ? { event, value } : latest;
     }
   }
   return latest;
@@ -176,7 +184,7 @@ export function detectWhatChanged(
     const serviceHistory = history.filter(({ event }) => event.service === service);
     const current = firstInWindow(trace.events, service, deployment);
     const previous = current
-      ? previousObservation(serviceHistory, current, windowStartMs, deployment)?.value ?? null
+      ? previousObservation(serviceHistory, current, windowStartMs, deployment, "release")?.value ?? null
       : null;
     if (current && current.value !== previous) {
       const detectedAtMs = Date.parse(current.event.timestamp);
@@ -211,7 +219,8 @@ export function detectWhatChanged(
       const read = (event: Event) => readAttrValue(event, spec.key);
       const currentEntry = firstInWindow(trace.events, service, read);
       if (!currentEntry) continue;
-      const previousEntry = previousObservation(serviceHistory, currentEntry, windowStartMs, read);
+      const kind = spec.type === "commit" ? "release" : "attribute";
+      const previousEntry = previousObservation(serviceHistory, currentEntry, windowStartMs, read, kind);
       const previousValue = previousEntry?.value ?? null;
       if (currentEntry.value === previousValue) continue;
 
