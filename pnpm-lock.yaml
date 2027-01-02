@@ -150,8 +150,8 @@ importers:
   packages/llm/llm-gemini:
     dependencies:
       '@google/genai':
-        specifier: ^3.6.1
-        version: 3.6.1(@modelcontextprotocol/sdk@1.32.3(zod@4.6.7))
+        specifier: ^3.12.0
+        version: 3.12.0(@modelcontextprotocol/sdk@1.32.3(zod@4.6.7))
       '@obyflow/core':
         specifier: workspace:*
         version: link:../../core
@@ -186,7 +186,7 @@ importers:
         version: link:../llm-core
       openai:
         specifier: ^7.77.0
-        version: 7.77.0(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7)
+        version: 7.77.0(google-auth-library@10.9.1)(ws@8.23.4)(zod@4.6.7)
     devDependencies:
       '@types/node':
         specifier: ^22.20.7
@@ -294,8 +294,8 @@ packages:
     resolution: {integrity: sha512-IkO+/KEUvwbVpiURZg+P7zF74z5Jxe0UgJxVni+RtoHQ6IZieXaO02kmadomap/q+l6bc/jdPGGqTjhuZnuz1Q==}
     engines: {node: ^20.19.0 || ^22.13.0 || >=24}
 
-  '@google/genai@3.6.1':
-    resolution: {integrity: sha512-DQIkZkl+VoZc+RUSaJ41vRuywjQDpP0t/oUf5/ddQhNW6JsPjVULW2EgHmuJ1mrr6ACtrmUdPlqtNXF1yfKySg==}
+  '@google/genai@3.12.0':
+    resolution: {integrity: sha512-q3R6b2ROsL2NBT+JJkYwGdLPgrdozU9JX7qZXBfjwKWX6M6+zLI7P37etxrbR9EIHOo9UR0+kVyrIrPUq/virg==}
     engines: {node: '>=22.0.0'}
     peerDependencies:
       '@modelcontextprotocol/sdk': ^1.25.2
@@ -1088,8 +1088,8 @@ packages:
     resolution: {integrity: sha512-4FbRdAX+bSdmo4AUFuS0WNiPz8NgFt+r8ThgNWmlrjQjt1Q7ZR9+zTlce2859x4KSXrwIsaeTqDoKQmtP8pLmQ==}
     engines: {node: '>= 0.8'}
 
-  https-proxy-agent@7.0.6:
-    resolution: {integrity: sha512-vK9P5/iUfdl95AI+JVyUuIcVtd4ofvtrOr3HNtM2yxC9bnMbEdp3x01OhQNnjb8IJYi38VlTE3mBXwcfvywuSw==}
+  https-proxy-agent@7.0.7:
+    resolution: {integrity: sha512-4dSsCwudKOIIbrSiIobseg/r+lweE7/fM6i7pfyi3XfWfESIDDy2J2hPD8WkrYpQdMSUVXoneLItp6yU0+9pLQ==}
     engines: {node: '>= 14'}
 
   husky@9.1.7:
@@ -1172,8 +1172,8 @@ packages:
   json-stable-stringify-without-jsonify@1.0.1:
     resolution: {integrity: sha512-Bdboy+l7tA3OGW6FjyFHWkP5LuByj1Tk33Ljyq0axyzdk9//JSi2u3fP1QSmd1KNwq6VOKYGlAu87CisVir6Pw==}
 
-  jwa@2.0.1:
-    resolution: {integrity: sha512-hRF04fqJIP8Abbkq5NKGN0Bbr3JxlQ+qhZufXVr0DvujKy93ZCbXZMHDL4EOtodSbCWxOqR8MS1tXA5hwqCXDg==}
+  jwa@2.0.2:
+    resolution: {integrity: sha512-mDU7wIfQ2BLa8FpQfK96Kj+yzTGklqQSVMv8lE4xxffUPtPU/IDPIAgvl+x8alQ0+/mqKmQYaQOHSB7WQO3HMg==}
 
   jws@4.0.1:
     resolution: {integrity: sha512-EKI/M/yqPncGUUh44xz0PxSidXFr/+r0pA70+gIYhjv+et7yxM+s29Y+VGDkovRofQem0fs7Uvf4+YmAdyRduA==}
@@ -1805,8 +1805,8 @@ packages:
   wrappy@1.0.2:
     resolution: {integrity: sha512-l4Sp/DRseor9wL6EvV2+TuQn63dMkPjZ/sp9XkghTEbV9KlPS1xUsZ3u7/IQO4wxtcFB4bgpQPRcR3QCvezPcQ==}
 
-  ws@8.23.0:
-    resolution: {integrity: sha512-wCkmX8QMOrKjgO8HW2WyDbTSGeqkocxgDzS9iR79rEAexty6/2qzilx3Ag8Tqf9ykop3irLKle0MtVn5qjVnoQ==}
+  ws@8.23.4:
+    resolution: {integrity: sha512-fCvBW950sCPQdxt9hnxMvBNfEuoVX+yoX47AfFV1lrNkH2UVa51ek9M44MbNYqJ8yL6akB3JNdzSYGjeDv3DMw==}
     engines: {node: '>=10.0.0'}
     peerDependencies:
       bufferutil: ^4.0.1
@@ -1917,12 +1917,12 @@ snapshots:
       '@eslint/core': 1.2.1
       levn: 0.4.1
 
-  '@google/genai@3.6.1(@modelcontextprotocol/sdk@1.32.3(zod@4.6.7))':
+  '@google/genai@3.12.0(@modelcontextprotocol/sdk@1.32.3(zod@4.6.7))':
     dependencies:
       google-auth-library: 10.9.1
       p-retry: 4.6.2
       protobufjs: 7.6.6
-      ws: 8.23.0
+      ws: 8.23.4
     optionalDependencies:
       '@modelcontextprotocol/sdk': 1.32.3(zod@4.6.7)
     transitivePeerDependencies:
@@ -2610,7 +2610,7 @@ snapshots:
   gaxios@7.3.1:
     dependencies:
       extend: 3.0.2
-      https-proxy-agent: 7.0.6
+      https-proxy-agent: 7.0.7
       node-fetch: 3.3.2
     transitivePeerDependencies:
       - supports-color
@@ -2690,7 +2690,7 @@ snapshots:
       statuses: 2.0.2
       toidentifier: 1.0.1
 
-  https-proxy-agent@7.0.6:
+  https-proxy-agent@7.0.7:
     dependencies:
       agent-base: 7.1.4
       debug: 4.4.3
@@ -2750,7 +2750,7 @@ snapshots:
 
   json-stable-stringify-without-jsonify@1.0.1: {}
 
-  jwa@2.0.1:
+  jwa@2.0.2:
     dependencies:
       buffer-equal-constant-time: 1.0.1
       ecdsa-sig-formatter: 1.0.11
@@ -2758,7 +2758,7 @@ snapshots:
 
   jws@4.0.1:
     dependencies:
-      jwa: 2.0.1
+      jwa: 2.0.2
       safe-buffer: 5.2.1
 
   keyv@5.6.0:
@@ -2913,10 +2913,10 @@ snapshots:
     dependencies:
       mimic-function: 5.0.1
 
-  openai@7.77.0(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7):
+  openai@7.77.0(google-auth-library@10.9.1)(ws@8.23.4)(zod@4.6.7):
     optionalDependencies:
       google-auth-library: 10.9.1
-      ws: 8.23.0
+      ws: 8.23.4
       zod: 4.6.7
 
   optionator@0.9.4:
@@ -3330,7 +3330,7 @@ snapshots:
 
   wrappy@1.0.2: {}
 
-  ws@8.23.0: {}
+  ws@8.23.4: {}
 
   yocto-queue@0.1.0: {}
 
